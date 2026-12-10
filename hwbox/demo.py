@@ -35,7 +35,14 @@ def enable():
     # ── 处理器 ──
     _patch(COL, "cpu_info", lambda: {
         "model": "Intel(R) Xeon(R) Silver 4314 CPU @ 2.40GHz",
-        "vendor": "GenuineIntel", "cores": 16, "threads": 32, "mhz": 2400.0,
+        "vendor": "GenuineIntel", "cores": 32, "threads": 64, "mhz": 2400.0,
+        "sockets": 2, "cores_per_socket": 16, "threads_per_socket": 32,
+        "packages": [
+            {"id": "0", "model": "Intel(R) Xeon(R) Silver 4314 CPU @ 2.40GHz",
+             "cores": 16, "threads": 32, "mhz": 2400.0, "cache": "24576 KB"},
+            {"id": "1", "model": "Intel(R) Xeon(R) Silver 4314 CPU @ 2.40GHz",
+             "cores": 16, "threads": 32, "mhz": 2400.0, "cache": "24576 KB"},
+        ],
         "cache": "24576 KB", "arch": "x86_64",
         "flags": ["fpu", "vme", "de", "pse", "tsc", "msr", "pae", "mce", "cx8",
                   "apic", "sep", "mtrr", "pge", "mca", "cmov", "pat", "pse36",
@@ -52,11 +59,11 @@ def enable():
     _patch(COL, "cpu_caches", lambda: [(1, "Data", "48K"), (1, "Instruction", "32K"),
                                        (2, "Unified", "1280K"), (3, "Unified", "24576K")])
     _patch(COL, "cpu_usage", lambda: 23.6)
-    _patch(COL, "per_core_usage",
-           lambda: [12.4, 8.1, 31.2, 4.5, 18.9, 22.7, 6.3, 41.8,
-                    15.2, 9.7, 27.4, 3.8, 11.6, 34.1, 7.9, 19.3,
-                    13.7, 5.2, 28.6, 8.8, 16.4, 24.9, 10.1, 37.5,
-                    14.8, 7.4, 21.3, 6.1, 18.2, 30.7, 9.3, 25.6])
+    _demo_cores = [12.4, 8.1, 31.2, 4.5, 18.9, 22.7, 6.3, 41.8,
+                   15.2, 9.7, 27.4, 3.8, 11.6, 34.1, 7.9, 19.3,
+                   13.7, 5.2, 28.6, 8.8, 16.4, 24.9, 10.1, 37.5,
+                   14.8, 7.4, 21.3, 6.1, 18.2, 30.7, 9.3, 25.6] * 2
+    _patch(COL, "per_core_usage", lambda: _demo_cores)
     _patch(COL, "cpu_temp", lambda: 52.0)
 
     # ── 内存 ──
@@ -66,7 +73,7 @@ def enable():
         "buffers": 1.2 * 1024 ** 3, "cached": 46.8 * 1024 ** 3,
         "swap_total": 8 * 1024 ** 3, "swap_used": 0.4 * 1024 ** 3,
     })
-    _patch(COL, "mem_modules", lambda: [
+    _demo_mods = [
         {"Locator": "A1", "Size": "32 GB", "Type": "DDR4",
          "Speed": "3200 MT/s", "Manufacturer": "Samsung",
          "Part Number": "M393A4K40EB3-CWE", "Rank": "2 Rank"},
@@ -79,7 +86,11 @@ def enable():
         {"Locator": "B2", "Size": "32 GB", "Type": "DDR4",
          "Speed": "3200 MT/s", "Manufacturer": "Samsung",
          "Part Number": "M393A4K40EB3-CWE", "Rank": "2 Rank"},
-    ])
+    ]
+    _patch(COL, "mem_modules", lambda: _demo_mods)
+    _patch(COL, "mem_slots", lambda: [dict(x, populated=True) for x in _demo_mods])
+    _patch(COL, "mem_status", lambda: {"source": "live", "ts": 0.0,
+                                       "need_auth": False, "error": ""})
 
     # ── 网络 ──
     _patch(COL, "net_ifaces", lambda: [
@@ -102,8 +113,10 @@ def enable():
         {"slot": "5e:00.0", "name": "Matrox Electronics Systems Ltd. Integrated Matrox G200eW3 Graphics",
          "pci_id": "102b:0536"},
     ])
-    _patch(COL, "gpu_driver", lambda: {"name": "NVIDIA RTX A5000", "mem": "24576",
-                                       "driver": "550.90.07", "temp": "38", "util": "0"})
+    _patch(COL, "gpu_nvidia", lambda: [{
+        "index": "0", "name": "NVIDIA RTX A5000", "mem": "24576",
+        "driver": "550.90.07", "temp": "38", "util": "0", "pci": "3b:00.0"}])
+    _patch(COL, "gpu_driver", lambda: COL.gpu_nvidia()[0])
 
     # ── 传感器 ──
     _patch(COL, "hwmon_list", lambda: [

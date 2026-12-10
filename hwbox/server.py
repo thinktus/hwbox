@@ -25,6 +25,7 @@ from . import bench as B
 from . import collect as COL
 from . import disk as DK
 from . import health as HEALTH
+from . import priv as PRIV
 from . import report as R
 from . import report_html as RH
 from . import tools as TL
@@ -141,7 +142,10 @@ class JobPool(object):
                     job.state = "cancelled"
                 else:
                     job.state = "error"
-                    job.error = "%s: %s" % (type(e).__name__, e)
+                    # RuntimeError 是写给用户看的，别再套一层「RuntimeError:」
+                    msg = str(e) or e.__class__.__name__
+                    job.error = msg if isinstance(e, RuntimeError) \
+                        else "%s: %s" % (type(e).__name__, msg)
                     job.result = {"traceback": traceback.format_exc()[-1200:]}
             finally:
                 job.finished = time.time()
@@ -208,6 +212,19 @@ def _disk_item(d):
     }
 
 
+def _smart_state():
+    """顶栏那枚 SMART 标签的真实状态：ok / cache / auth / missing。"""
+    if os.environ.get("HWBOX_DEMO") == "1":
+        return "ok"
+    if not DK.smartctl_available():
+        return "missing"
+    if U.is_root() or PRIV.sudo_n_ok():
+        return "ok"
+    if PRIV.has_smart_cache():
+        return "cache"
+    return "auth"
+
+
 def api_meta():
     return {
         "version": VERSION,
@@ -217,10 +234,14 @@ def api_meta():
         "linux": U.IS_LINUX,
         "root": U.is_root(),
         "smartctl": DK.smartctl_available(),
+        # 顶栏标签用：装了工具 ≠ 现在读得到，还得看权限 / 缓存
+        "smart_state": _smart_state(),
         "demo": os.environ.get("HWBOX_DEMO") == "1",
         "os": COL.os_pretty(),
         "kernel": COL.kernel(),
         "pdf": bool(RH.find_chrome()),
+        # 普通用户能不能读内存条 / SMART：直读、免密 sudo、或已授权过的缓存
+        "priv": PRIV.status(),
         "serve": {
             "host": _host,
             "port": (_httpd.server_address[1] if _httpd else 0),
@@ -256,8 +277,13 @@ def api_overview():
         },
         "cpu": {
             "model": cpu.get("model"),
+            "vendor": cpu.get("vendor"),
+            "sockets": cpu.get("sockets"),
             "cores": cpu.get("cores"),
             "threads": cpu.get("threads"),
+            "cores_per_socket": cpu.get("cores_per_socket"),
+            "threads_per_socket": cpu.get("threads_per_socket"),
+            "packages": cpu.get("packages"),
             "usage": COL.cpu_usage(),
             "temp": COL.cpu_temp(),
             "freq": COL.cpu_freq_now(),
@@ -271,6 +297,7 @@ def api_overview():
         },
         "disks": disks,
         "gpu": COL.gpu_list(),
+        "gpu_nvidia": COL.gpu_nvidia(),
         "net": [dict(n, ipv4=(COL.net_addrs().get(n["name"]) or {}).get("ipv4", []))
                 for n in COL.net_ifaces()],
         "health": {"level": lvl, "text": text, "items": items},
@@ -291,9 +318,11 @@ def api_cpu():
 
 def api_memory():
     m = dict(COL.mem_info())
-    mods = COL.mem_modules()
+    slots = COL.mem_slots()
     out = []
-    for mo in mods:
+    for mo in slots:
+        if not mo.get("populated"):
+            continue
         out.append({
             "slot": mo.get("Locator") or mo.get("Bank Locator") or "—",
             "size": mo.get("Size") or "—",
@@ -304,7 +333,16 @@ def api_memory():
             "rank": mo.get("Rank") or "—",
         })
     m["modules"] = out
+    m["slots_total"] = len(slots)
+    m["slots_used"] = len(out)
+    m["slots_empty"] = max(0, len(slots) - len(out))
     m["bandwidth"] = (_last_bench("mem") or {}).get("mb_s")
+    # 普通用户也能读：直读 / sudo -n / 上次授权的缓存，都没有才要求授权
+    st = COL.mem_status()
+    m["source"] = st["source"]
+    m["cache_ts"] = st["ts"]
+    m["need_auth"] = st["need_auth"]
+    m["priv"] = dict(PRIV.status(), error=st["error"])
     return m
 
 
@@ -322,7 +360,15 @@ def api_disks():
         d["health"] = {"level": lvl, "text": msg}
         d["health_raw"] = s.get("health")
         d["temp"] = s.get("temp")
-    return {"disks": ds, "smartctl": DK.smartctl_available(), "root": U.is_root()}
+        d["source"] = s.get("source") or ""
+        d["cache_ts"] = s.get("cache_ts") or 0
+        d["need_auth"] = bool(s.get("need_auth"))
+        d["smart_error"] = s.get("error") or ""
+    need = any(d["need_auth"] for d in ds)
+    return {"disks": ds, "smartctl": DK.smartctl_available(), "root": U.is_root(),
+            "need_auth": need, "priv": dict(PRIV.status(),
+                                            error=next((d["smart_error"] for d in ds
+                                                        if d["smart_error"]), ""))}
 
 
 def api_smart(node, fresh=False):
@@ -334,6 +380,185 @@ def api_smart(node, fresh=False):
     s["bus"] = DK.bus_label(node) if hasattr(DK, "bus_label") else ""
     s["usage"] = DK.usage(DK.primary_mount(node))
     return s
+
+
+# ============================================================
+#  实时指标：压测时页面上的「跑着的数字」
+# ============================================================
+_LIVE = {"ts": 0.0, "cpu": {}, "gpu": (0.0, [])}
+_live_lock = threading.Lock()
+
+
+def _stat_sample():
+    """读 /proc/stat，返回 {cpu: (idle, total), cpu0: (...), ...}。"""
+    out = {}
+    try:
+        with open("/proc/stat", "r") as f:
+            for line in f:
+                if not line.startswith("cpu"):
+                    break
+                parts = line.split()
+                key = parts[0]
+                nums = [int(x) for x in parts[1:]]
+                idle = nums[3] + (nums[4] if len(nums) > 4 else 0)
+                out[key] = (idle, sum(nums))
+    except Exception:
+        pass
+    return out
+
+
+def _pct(prev, cur):
+    di, dt = cur[0] - prev[0], cur[1] - prev[1]
+    if dt <= 0:
+        return None
+    return max(0.0, min(100.0, (1.0 - float(di) / dt) * 100.0))
+
+
+def _freq_mhz():
+    best = 0.0
+    try:
+        with open("/proc/cpuinfo", "r") as f:
+            for line in f:
+                if line.startswith("cpu MHz"):
+                    try:
+                        best = max(best, float(line.split(":", 1)[1]))
+                    except ValueError:
+                        pass
+    except Exception:
+        pass
+    return round(best)
+
+
+def _gpu_live():
+    """NVIDIA 走 nvidia-smi（1.5 秒缓存），AMD 读 sysfs；拿不到就空列表。"""
+    now = time.time()
+    with _live_lock:
+        ts, cached = _LIVE["gpu"]
+    if now - ts < 1.5:
+        return cached
+    out = []
+    if shutil.which("nvidia-smi"):
+        try:
+            r = subprocess.run(
+                ["nvidia-smi", "--query-gpu=name,utilization.gpu,temperature.gpu,power.draw",
+                 "--format=csv,noheader,nounits"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=3, text=True)
+            for line in (r.stdout or "").splitlines():
+                parts = [x.strip() for x in line.split(",")]
+                if len(parts) >= 3:
+                    out.append({"name": parts[0],
+                                "util": _num(parts[1]), "temp": _num(parts[2]),
+                                "power": _num(parts[3]) if len(parts) > 3 else None})
+        except Exception:
+            pass
+    if not out:
+        for card in U.read_glob("/sys/class/drm", r"^card\d+$"):
+            busy = U.read_int(os.path.join(card, "device", "gpu_busy_percent"))
+            if busy is None:
+                continue
+            temp = None
+            for f in U.read_glob(os.path.join(card, "device", "hwmon"), r"^hwmon\d+$"):
+                temp = U.read_int(os.path.join(f, "temp1_input"))
+                if temp:
+                    temp = temp / 1000.0
+                    break
+            out.append({"name": os.path.basename(card), "util": busy,
+                        "temp": temp, "power": None})
+    out = out[:4]
+    with _live_lock:
+        _LIVE["gpu"] = (time.time(), out)
+    return out
+
+
+def _num(s):
+    try:
+        v = float(str(s).strip())
+        return round(v, 1)
+    except Exception:
+        return None
+
+
+def api_live():
+    """轻量实时快照，压测时 1 秒拉一次：CPU 总占用 / 每核 / 频率 / 温度 / 内存 / 显卡。"""
+    cur = _stat_sample()
+    with _live_lock:
+        prev = dict(_LIVE["cpu"])
+        _LIVE["cpu"] = cur
+    cpu = _pct(prev["cpu"], cur["cpu"]) if ("cpu" in prev and "cpu" in cur) else None
+    cores = []
+    for key, val in cur.items():
+        if key == "cpu":
+            continue
+        p = prev.get(key)
+        cores.append({"n": int(key[3:]) if key[3:].isdigit() else 0,
+                      "pct": round(_pct(p, val), 1) if p else 0.0})
+    cores.sort(key=lambda x: x["n"])
+
+    mem = COL.mem_info()
+    mem_pct = None
+    try:
+        total = float(mem.get("total") or 0)
+        used = float(mem.get("used") or 0)
+        if total:
+            mem_pct = round(used * 100.0 / total, 1)
+    except Exception:
+        pass
+
+    temps = [x for x in COL.hwmon_list() if x.get("kind") == "temp"]
+    hottest = max(temps, key=lambda x: x["value"]) if temps else None
+
+    return {
+        "ok": True,
+        "ts": round(time.time(), 2),
+        "cpu": round(cpu, 1) if cpu is not None else None,
+        "cores": cores,
+        "load": round(os.getloadavg()[0], 2) if hasattr(os, "getloadavg") else None,
+        "freq_mhz": _freq_mhz(),
+        "temp": COL.cpu_temp(),
+        "temp_max": round(hottest["value"], 1) if hottest else None,
+        "temp_max_where": (hottest["chip"] + " " + hottest["label"]) if hottest else "",
+        "mem": mem_pct,
+        "gpu": _gpu_live(),
+    }
+
+
+def api_priv():
+    """当前用户能用到什么程度：直读 / 免密 sudo / 有没有 pkexec / 缓存读没读过。"""
+    return {"priv": PRIV.status(), "memory": COL.mem_status()}
+
+
+def api_priv_auth(body):
+    """一次性授权：把 DMI 内存表和 SMART 抓下来写进缓存。
+
+    密码只在这次请求里用一次（喂给 sudo -S 的 stdin），不落盘、不回显、
+    不写日志。成功后普通用户再启动 hwbox 也能直接看到这些数据。
+    """
+    target = (body.get("target") or "all").strip()
+    if target not in ("memory", "disks", "all"):
+        return {"error": "target 只能是 memory / disks / all"}
+    pwd = body.get("password")
+    if pwd is not None and not isinstance(pwd, str):
+        return {"error": "password 必须是字符串"}
+    use_pkexec = bool(body.get("pkexec"))
+    if pwd:
+        pwd = pwd.rstrip("\n")
+        use_pkexec = False
+
+    res = {"target": target, "priv": PRIV.status()}
+    if target in ("memory", "all"):
+        res["memory"] = PRIV.authorize_memory(pwd, use_pkexec)
+        COL.reset_mem_cache()
+        res["memory"]["slots_now"] = len(COL.mem_slots())
+    if target in ("disks", "all"):
+        nodes = [d["node"] for d in DK.list_disks()]
+        res["disks"] = PRIV.authorize_smart(nodes, pwd, use_pkexec)
+        DK.clear_smart_cache()
+        with _smart_lock:
+            _smart_cache.clear()
+    res["ok"] = bool((res.get("memory") or {}).get("ok")
+                     or (res.get("disks") or {}).get("ok"))
+    res["priv"] = PRIV.status()
+    return res
 
 
 def api_sensors():
@@ -350,10 +575,14 @@ def api_sensors():
 
 
 def api_gpu():
+    cards = COL.gpu_list()
+    nv = COL.gpu_nvidia()
     return {
-        "cards": COL.gpu_list(),
-        "driver": COL.gpu_driver(),
+        "cards": cards,
+        "nvidia": nv,
+        "driver": nv[0] if nv else {},
         "has_nvidia": U.have("nvidia-smi"),
+        "count": len(cards) or len(nv),
     }
 
 
@@ -377,6 +606,9 @@ def api_tools():
     lst, summary = TL.detect()
     # 让页面知道「现在能不能装」：普通用户且没有提权手段时，安装按钮点了也白点
     pre, how = _elevate()
+    # 页面按这个文案提示：普通用户 + 有 sudo 时其实走「页内输一次密码」，不是 pkexec 弹窗
+    if PRIV.password_needed():
+        how = "sudo-pw"
     summary["root"] = U.is_root()
     summary["elevate"] = how
     summary["can_install"] = pre is not None
@@ -405,28 +637,29 @@ def _is_root():
         return False
 
 
-def _elevate():
-    """要 root 时用谁提权。
+def _tool_root(name):
+    """这个工具是不是本身要 root（看清单里的静态标记，不用重新 detect）。"""
+    for t in TL.TOOLS:
+        if t.get("name") == name:
+            return bool(t.get("root"))
+    return False
+
+
+def _elevate(password=None):
+    """要 root 时用谁提权，返回 (前缀 argv, 方式)。
 
     已经是 root 就不提；普通用户下先试 sudo -n（配了 NOPASSWD 就秒过，不会卡），
-    再退 pkexec（弹一次系统授权框）。都没有就直说，别让用户对着失败发呆。
+    再用手输的密码走 sudo -S（页面里弹一次输入框，最可靠），最后才退 pkexec。
     """
-    if _is_root():
-        return [], "root"
-    if shutil.which("sudo"):
-        try:
-            r = subprocess.run(["sudo", "-n", "true"], stdout=subprocess.DEVNULL,
-                               stderr=subprocess.DEVNULL, timeout=4)
-            if r.returncode == 0:
-                return ["sudo", "-n"], "sudo"
-        except Exception:
-            pass
-    if shutil.which("pkexec"):
-        return ["pkexec"], "pkexec"
-    return None, ""
+    pre, feed, how = PRIV.elevation(password)
+    if pre is None:
+        return None, ""
+    if feed:
+        return pre, "sudo-pw"
+    return pre, ("sudo" if how == "sudo -n" else how)
 
 
-def _run_stream(argv, job, cwd=None, limit=0, auth_timeout=0):
+def _run_stream(argv, job, cwd=None, limit=0, auth_timeout=0, password=None):
     """把子进程输出逐行灌进 job.log，返回退出码。
 
     limit 是整条命令的硬超时；auth_timeout 专门盯「等系统授权框」这一段：
@@ -439,15 +672,26 @@ def _run_stream(argv, job, cwd=None, limit=0, auth_timeout=0):
     env["LANG"] = env.get("LANG") or "C.UTF-8"
     job.out("$ " + " ".join(argv))
     baseline = job.log_n
+    stdin_mode = subprocess.PIPE if password else subprocess.DEVNULL
     try:
         p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                             stdin=subprocess.DEVNULL, bufsize=1, cwd=cwd, env=env,
+                             stdin=stdin_mode, bufsize=1, cwd=cwd, env=env,
                              universal_newlines=True, errors="replace")
     except FileNotFoundError:
         raise RuntimeError("找不到可执行文件：%s" % argv[0])
     except PermissionError:
         raise RuntimeError("没有执行权限：%s" % argv[0])
     job._proc = p
+    if password:
+        # sudo -S 从 stdin 读密码：喂完这一行立刻关掉 stdin。
+        # 不关的话 apt 调 dpkg-preconfigure 时 stdin 是个空管道，会报
+        # "unable to re-open stdin" 然后以 100 退出。
+        try:
+            p.stdin.write(str(password).strip() + "\n")
+            p.stdin.flush()
+            p.stdin.close()
+        except Exception:
+            pass
     timer = None
     auth_timer = None
     if limit:
@@ -506,8 +750,8 @@ _INSTALL_ARGV = {
 }
 
 
-def job_tool_install(names=None):
-    """names 为空表示「这一系源里能装的全部」。"""
+def job_tool_install(names=None, password=None):
+    """names 为空表示「这一系源里能装的全部」。password 走 sudo -S。"""
     def fn(job):
         pm = TL.pkg_manager()
         lst, summary = TL.detect()
@@ -534,7 +778,7 @@ def job_tool_install(names=None):
                 job.out("这个系里能装的都已经装好了")
                 return {"code": 0, "installed": summary["have"]}
 
-        pre, how = _elevate()
+        pre, how = _elevate(password)
         if pre is None:
             raise RuntimeError("装包要 root：用 sudo hwbox --gui 重新启动，或先装 pkexec")
         if how == "pkexec":
@@ -544,9 +788,12 @@ def job_tool_install(names=None):
             job.out("[提示] 不想输密码：点「停止」，改用 sudo hwbox --gui 启动。")
         elif how == "sudo":
             job.out("[提示] 用 sudo -n 直接提权（已配 NOPASSWD）")
+        elif how == "sudo-pw":
+            job.out("[授权] 用页面里输入的密码提权（auth_timeout 内有效）")
         argv = pre + base + want
         job.set(0.08, "安装 %d 个包…" % len(want))
-        code = _run_stream(argv, job, limit=900, auth_timeout=90)
+        code = _run_stream(argv, job, limit=900, auth_timeout=90,
+                           password=password if how == "sudo-pw" else None)
         if getattr(job, "_auth_timed_out", False):
             raise RuntimeError("等了 90 秒没拿到系统授权（授权框没弹或没人确认）；"
                                "请改用 sudo hwbox --gui 启动后重试")
@@ -562,7 +809,7 @@ def job_tool_install(names=None):
     return JOBS.start("tool-install", "安装外部工具", fn)
 
 
-def job_tool_run(name):
+def job_tool_run(name, password=None):
     def fn(job):
         lst, _ = TL.detect()
         t = next((x for x in lst if x["name"] == name), None)
@@ -574,17 +821,21 @@ def job_tool_run(name):
         if not argv:
             raise RuntimeError("%s 不能在界面里代跑：%s"
                                % (name, t.get("why_not") or "要自己定参数"))
+        how = ""
         if t.get("root"):
-            pre, how = _elevate()
+            pre, how = _elevate(password)
             if pre is None:
                 raise RuntimeError("这个工具要 root：用 sudo hwbox --gui 重新启动，或先装 pkexec")
             if how == "pkexec":
                 job.auth_required = True
                 job.out("[等待授权] 屏幕中央会弹出系统授权框，请输入你的登录密码。")
                 job.out("[提示] 没看到弹窗或不想输密码：点「停止」，改用 sudo hwbox --gui 启动。")
+            elif how == "sudo-pw":
+                job.out("[授权] 用页面里输入的密码提权")
             argv = pre + argv
         job.set(0.02, "运行 %s（上限 %d 秒）" % (name, sec))
-        code = _run_stream(argv, job, limit=sec, auth_timeout=min(90, sec))
+        code = _run_stream(argv, job, limit=sec, auth_timeout=min(90, sec),
+                           password=password if how == "sudo-pw" else None)
         if getattr(job, "_auth_timed_out", False):
             raise RuntimeError("等了 %d 秒没拿到系统授权；请确认屏幕中央的授权框，"
                                "或改用 sudo hwbox --gui 启动后重试" % min(90, sec))
@@ -606,18 +857,22 @@ def job_tool_run(name):
 # ============================================================
 def job_speed(node, size_mb=200):
     def fn(job):
-        mount = DK.primary_mount(node) or "/tmp"
-        if not os.access(mount, os.W_OK):
-            raise RuntimeError("目录不可写：%s（需要 root 或换一块盘）" % mount)
+        # 根分区普通用户不可写：在家目录等同一文件系统里找可写目录，
+        # 都没有才报错——不能一上来就「需要 root」把普通用户挡在门外。
+        work, mount = DK.writable_dir(node)
+        if not work:
+            raise RuntimeError(
+                "%s 挂载在 %s，当前用户不可写。换一块可写分区测速，"
+                "或用 sudo hwbox 启动" % (node, mount or "?"))
         job.set(0, "顺序写入 %d MB…" % size_mb)
-        seq = B.disk_seq(mount, size_mb=size_mb, cancel=job.cancelled,
+        seq = B.disk_seq(work, size_mb=size_mb, cancel=job.cancelled,
                          on_progress=lambda what, p: job.set(p * 0.7, "%s中…" % what))
         if job.cancelled():
             return {"cancelled": True}
         job.set(0.72, "4K 随机…")
-        rnd = B.disk_rand(mount, size_mb=min(64, size_mb), cancel=job.cancelled)
+        rnd = B.disk_rand(work, size_mb=min(64, size_mb), cancel=job.cancelled)
         job.set(1.0, "完成")
-        return {"node": node, "mount": mount, "seq": seq, "rand": rnd,
+        return {"node": node, "mount": mount, "dir": work, "seq": seq, "rand": rnd,
                 "score": B.score_disk(seq.get("write"), seq.get("read"))}
     return JOBS.start("speed", "磁盘测速", fn)
 
@@ -667,12 +922,12 @@ def job_bench(seconds=1.0):
 
 
 def _bench_mount():
-    """跑分选一个可写的目录：优先第一块盘的挂载点，退回 /tmp。"""
+    """跑分选一个可写目录：优先第一块盘上、同一文件系统里的可写目录。"""
     for d in DK.list_disks():
-        m = DK.primary_mount(d["node"])
-        if m and os.access(m, os.W_OK):
-            return m
-    for cand in ("/tmp", "/var/tmp", os.path.expanduser("~")):
+        work, _ = DK.writable_dir(d["node"])
+        if work:
+            return work
+    for cand in ("/var/tmp", "/tmp", os.path.expanduser("~")):
         if os.path.isdir(cand) and os.access(cand, os.W_OK):
             return cand
     return "/tmp"
@@ -862,6 +1117,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(api_net())
             if path == "/api/tools":
                 return self._json(api_tools())
+            if path == "/api/live":
+                return self._json(api_live())
+            if path == "/api/priv":
+                return self._json(api_priv())
             if path == "/api/report":
                 return self._json(api_report())
             if path == "/api/report/html":
@@ -931,22 +1190,53 @@ class Handler(BaseHTTPRequestHandler):
                 job = job_stress(int(body.get("seconds") or 30))
                 return self._json({"job": job.snapshot()})
             if u.path == "/api/tools/install":
-                job = job_tool_install(body.get("names") or None)
+                pw, guard = self._want_password(body)
+                if guard:
+                    return self._json(guard)
+                job = job_tool_install(body.get("names") or None, pw)
                 return self._json({"job": job.snapshot()})
             if u.path == "/api/tools/run":
                 name = (body.get("name") or "").strip()
                 if not name:
                     return self._err("缺少工具名")
-                job = job_tool_run(name)
+                pw, guard = self._want_password(body, _tool_root(name))
+                if guard:
+                    return self._json(guard)
+                job = job_tool_run(name, pw)
                 return self._json({"job": job.snapshot()})
             if u.path == "/api/job/cancel":
                 ok = JOBS.cancel(body.get("id") or "")
                 return self._json({"ok": ok})
+            if u.path == "/api/priv/auth":
+                r = api_priv_auth(body)
+                return self._json(r, 400 if r.get("error") else 200)
             return self._err("未知接口 %s" % u.path, 404)
         except Exception as e:
             tb = traceback.format_exc()[-800:]
             return self._json({"error": "%s: %s" % (type(e).__name__, e),
                                "traceback": tb}, 500)
+
+    @staticmethod
+    def _want_password(body, need_root=True):
+        """普通用户 + 没配 NOPASSWD：返回 (密码, None) 或 (None, 提示前端弹输入框)。
+
+        need_root=False（普通工具）直接放行，别为了跑个只读命令也弹密码框。
+        """
+        if not need_root:
+            return None, None
+        pw = body.get("password")
+        if pw is not None and not isinstance(pw, str):
+            return None, {"error": "password 必须是字符串"}
+        pw = (pw or "").rstrip("\n")
+        if pw:
+            return pw, None
+        if PRIV.password_needed(force=True):
+            # 只有 sudo、没有免密：让页面弹一次密码框，比 pkexec 在 SSH / 无 polkit 时可靠
+            return None, {"need_password": True,
+                          "why": "装包和部分工具需要 root：输入一次 sudo 密码，"
+                                 "本次打开页面内有效，不保存。",
+                          "pkexec": PRIV.pkexec_ok()}
+        return None, None
 
     def log_message(self, fmt, *args):
         pass          # 静音：本地工具不需要访问日志

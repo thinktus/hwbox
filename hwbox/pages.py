@@ -28,10 +28,14 @@ def _gap(n=1):
 
 
 def _para(text, w, code, indent=" "):
-    """说明文字按显示宽度折行，续行与首行同缩进。"""
+    """说明文字按显示宽度折行，续行与首行同缩进。
+
+    优先在空格处断行：中文段落两者没差别，但句子里带
+    「hwbox --authorize」这种命令时，按字符硬切会把它劈成两半。
+    """
     plain = UI.strip_ansi(str(text)).strip()
     body = max(8, w - U.dwidth(indent))
-    return [paint(indent + ln, code) for ln in U.wrap(plain, body)]
+    return [paint(indent + ln, code) for ln in U.wrap_mixed(plain, body)]
 
 
 # ============================================================
@@ -88,9 +92,13 @@ def overview(w):
             L.append(soft + paint(extra, code))
 
     cpu_name = cpu.get("model") or "未知"
+    if (cpu.get("sockets") or 1) > 1:
+        cpu_name = "%d × %s" % (cpu["sockets"], cpu_name)
     _item("处理器", cpu_name, T.val)
-    L.append(soft + "%s 核 / %s 线程   %s" % (cpu.get("cores"), cpu.get("threads"),
-                                            U.fmt_hz(COL.cpu_freq_now())))
+    topo = "%s 核 / %s 线程" % (cpu.get("cores"), cpu.get("threads"))
+    if (cpu.get("sockets") or 1) > 1 and cpu.get("cores_per_socket"):
+        topo += "   %d 路 × %s 核" % (cpu["sockets"], cpu["cores_per_socket"])
+    L.append(soft + "%s   %s" % (topo, U.fmt_hz(COL.cpu_freq_now())))
     total_mem = mem.get("total")
     if total_mem:
         used_pct = (mem["used"] or 0) * 100.0 / total_mem
@@ -106,7 +114,7 @@ def overview(w):
         if mw < 12:
             tail, mw, show_bar = 11, w - LW - 10 - 11, False
         mw = max(6, mw)
-        for d in disks[:4]:
+        for d in disks:
             mu = DK.usage(DK.primary_mount(d["node"]))
             line = soft
             line += paint(U.dfit(d["node"], 9), T.key) + " "
@@ -118,9 +126,12 @@ def overview(w):
                     line += U.dfit("%.0f%%" % mu["pct"], 5, "r")
             L.append(line)
     if gpus:
-        _item("显卡", U.dtrunc(gpus[0]["name"], w - LW))
-        for g in gpus[1:2]:
-            L.append(soft + paint(U.dtrunc(g["name"], w - LW), T.mute))
+        if len(gpus) == 1:
+            _item("显卡", U.dtrunc(gpus[0]["name"], w - LW))
+        else:
+            _item("显卡", "%d 个显示适配器" % len(gpus))
+            for g in gpus:
+                L.append(soft + paint(U.dtrunc("  " + g["name"], w - LW), T.mute))
     L += _gap()
 
     # 健康
@@ -158,9 +169,17 @@ def cpu(w):
     caches = COL.cpu_caches()
 
     L += [section("规格", w)]
+    topo = "%s 核 / %s 线程" % (c.get("cores"), c.get("threads"))
+    sockets = c.get("sockets") or 1
+    if sockets > 1:
+        topo += "（%d 路" % sockets
+        if c.get("cores_per_socket"):
+            topo += " × %s 核" % c["cores_per_socket"]
+        topo += "）"
     rows = [("型号", c.get("model") or "未知"),
             ("厂商", c.get("vendor") or "—"),
-            ("核心 / 线程", "%s 核 / %s 线程" % (c.get("cores"), c.get("threads"))),
+            ("路数", "%d 路" % sockets if sockets > 1 else "单路"),
+            ("核心 / 线程", topo),
             ("架构", c.get("arch") or "—")]
     if now:
         s = U.fmt_hz(now)
@@ -173,6 +192,22 @@ def cpu(w):
                  if temp is not None else ("未暴露", T.mute)))
     L += kv_rows(rows, w)
     L += _gap()
+
+    # 多路服务器：每颗 CPU 单独列出来
+    pkgs = c.get("packages") or []
+    if sockets > 1 and len(pkgs) > 1:
+        L += [section("每路处理器（%d 颗）" % len(pkgs), w)]
+        prow = []
+        for p in pkgs:
+            mhz = p.get("mhz")
+            prow.append(["CPU%s" % p.get("id", "?"),
+                         U.dtrunc(p.get("model") or "—", max(12, w - 38)),
+                         str(p.get("cores") or "—"),
+                         str(p.get("threads") or "—"),
+                         U.fmt_hz(mhz * 1e6) if mhz else "—"])
+        L += table([Col("路"), Col("型号", flex=True), Col("核", "r"),
+                    Col("线程", "r"), Col("频率", "r")], prow, w)
+        L += _gap()
 
     # 缓存层级
     if caches:
@@ -230,7 +265,7 @@ def cpu(w):
                 L.append(line)
         missing = [f.upper() for f in ("avx2", "avx512f", "aes", "sha_ni") if f not in flags]
         L.append("")
-        note = " 完整列表共 %d 项，已写入报告文件" % len(flags)
+        note = " 完整列表共 %d 项，导出报告时逐项列出" % len(flags)
         if missing:
             note += "；缺 " + " ".join(missing)
         L.append(paint(note, T.dim))
@@ -243,10 +278,11 @@ def cpu(w):
 # ============================================================
 def memory(w):
     L = []
-    L += _para("容量 / 占用读 /proc/meminfo，不需要 root；只有内存条插槽明细要 root + dmidecode。",
-               w, T.dim)
+    L += _para("容量 / 占用读 /proc/meminfo，不需要 root。内存条明细要读 DMI，"
+               "普通用户执行一次 hwbox --authorize 就能看。", w, T.dim)
     m = COL.mem_info()
-    mods = COL.mem_modules()
+    slots = COL.mem_slots()
+    mods = [mo for mo in slots if mo.get("populated")] if slots else COL.mem_modules()
 
     total = m.get("total")
     used = m.get("used")
@@ -294,14 +330,31 @@ def memory(w):
             ])
         L += table([Col("插槽"), Col("容量", "r"), Col("类型"), Col("频率"),
                     Col("厂商"), Col("型号"), Col("Rank")], rows, w)
-        total_slots = len(mods)
         L += _gap()
-        L.append(paint(" 共 %d 条已插，总容量 %s" % (total_slots, U.fmt_bytes(total)), T.mute))
+        empty = [s for s in slots if not s.get("populated")]
+        note = " 共 %d 条已插，总容量 %s" % (len(mods), U.fmt_bytes(total))
+        if slots:
+            note += "；插槽共 %d 个，空 %d 个" % (len(slots), len(empty))
+        st = COL.mem_status()
+        if st.get("source") == "cache" and st.get("ts"):
+            note += "（缓存于 %s）" % time.strftime("%m-%d %H:%M",
+                                                 time.localtime(st["ts"]))
+        L.append(paint(note, T.mute))
+        if empty:
+            names = [s.get("Locator") or s.get("Bank Locator") or "?" for s in empty]
+            tail = "、".join(names[:8]) + ("…" if len(names) > 8 else "")
+            L.append(paint(" 空槽：%s" % tail, T.dim))
     else:
         L += [section("内存条", w)]
-        L.append(paint(" 无法读取插槽信息，需要 root 权限并安装 dmidecode", T.warn))
-        if not U.is_root():
-            L.append(paint(" 当前非 root，试试：sudo hwbox", T.mute))
+        st = COL.mem_status()
+        if not U.have("dmidecode"):
+            L.append(paint(" 未安装 dmidecode，读不到内存条信息", T.warn))
+            L.append(paint(" 装一下即可：sudo apt install dmidecode", T.mute))
+        elif st.get("need_auth"):
+            L.append(paint(" 读 DMI 需要 root 权限", T.warn))
+            L.append(paint(" 执行一次 hwbox --authorize 即可", T.key))
+        else:
+            L.append(paint(" 这台机器没提供 DMI 内存表（虚拟机/容器常见）", T.mute))
     L += related_tools("memory", w)
     return L
 
@@ -423,9 +476,14 @@ def disk(w, sel=0):
                 L.append(paint("  …另有 %d 项属性" % (len(attrs) - 12), T.dim))
     else:
         L.append("")
-        L.append(paint("  " + s["error"], T.warn))
-        if not U.is_root():
-            L.append(paint("  非 root 权限无法读取 SMART，试试：sudo hwbox", T.mute))
+        if s.get("need_auth"):
+            # error 字段本身就是「需要授权」，别再重复打印一遍
+            L.append(paint("  SMART 要直接跟盘通信，读它要 root 权限", T.warn))
+            L.append(paint("  执行一次 hwbox --authorize，之后普通用户也能看", T.key))
+        else:
+            L.append(paint("  " + str(s.get("error") or "读取失败"), T.warn))
+            if not U.is_root():
+                L.append(paint("  非 root 权限无法读取 SMART，试试：sudo hwbox", T.mute))
 
     L += _gap()
 
@@ -449,7 +507,7 @@ def disk(w, sel=0):
 def gpu(w):
     L = []
     lst = COL.gpu_list()
-    nv = COL.gpu_driver()
+    nv = COL.gpu_nvidia()
     if not lst and not nv:
         return [section("显卡", w),
                 paint(" 未发现独立显卡", T.mute),
@@ -463,16 +521,27 @@ def gpu(w):
     L += _gap()
 
     if nv:
-        L += [section("NVIDIA 状态", w)]
-        rows = [("型号", nv.get("name", "—")),
-                ("驱动版本", nv.get("driver", "—")),
-                ("显存", U.fmt_bytes(int(float(nv["mem"])) * 1024 * 1024)
-                 if nv.get("mem") else "—")]
-        if nv.get("temp"):
-            rows.append(("温度", "%s °C" % nv["temp"]))
-        if nv.get("util"):
-            rows.append(("利用率", "%s %%" % nv["util"]))
-        L += kv_rows(rows, w)
+        L += [section("NVIDIA 状态（%d 块）" % len(nv), w)]
+        nrow = []
+        for i, g in enumerate(nv):
+            mem = g.get("mem")
+            try:
+                mem = U.fmt_bytes(int(float(mem)) * 1024 * 1024)
+            except (TypeError, ValueError):
+                mem = "—"
+            nrow.append([
+                str(g.get("index", i)),
+                U.dtrunc(g.get("name", "—"), max(12, w - 42)),
+                mem,
+                ("%s °C" % g["temp"]) if g.get("temp") else "—",
+                ("%s %%" % g["util"]) if g.get("util") else "—",
+            ])
+        L += table([Col("#"), Col("型号", flex=True), Col("显存", "r"),
+                    Col("温度", "r"), Col("利用率", "r")], nrow, w)
+        drivers = sorted({g.get("driver", "") for g in nv if g.get("driver")})
+        if drivers:
+            L += _gap()
+            L.append(paint(" 驱动版本：" + "、".join(drivers), T.mute))
     else:
         L += [section("驱动", w)]
         L.append(paint(" 未检测到 NVIDIA 驱动（nvidia-smi 不可用）", T.mute))
@@ -569,7 +638,7 @@ def bench_page(w, task=None):
     if running:
         L.append(paint(" ● 正在测试…  ", T.warn) + paint(str(task.get("progress", "")), T.head))
         L.append("")
-        L.append(paint("   大致的顺序：单核 → 多核 → 内存 → 磁盘，约 5～8 秒", T.mute))
+        L.append(paint("   大致的顺序：单核 → 多核 → 内存 → 磁盘，一般 30～60 秒", T.mute))
         return L
 
     if not res:
@@ -748,7 +817,7 @@ def related_tools(page_key, w):
     if not items:
         return []
     have = sum(1 for x in items if x["installed"])
-    L = [section("相关压测工具（%d/%d 已装）" % (have, len(items)), w)]
+    L = ["", section("相关压测工具（%d/%d 已装）" % (have, len(items)), w)]
     rows = []
     for it in items:
         mk, mc = ("√", T.ok) if it["installed"] else ("·", T.mute)
@@ -793,7 +862,9 @@ def tools_page(w):
     # 一条命令装完源里能装的（放在明细前面，这是最可操作的产出）
     if s["bulk"]:
         L += [section("一条命令装完源里可得的 %d 个包" % len(s["aptable"]), w)]
-        L += [paint(" " + ln, T.head) for ln in U.wrap(s["bulk"], max(10, w - 1))]
+        # 按空格折行：包装名不能被劈成两半（stress-ng 断成 stre / ss-ng 就没法粘了）
+        L += [paint(" " + ln, T.head)
+              for ln in U.wrap_mixed(s["bulk"], max(10, w - 1))]
         if s["manual"]:
             L.append("")
             L += _para("另外 %d 个没进这条命令（源里没有、或得先配第三方源），地址见页面末尾"
@@ -841,6 +912,7 @@ def tools_page(w):
         ("load", "会占满 CPU / GPU / 磁盘，别在业务高峰跑"),
         ("boot", "要改引导项并重启，进专用环境里做"),
         ("flash", "写固件不可逆，务必先备份"),
+        ("build", "发行版没包，要先自己编译"),
     ]
     for key, desc in legend:
         label, lvl = TL.RISK[key]
@@ -850,18 +922,23 @@ def tools_page(w):
         else:
             L.append(paint(head, LEVEL_COLOR.get(lvl, T.mute)))
             L += _para(desc, w, T.mute, indent="          ")
+    L += _gap()
+    L += _para("部件 → 工具对照：hwbox --map（Markdown 版 --map-md）", w, T.dim)
     return L
 
 
 def tools_action_page(w, acts, sel, task):
-    """外部工具的操作模式：↑↓ 选条目，Enter 执行，Esc/q 返回。"""
+    """外部工具的操作模式：↑↓ 选条目，Enter 执行，Esc/q 返回，输出实时滚在这里。"""
     L = [section("外部工具 · 操作", w, T.title)]
-    L += _para("↑↓ 选条目  Enter 执行  Esc/q 返回。安装会弹系统授权框；"
-               "执行输出写到 /tmp/hwbox-tool.log，结束后可另开终端查看。", w, T.dim)
+    L += _para("↑↓ 选条目  Enter 执行  x 终止  Esc/q 返回。要 root 的会先问一次 "
+               "sudo 密码；输出实时显示在下面，同时留一份 /tmp/hwbox-tool.log。", w, T.dim)
     L.append("")
     if task and task.get("running"):
         L.append(paint(" 正在执行：%s  %s" % (task.get("name", ""),
                                           task.get("progress", "")), T.warn))
+        L.append("")
+    elif task and (task.get("result") or task.get("log")):
+        L.append(paint(" " + (task.get("result") or "已结束"), T.ok))
         L.append("")
     if not acts:
         L.append(paint(" 当前没有可操作的条目（都已装好，或只能手动下载）", T.mute))
@@ -872,6 +949,25 @@ def tools_action_page(w, acts, sel, task):
         rows.append([(mark, T.key if i == sel else T.mute),
                      (U.dtrunc(a["name"], 22), T.val if i == sel else T.mute),
                      (a["label"], T.mute)])
-    L += table([Col("", "c", 1), Col("条目", "l", 22),
-                Col("动作", "l", 12, flex=True)], rows, w)
+    if task and (task.get("log") or task.get("running")):
+        # 条目多的时候先看输出：实时日志比列表更值得占屏幕
+        pass
+    else:
+        L += table([Col("", "c", 1), Col("条目", "l", 22),
+                    Col("动作", "l", 12, flex=True)], rows, w)
+        return L
+
+    tail = (task.get("log") or [])[-14:]
+    L += [section("实时输出", w)]
+    if not tail:
+        L.append(paint(" 等待输出…", T.mute))
+    for line in tail:
+        color = T.val if line.startswith("$") else (
+            T.bad if line.startswith("[") and ("失败" in line or "超时" in line) else T.mute)
+        segs = U.wrap_mixed(line, w - 4, indent="   ")
+        for i, seg in enumerate(segs):
+            L.append(paint(seg, color if i == 0 else T.mute))
+    if not (task and task.get("running")):
+        L.append("")
+        L.append(paint(" Enter 再执行一次   Esc/q 返回条目列表", T.dim))
     return L

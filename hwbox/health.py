@@ -76,9 +76,15 @@ def _check_disks(out, disks, check_smart):
     elif warn:
         out.append({"level": "warn", "text": "磁盘需关注：" + "；".join(warn)})
     elif unknown and len(unknown) == len(disks):
+        # 说清到底缺什么：工具没装 / 需要授权一次 / 盘本身不报 SMART
+        if not DK.smartctl_available():
+            why = "未安装 smartmontools"
+        elif DK.smart(disks[0]["node"]).get("need_auth"):
+            why = "执行一次 hwbox --authorize 即可读取"
+        else:
+            why = "这些盘不提供 SMART 数据"
         out.append({"level": "warn",
-                    "text": "无法读取 SMART（%d 块），需 root 或安装 smartmontools"
-                            % len(unknown)})
+                    "text": "无法读取 SMART（%d 块）：%s" % (len(unknown), why)})
     else:
         ok_n = len(disks) - len(unknown)
         out.append({"level": "ok", "text": "磁盘 SMART 正常（%d 块）" % ok_n})

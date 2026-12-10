@@ -90,6 +90,222 @@ function ask(title, text, okText) {
 }
 
 
+/* ---------- 授权框：读内存条 / SMART 要 root，输一次密码就行 ---------- */
+function askPassword(title, text, opt) {
+  opt = opt || {};
+  return new Promise(resolve => {
+    const mask = document.createElement("div");
+    mask.className = "modal-mask";
+    mask.innerHTML = `<div class="modal">
+      <h3>${esc(title)}</h3>
+      <p>${esc(text)}</p>
+      <input class="modal-input" type="password" spellcheck="false"
+             autocomplete="current-password" placeholder="sudo 密码">
+      <div class="modal-hint">${esc(opt.hint ||
+        "密码只用于这一次提权，不保存、不写日志。")}</div>
+      <div class="modal-act">
+        <button class="btn ghost" data-no>取消</button>
+        ${opt.pkexec ? `<button class="btn ghost" data-pk>系统授权框</button>` : ""}
+        <button class="btn primary" data-yes>授权</button>
+      </div></div>`;
+    document.body.appendChild(mask);
+    const inp = $("input", mask);
+    setTimeout(() => { try { inp.focus(); } catch (e) {} }, 30);
+    const done = v => { mask.remove(); resolve(v); };
+    const submit = () => {
+      if (!inp.value) { inp.focus(); return; }
+      done({ password: inp.value });
+    };
+    mask.querySelector("[data-yes]").onclick = submit;
+    mask.querySelector("[data-no]").onclick = () => done(null);
+    const pk = mask.querySelector("[data-pk]");
+    if (pk) pk.onclick = () => done({ pkexec: true });
+    inp.onkeydown = ev => {
+      if (ev.key === "Enter") { ev.preventDefault(); submit(); }
+      if (ev.key === "Escape") { ev.preventDefault(); done(null); }
+    };
+    mask.onclick = ev => { if (ev.target === mask) done(null); };
+  });
+}
+
+/* ---------- 一次性授权：拿到内存条 / SMART 后写缓存 ----------
+   普通用户本来读不到 dmidecode 和 smartctl 的数据。这里让用户输一次密码，
+   后台读一次存进 ~/.cache/hwbox/，之后再怎么启动 hwbox 都直接有数据。 */
+async function authorizePriv(target, opts) {
+  opts = opts || {};
+  let meta = S.meta;
+  if (!meta || !meta.priv) {
+    try { meta = await api("/api/meta"); S.meta = meta; } catch (e) { /* 下面按没有处理 */ }
+  }
+  const pv = (meta && meta.priv) || {};
+  if (!pv.can_authorize) {
+    toast("这台机器上没有 sudo / pkexec，无法授权；改用 sudo hwbox 启动即可", "bad", 5200);
+    return false;
+  }
+  const what = target === "memory" ? "内存条明细"
+    : target === "disks" ? "硬盘 SMART 健康" : "内存条和硬盘健康";
+  let why = `读取${what}需要 root 权限。输入一次 sudo 密码即可，读到后会缓存，`
+    + "以后普通用户启动也能直接看到。";
+  if (meta && meta.serve && meta.serve.remote) {
+    why += "；注意：当前是从局域网打开的页面，密码会以明文经过网络，"
+      + "建议改在本机或 SSH 里执行 hwbox --authorize。";
+  }
+  const r = await askPassword("授权读取" + what, why, { pkexec: !!pv.pkexec });
+  if (!r) return false;
+
+  const body = { target };
+  if (r.pkexec) body.pkexec = true; else body.password = r.password;
+
+  toast("正在授权读取…", "", 4000);
+  try {
+    const resp = await fetch("/api/priv/auth", { method: "POST",
+      headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const j = await resp.json();
+    if (j.error) { toast("授权失败：" + j.error, "bad", 5000); return false; }
+    const okMem = (j.memory || {}).ok, okDisk = (j.disks || {}).ok;
+    if (okMem || okDisk) {
+      toast("授权成功，已缓存到本机", "");
+      if (typeof opts.after === "function") opts.after(j);
+      return true;
+    }
+    const err = (j.memory || {}).error || (j.disks || {}).error || "没读到数据";
+    toast("授权失败：" + err, "bad", 6000);
+    return false;
+  } catch (e) {
+    toast("授权失败：" + e.message, "bad", 6000);
+    return false;
+  }
+}
+
+/* 缓存里读到的时间，用「几分钟前」表示，避免用户以为是实时值 */
+function fmtAgo(ts) {
+  if (!ts) return "未知时间";
+  const s = Math.max(0, Date.now() / 1000 - ts);
+  if (s < 90) return "刚刚";
+  if (s < 3600) return Math.round(s / 60) + " 分钟前";
+  if (s < 86400) return Math.round(s / 3600) + " 小时前";
+  return Math.round(s / 86400) + " 天前";
+}
+
+
+/* ---------- sudo 密码：本次页面内记住，只用于装包 / 跑要 root 的工具 ---------- */
+let sudoPw = "";
+
+async function ensureSudo(why) {
+  if (sudoPw) return sudoPw;
+  let meta = S.meta;
+  if (!meta || !meta.priv) {
+    try { meta = await api("/api/meta"); S.meta = meta; } catch (e) { /* 忽略 */ }
+  }
+  const pv = (meta && meta.priv) || {};
+  if (pv.root || pv.sudo_n) return "";          // 本来就是 root 或已配 NOPASSWD
+  let hint = "密码只在这台机器本地使用，不保存、不写日志；刷新页面即失效。";
+  if (meta && meta.serve && meta.serve.remote) {
+    hint = "注意：现在是局域网打开的页面，密码会经网络传到这台机器（HTTP 明文）。"
+      + "不方便就用下面的「系统授权框」，或到机器前操作。";
+  }
+  const r = await askPassword("需要 sudo 权限",
+    why || "装包和部分工具要 root 权限。输入一次 sudo 密码即可，本次页面内有效。",
+    { pkexec: !!pv.pkexec, hint });
+  if (!r) return null;
+  if (r.pkexec) return "";                      // 走系统授权框
+  sudoPw = r.password;
+  return sudoPw;
+}
+
+/* 带密码重试的 POST：服务端说 need_password 就弹框，再发一次 */
+async function postJob(path, body) {
+  const send = b => api(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(b),
+  });
+  let r = await send(body || {});
+  if (r && r.need_password) {
+    const pw = await ensureSudo(r.why);
+    if (pw === null) throw new Error("已取消：这一步需要 sudo 密码");
+    const b2 = Object.assign({}, body || {});
+    if (pw) b2.password = pw; else b2.pkexec = true;
+    r = await send(b2);
+  }
+  return r;
+}
+
+/* ---------- 任务执行窗口里的实时指标（压测时 1 秒刷新） ---------- */
+let liveTimer = null, liveHist = [];
+
+function liveStart() {
+  if (liveTimer) return;
+  liveHist = [];
+  liveTick();
+  liveTimer = setInterval(liveTick, 1000);
+}
+
+function liveStop() {
+  if (liveTimer) { clearInterval(liveTimer); liveTimer = null; }
+}
+
+async function liveTick() {
+  const box = $("#jcLive");
+  if (!box) { liveStop(); return; }
+  let d;
+  try { d = await api("/api/live"); } catch (e) { return; }
+  if (!d || !d.ok) return;
+  liveHist.push(d.cpu == null ? 0 : d.cpu);
+  if (liveHist.length > 70) liveHist.shift();
+
+  // 标签全部压到 2~4 个字：一条横排能放下，换行的话折线会被挤到第二行
+  const chip = (k, v, tip) =>
+    `<span class="lc"${tip ? ` title="${esc(tip)}"` : ""}>${k}<b>${v}</b></span>`;
+  let h = chip("CPU", d.cpu == null ? "…" : d.cpu + "%");
+  if (d.freq_mhz) h += chip("频率", (d.freq_mhz / 1000).toFixed(1) + "G");
+  if (d.temp) h += chip("温度", Math.round(d.temp) + "℃");
+  if (d.temp_max && d.temp_max != d.temp) {
+    h += chip("最热", Math.round(d.temp_max) + "℃", d.temp_max_where || "");
+  }
+  if (d.mem != null) h += chip("内存", d.mem + "%");
+  if (d.load != null) h += chip("负载", d.load);
+  (d.gpu || []).slice(0, 2).forEach(g => {
+    const bits = [];
+    if (g.util != null) bits.push(g.util + "%");
+    if (g.temp != null) bits.push(Math.round(g.temp) + "℃");
+    h += chip("GPU", bits.join(" ") || "—");
+  });
+
+  // 每核占用：一排小竖条，压测时一眼就能看出是不是所有核都上去了
+  const cores = d.cores || [];
+  if (cores.length > 1) {
+    const cap = cores.slice(0, 64);
+    h += `<span class="lc-cores" title="每核占用：${cores.map(c => c.pct).join(" / ")}">`
+      + cap.map(c => {
+        const v = Math.max(0, Math.min(100, c.pct || 0));
+        return `<i style="opacity:${(0.14 + 0.86 * v / 100).toFixed(2)}"></i>`;
+      }).join("")
+      + "</span>";
+  }
+  box.innerHTML = h + `<canvas id="jcSpark" width="104" height="24"></canvas>`;
+  spark($("#jcSpark"), liveHist);
+}
+
+function spark(cv, data) {
+  if (!cv || !cv.getContext) return;
+  const c = cv.getContext("2d");
+  const W = cv.width, H = cv.height;
+  c.clearRect(0, 0, W, H);
+  if (data.length < 2) return;
+  const css = getComputedStyle(document.documentElement);
+  const line = (css.getPropertyValue("--accent") || "#6ea8fe").trim() || "#6ea8fe";
+  c.strokeStyle = line;
+  c.lineWidth = 1.4;
+  c.beginPath();
+  data.forEach((v, i) => {
+    const x = (i / (data.length - 1)) * (W - 2) + 1;
+    const y = H - 2 - (Math.max(0, Math.min(100, v)) / 100) * (H - 4);
+    i ? c.lineTo(x, y) : c.moveTo(x, y);
+  });
+  c.stroke();
+}
+
 function esc(s) {
   if (s === null || s === undefined) return "";
   return String(s).replace(/[&<>"']/g, c => ({
@@ -204,6 +420,20 @@ function loading(msg) {
 
 function empty(msg) { return `<div class="empty">${esc(msg || "暂无数据")}</div>`; }
 
+/* 需要 root 才有数据时的占位：说清为什么、给一个「授权一次」的按钮。
+   授权后会写缓存，之后普通用户启动直接就能看到，不用再输密码。 */
+function authPanel(what, why, btnId, canAuth) {
+  return `<div class="auth-panel">
+    <div class="ap-title">读不到${esc(what)}，需要一次授权</div>
+    <p class="ap-why">${esc(why)}</p>
+    ${canAuth
+      ? `<button class="btn primary" id="${esc(btnId)}">授权读取一次</button>
+         <p class="ap-hint">输入一次 sudo 密码即可；读到后缓存在本机，之后普通用户启动也能直接看。</p>`
+      : `<p class="ap-hint">这台机器上没有 sudo / pkexec，无法在当前窗口提权。
+         用 <code>sudo hwbox</code> 启动，或先装好 sudo。</p>`}
+  </div>`;
+}
+
 function note(html, kind) {
   const ic = kind === "bad" ? "✕" : kind === "warn" ? "!" : "i";
   return `<div class="note ${kind || ""}"><span class="ic">${ic}</span><div>${html}</div></div>`;
@@ -308,10 +538,18 @@ async function refreshTop() {
 
     const chips = [];
     if (m.demo) chips.push(`<span class="chip demo"><span class="d"></span>示例数据</span>`);
-    chips.push(`<span class="chip${m.root ? "" : " warn"}"><span class="d"></span>${
+    const canAuth = !!(m.priv && m.priv.can_authorize);
+    chips.push(`<span class="chip${(!m.root && !canAuth) ? " warn" : ""}"><span class="d"></span>${
       m.root ? "root" : "普通用户"}</span>`);
-    chips.push(`<span class="chip${m.smartctl ? "" : " bad"}"><span class="d"></span>SMART ${
-      m.smartctl ? "可用" : "缺失"}</span>`);
+    // 装了 smartmontools 不等于读得到：普通用户还得授权一次
+    const smartMap = {
+      ok: ["", "SMART 可用", "已能读到硬盘健康"],
+      cache: ["", "SMART 缓存", "数据来自上次授权"],
+      auth: [" warn", "SMART 待授权", "点磁盘页的授权按钮"],
+      missing: [" bad", "SMART 缺失", "未安装 smartmontools"],
+    };
+    const sm = smartMap[m.smart_state || (m.smartctl ? "ok" : "missing")] || smartMap.missing;
+    chips.push(`<span class="chip${sm[0]}" title="${esc(sm[2])}"><span class="d"></span>${sm[1]}</span>`);
     $("#topChips").innerHTML = chips.join("");
 
     $("#sideFoot").innerHTML = `<div><b>${esc(m.user || "—")}</b> @ ${esc(m.hostname || "—")}</div>
@@ -330,13 +568,24 @@ async function pageOverview(main, force) {
   const sys = o.system, cpu = o.cpu, mem = o.mem;
   const memPct = mem.total ? mem.used * 100 / mem.total : 0;
   const cpuName = cpu.model || "未知处理器";
+  const sockets = cpu.sockets || 1;
   // 统计卡放不下「CPU @ 2.40GHz」这一截，频率在核心配置里已经有了
   const shortCpu = cpuName.replace(/\s*CPU\s*@.*$/i, "").replace(/\s+/g, " ").trim();
+  const cpuTitle = sockets > 1 ? `${sockets} × ${shortCpu}` : shortCpu;
   const gpus = o.gpu || [];
+  const nvs = o.gpu_nvidia || [];
+  const gpuCount = gpus.length || nvs.length;
+  const pciShort = s => {
+    const p = String(s || "").split(":").filter(Boolean);
+    return p.length >= 2 ? p.slice(-2).join(":") : String(s || "");
+  };
+  const nvByPci = {};
+  nvs.forEach(n => { if (n.pci) nvByPci[pciShort(n.pci)] = n; });
   const disks = o.disks || [];
   // 显卡名动辄 30+ 字符（NVIDIA Corporation GA102GL [RTX A6000]），
   // 厂商名在副标题和详情里都有，卡面上先去掉再截，别被硬切在半个型号上
-  const gpuFull = gpus.length ? (gpus[0].name || "—") : "未检测到";
+  const gpuFull = gpus.length ? (gpus[0].name || "—")
+    : (nvs.length ? (nvs[0].name || "—") : "未检测到");
   const gpuShort = gpuFull
     .replace(/^(NVIDIA|AMD|ATI|Intel)\s+(Corporation|Inc\.?|Advanced Micro Devices.*?)\s*/i, "")
     .replace(/\s+/g, " ").trim();
@@ -354,21 +603,25 @@ async function pageOverview(main, force) {
     </div>
 
     <div class="grid g4 mb12">
-      ${stat("处理器", esc(shortCpu.length > 34 ? shortCpu.slice(0, 34) + "…" : shortCpu), "",
-             `${cpu.cores || "?"} 核 / ${cpu.threads || "?"} 线程`, "", cpuName)}
+      ${stat("处理器", esc(cpuTitle.length > 34 ? cpuTitle.slice(0, 34) + "…" : cpuTitle), "",
+             `${sockets > 1 ? sockets + " 路 · " : ""}${cpu.cores || "?"} 核 / ${cpu.threads || "?"} 线程`,
+             "", cpuName)}
       ${stat("内存", fmtBytes(mem.total), "",
              `已用 ${memPct.toFixed(0)}% · 可用 ${fmtBytes(mem.available)}`)}
       ${stat("存储", fmtBytes(diskTotal), "", `${disks.length} 块物理设备`)}
       ${stat("显卡", esc(gpuName), "",
-             gpus.length > 1 ? `共 ${gpus.length} 个适配器` : "板载或集成",
+             gpuCount > 1 ? `共 ${gpuCount} 个适配器` : (gpuCount ? "单适配器" : "未检测到"),
              "", gpuFull)}
     </div>
 
     <div class="grid g23 mb12">
       ${card("核心配置", kvRows([
-        ["处理器", esc(cpuName), "plain"],
+        ["处理器", esc(cpuTitle), "plain"],
         ["主频", `${fmtHz(cpu.freq)}${cpu.freq_max ? " / 最高 " + fmtHz(cpu.freq_max) : ""}`],
-        ["核心", `${cpu.cores || "?"} 核 ${cpu.threads || "?"} 线程`],
+        ["路数", sockets > 1
+          ? `${sockets} 路${cpu.cores_per_socket ? " · 每路 " + cpu.cores_per_socket + " 核" : ""}`
+          : "单路"],
+        ["核心", `${cpu.cores || "?"} 核 / ${cpu.threads || "?"} 线程`],
         ["三级缓存", cpu.cache || "—"],
         ["内存", `${fmtBytes(mem.total)} · 已用 ${fmtBytes(mem.used)}`],
         ["交换分区", mem.swap_total ? `${fmtBytes(mem.swap_used)} / ${fmtBytes(mem.swap_total)}` : "未启用"],
@@ -428,6 +681,16 @@ async function pageOverview(main, force) {
           ${n.state === "up" ? tag("UP", "ok") : tag("DOWN", "warn")}</span></div>`).join("")
         : empty("未检测到网络接口"))}
     </div>
+
+    ${card("显示适配器", gpuCount ? table(
+      [{ t: "设备", name: true }, { t: "PCI 插槽" }, { t: "驱动" }, { t: "显存", num: true }],
+      (gpus.length ? gpus : nvs.map(n => ({ name: n.name, slot: n.pci }))).map((c, i) => {
+        const nv = nvByPci[pciShort(c.slot)] || nvs[i] || {};
+        const nm = String(c.name || nv.name || "—")
+          .replace(/^(NVIDIA|AMD|ATI|Intel)\s+(Corporation|Inc\.?|Advanced Micro Devices.*?)\s*/i, "");
+        return [esc(nm), c.slot || nv.pci || "—",
+                nv.driver || "—", nv.mem ? nv.mem + " MB" : "—"];
+      })) : empty("未检测到显示适配器"), { flush: true, style: "margin-top:12px" })}
   `;
   $("#btnRefresh").onclick = () => render(true);
   await renderRelatedTools(main, ["sys"], "系统与追踪 · 相关压测工具", force);
@@ -441,6 +704,8 @@ async function pageCpu(main, force) {
   const c = await api("/api/cpu");
   const per = c.per_core || [];
   const flags = c.flags || [];
+  const sockets = c.sockets || 1;
+  const pkgs = c.packages || [];
   const KEY = ["sse4_2", "avx", "avx2", "avx512f", "aes", "sha_ni", "vmx", "smep",
                "fma", "bmi2", "rdrand", "pdpe1gb", "f16c", "xsave"];
   const has = KEY.filter(k => flags.includes(k));
@@ -448,13 +713,14 @@ async function pageCpu(main, force) {
   main.innerHTML = `
     <div class="page-head">
       <div><h1 class="page-title">处理器</h1>
-        <p class="page-desc">${esc(c.model || "—")}</p></div>
+        <p class="page-desc">${sockets > 1 ? sockets + " 路 × " : ""}${esc(c.model || "—")}</p></div>
       <div class="actions"><button class="btn" id="btnRefresh">刷新</button></div>
     </div>
 
     <div class="grid g4 mb12">
       ${stat("核心 / 线程", `${c.cores || "?"} / ${c.threads || "?"}`, "",
-             esc(c.vendor || "—"))}
+             sockets > 1 ? `${sockets} 路 · 每路 ${c.cores_per_socket || "?"} 核` : "单路",
+             "", c.vendor || "")}
       ${stat("当前频率", fmtHz(c.freq), "",
              c.freq_max ? "最高 " + fmtHz(c.freq_max) : "无 cpufreq")}
       ${stat("使用率", (c.usage || 0).toFixed(0), "%", "总体负载",
@@ -468,6 +734,9 @@ async function pageCpu(main, force) {
       ${card("规格", kvRows([
         ["型号", esc(c.model || "—"), "plain"],
         ["厂商", esc(c.vendor || "—")],
+        ["路数", sockets > 1
+          ? `${sockets} 路${c.cores_per_socket ? " · 每路 " + c.cores_per_socket + " 核" : ""}`
+          : "单路"],
         ["架构", esc(c.arch || "—")],
         ["标称频率", c.mhz ? Math.round(c.mhz) + " MHz" : "—"],
         ["缓存", esc(c.cache || "—")],
@@ -478,12 +747,17 @@ async function pageCpu(main, force) {
       ) : empty("未读取到缓存信息"), { flush: true })}
     </div>
 
-    ${card("每核负载", per.length ? `<div class="grid" style="grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:8px">
-      ${per.map((v, i) => `<div class="row" style="gap:7px">
-        <span class="mono" style="font-size:10.5px;color:var(--fg-faint);flex:0 0 26px">
-          #${i}</span>${bar(v, usageKind(v))}
-        <span class="mono" style="font-size:10.5px;color:var(--fg-dim);flex:0 0 32px;text-align:right">
-          ${v.toFixed(0)}%</span></div>`).join("")}</div>`
+    ${sockets > 1 && pkgs.length ? card("每路处理器", table(
+      [{ t: "路" }, { t: "型号", name: true }, { t: "核心", num: true },
+       { t: "线程", num: true }, { t: "频率", num: true }, { t: "缓存" }],
+      pkgs.map(p => ["CPU" + p.id, esc(p.model || "—"), p.cores || "—", p.threads || "—",
+                     p.mhz ? Math.round(p.mhz) + " MHz" : "—", p.cache || "—"])
+    ), { flush: true, style: "margin-bottom:12px" }) : ""}
+
+    ${card("每核负载", per.length ? `<div class="core-grid">
+      ${per.map((v, i) => `<div class="core-cell">
+        <span class="core-id">#${i}</span>${bar(v, usageKind(v))}
+        <span class="core-pct">${v.toFixed(0)}%</span></div>`).join("")}</div>`
       : empty("未读到每核数据（需要 /proc/stat）"))}
 
     ${card("指令集与特性", `
@@ -513,11 +787,20 @@ async function pageMemory(main, force) {
   const pct = m.total ? m.used * 100 / m.total : 0;
   const buff = m.buffers || 0, cached = m.cached || 0;
   const swapPct = m.swap_total ? m.swap_used * 100 / m.swap_total : 0;
+  const mods = m.modules || [];
+  const slotTotal = m.slots_total || 0;
+  const slotUsed = m.slots_used !== undefined ? m.slots_used : mods.length;
+  const slotEmpty = m.slots_empty || 0;
+  const needAuth = !!m.need_auth && !mods.length;
+  const fromCache = m.source === "cache";
+  const canAuth = !!(m.priv && m.priv.can_authorize);
 
   main.innerHTML = `
     <div class="page-head">
       <div><h1 class="page-title">内存</h1>
-        <p class="page-desc">总量 ${fmtBytes(m.total)} · 已用 ${fmtBytes(m.used)}</p></div>
+        <p class="page-desc">总量 ${fmtBytes(m.total)} · 已用 ${fmtBytes(m.used)}${
+          mods.length ? ` · ${mods.length} 条内存` : ""}${
+          slotTotal ? ` · ${slotUsed}/${slotTotal} 槽` : ""}</p></div>
       <div class="actions"><button class="btn" id="btnRefresh">刷新</button></div>
     </div>
 
@@ -534,7 +817,7 @@ async function pageMemory(main, force) {
         ${barRow("已用", pct, fmtBytes(m.used), usageKind(pct))}
         ${barRow("缓冲", buff / m.total * 100, fmtBytes(buff), "blue")}
         ${barRow("缓存", cached / m.total * 100, fmtBytes(cached), "blue")}
-        ${m.swap_total ? barRow("Swap", swapPct, fmtBytes(m.swap_used), usageKind(swapPct)) : ""}
+        ${m.swap_total ? barRow("交换", swapPct, fmtBytes(m.swap_used), usageKind(swapPct)) : ""}
         <div style="margin-top:12px;border-top:1px solid var(--line-soft);padding-top:10px">
           ${kvRows([
             ["MemFree", fmtBytes(m.free)],
@@ -555,13 +838,31 @@ async function pageMemory(main, force) {
           约 1 秒，只读遍历内存，不影响系统</div>`)}
     </div>
 
-    ${card("内存条明细", (m.modules || []).length ? table(
+    ${card(slotTotal ? `内存条明细（${slotUsed}/${slotTotal} 槽）` : "内存条明细",
+      mods.length ? table(
       [{ t: "插槽", name: true }, { t: "容量" }, { t: "类型" }, { t: "频率" },
        { t: "厂商" }, { t: "型号" }, { t: "Rank" }],
-      m.modules.map(x => [esc(x.slot), x.size, x.type, x.speed,
+      mods.map(x => [esc(x.slot), x.size, x.type, x.speed,
                           esc(x.vendor), esc(x.part), x.rank])
-    ) : empty("需要 dmidecode 与 root 权限才能读取内存条信息"), { flush: true })}
+    ) : (needAuth ? authPanel("内存条明细",
+        "普通用户读不到 DMI 内存表：dmidecode 要读 /dev/mem，必须 root。",
+        "btnMemAuth", canAuth) : empty("这台机器没有提供 DMI 内存表（虚拟机常见）")),
+      { flush: true })}
+
+    ${fromCache ? `<div style="margin-top:10px">${note(
+      `内存条数据来自缓存（授权读取于 ${fmtAgo(m.cache_ts)}）。`
+      + `换过内存条就重新授权一次。`
+      + ` <button class="btn xs ghost" id="btnMemReauth">重新授权</button>`,
+      "")}</div>` : ""}
   `;
+  const memAuthBtn = $("#btnMemAuth");
+  if (memAuthBtn) {
+    memAuthBtn.onclick = () => authorizePriv("memory", { after: () => render(true) });
+  }
+  const memReauth = $("#btnMemReauth");
+  if (memReauth) {
+    memReauth.onclick = () => authorizePriv("memory", { after: () => render(true) });
+  }
   $("#btnRefresh").onclick = () => render(true);
   $("#btnMemBench").onclick = async (e) => {
     const btn = e.target, msg = $("#memBenchMsg");
@@ -600,14 +901,19 @@ async function pageStorage(main, force) {
     <div class="page-head">
       <div><h1 class="page-title">磁盘</h1>
         <p class="page-desc">${disks.length} 块物理设备 · SMART
-          ${r.smartctl ? "已启用" : "不可用"}${r.root ? "" : " · 非 root，健康数据可能读不到"}</p></div>
+          ${r.smartctl ? "已启用" : "不可用"}${r.need_auth ? " · 待授权" : ""}</p></div>
       <div class="actions"><button class="btn" id="btnRefresh">重新扫描</button></div>
     </div>
 
     ${!r.smartctl ? note(`未安装 <code>smartmontools</code>，健康度无法读取。安装后重试：
       <code>sudo apt install smartmontools</code>`, "warn") : ""}
-    ${r.smartctl && !r.root ? note(`读取 SMART 需要 root。可以这样启动：
-      <code>sudo hwbox --gui</code>`, "warn") : ""}
+    ${r.smartctl && r.need_auth ? authPanel("硬盘 SMART 健康",
+      "SMART 要直接和硬盘通信（SG_IO / NVMe 管理命令），普通用户没有这个权限。",
+      "btnSmartAuth", !!(r.priv && r.priv.can_authorize)) : ""}
+    ${r.smartctl && !r.need_auth && disks.some(d => d.source === "cache") ? note(
+      `健康数据来自缓存（授权读取于 ${fmtAgo((disks.find(d => d.source === "cache") || {}).cache_ts)}）。`
+      + `硬盘换过或状态有变化时，重新授权一次即可刷新。`
+      + ` <button class="btn xs ghost" id="btnSmartReauth">重新授权</button>`, "") : ""}
 
     <div class="grid g32">
       <div class="card">
@@ -617,6 +923,15 @@ async function pageStorage(main, force) {
       <div id="diskDetail"></div>
     </div>
   `;
+
+  const smartAuthBtn = $("#btnSmartAuth");
+  if (smartAuthBtn) {
+    smartAuthBtn.onclick = () => authorizePriv("disks", { after: () => render(true) });
+  }
+  const smartReauth = $("#btnSmartReauth");
+  if (smartReauth) {
+    smartReauth.onclick = () => authorizePriv("disks", { after: () => render(true) });
+  }
 
   const list = $("#devList");
   list.innerHTML = disks.map(d => `
@@ -706,7 +1021,7 @@ async function showDisk(node) {
     <div class="card" style="margin-top:12px">
       <div class="card-head"><span class="card-title">读写测速</span>
         <span class="right"><span style="font-size:10.5px;color:var(--fg-faint)">
-          测试文件建在 ${esc(s.usage ? "挂载点" : "临时目录")}，测完自动删除</span></span></div>
+          测试文件建在这块盘的文件系统里，测完自动删除</span></span></div>
       <div class="card-body">
         <div class="row" style="margin-bottom:10px">
           <span class="dim" style="font-size:11.5px">测试文件大小</span>
@@ -770,8 +1085,10 @@ async function showDisk(node) {
             ${stat("4K 随机写", fmtNum(Math.round(d.rand.write || 0)), "IOPS", "队列深度 1", "#35d39a")}
             ${stat("4K 随机读", fmtNum(Math.round(d.rand.read || 0)), "IOPS", "队列深度 1", "#35d39a")}
           </div>
+          ${d.rand && d.rand.direct === false ? note(
+            "这个文件系统不支持 O_DIRECT，4K 随机数值有一部分来自页缓存，只能横向对比。", "warn") : ""}
           <div style="font-size:11px;color:var(--fg-faint)">
-            测试目录 ${esc(d.mount)} · 得分 ${d.score}</div>`;
+            测试目录 ${esc(d.dir || d.mount)}（挂载点 ${esc(d.mount)}） · 得分 ${d.score}</div>`;
       }
     } catch (err) {
       out.innerHTML = note("测速失败：" + esc(err.message), "bad");
@@ -787,35 +1104,61 @@ async function showDisk(node) {
 async function pageGpu(main, force) {
   main.innerHTML = loading("正在读取显卡信息…");
   const g = await api("/api/gpu");
-  const cards = g.cards || [];
-  const drv = g.driver || {};
+  const pciShort = s => {
+    const p = String(s || "").split(":").filter(Boolean);
+    return p.length >= 2 ? p.slice(-2).join(":") : String(s || "");
+  };
+  const nvs = g.nvidia || [];
+  const used = new Set();
+  const cards = (g.cards || []).map(c => {
+    const nv = nvs.find(x => !used.has(String(x.index)) &&
+      pciShort(x.pci) && pciShort(x.pci) === pciShort(c.slot));
+    if (nv) used.add(String(nv.index));
+    return Object.assign({}, c, { nv: nv || null });
+  });
+  // lspci 缺失或没列全时，nvidia-smi 里的卡也补进来
+  nvs.forEach(n => {
+    if (!used.has(String(n.index))) {
+      cards.push({ name: n.name, slot: n.pci || "", pci_id: "", nv: n });
+    }
+  });
+  const drvVers = [...new Set(nvs.map(x => x.driver).filter(Boolean))];
+  const vram = nvs.reduce((a, x) => a + (parseInt(x.mem, 10) || 0), 0) * 1024 * 1024;
 
   main.innerHTML = `
     <div class="page-head">
       <div><h1 class="page-title">显卡</h1>
-        <p class="page-desc">${cards.length} 个显示适配器</p></div>
+        <p class="page-desc">${cards.length} 个显示适配器${
+          nvs.length ? ` · ${nvs.length} 块 NVIDIA` : ""}</p></div>
       <div class="actions"><button class="btn" id="btnRefresh">刷新</button></div>
     </div>
 
-    ${cards.length ? `<div class="grid g2">${cards.map((c, i) => card(
-      c.name || "适配器 " + (i + 1),
-      kvRows([
-        ["PCI 插槽", esc(c.slot || "—")],
-        ["PCI ID", esc(c.pci_id || "—")],
-        ["驱动", esc(drv.driver || "—")],
-      ]), { right: tag(i === 0 ? "主显示" : "副", i === 0 ? "cyan" : "") }
-    )).join("")}</div>` : empty("未检测到显卡（lspci 不可用或为纯核显服务器）")}
+    ${cards.length ? `<div class="grid g4 mb12">
+      ${stat("显示适配器", cards.length, "个", "PCI 枚举")}
+      ${stat("NVIDIA", nvs.length, "块", nvs.length ? "nvidia-smi" : "未检测到")}
+      ${stat("驱动版本", drvVers.length ? drvVers.join(" / ") : "—", "",
+             nvs.length ? "统一驱动" : "无专有驱动")}
+      ${stat("NVIDIA 总显存", vram ? fmtBytes(vram) : "—", "", "所有卡合计")}
+    </div>` : ""}
 
-    ${Object.keys(drv).length ? card("运行状态", table(
-      [{ t: "项目" }, { t: "数值", name: true }],
-      [["型号", esc(drv.name || "—")], ["驱动版本", drv.driver || "—"],
-       ["显存", drv.mem ? drv.mem + " MB" : "—"],
-       ["温度", drv.temp ? drv.temp + " °C" : "—"],
-       ["利用率", drv.util !== undefined ? drv.util + " %" : "—"]]
-    ), { flush: true, style: "margin-top:12px" }) : ""}
+    ${cards.length ? `<div class="grid g2">${cards.map((c, i) => {
+      const nv = c.nv || {};
+      return card(
+        c.name || nv.name || "适配器 " + (i + 1),
+        kvRows([
+          ["PCI 插槽", esc(c.slot || nv.pci || "—")],
+          ["PCI ID", esc(c.pci_id || "—")],
+          ["驱动", esc(nv.driver || "—")],
+          ["显存", nv.mem ? nv.mem + " MB" : "—"],
+          ["温度", nv.temp ? nv.temp + " °C" : "—"],
+          ["利用率", nv.util !== undefined && nv.util !== "" ? nv.util + " %" : "—"],
+        ]), { right: tag(nv.mem ? "NVIDIA" : (i === 0 ? "主显示" : "副"),
+                         nv.mem ? "cyan" : "") }
+      );
+    }).join("")}</div>` : empty("未检测到显卡（lspci 不可用或为纯核显服务器）")}
 
     ${!g.has_nvidia ? note(`未检测到 <code>nvidia-smi</code>。NVIDIA 卡的实时状态需要专有驱动，
-      装好后这里会多出显存、温度与利用率。`, "") : ""}
+      装好后这里会多出每块卡的显存、温度与利用率。`, "") : ""}
   `;
   $("#btnRefresh").onclick = () => render(true);
   await renderRelatedTools(main,
@@ -948,7 +1291,7 @@ async function pageBench(main) {
             <div style="min-width:0">
               <div style="font-size:15px;font-weight:650;color:var(--fg-mute)" id="gradeText">尚未测试</div>
               <div style="font-size:11.5px;color:var(--fg-mute);margin-top:5px;line-height:1.6"
-                id="gradeDesc">点击右上角开始，约 10 秒</div>
+                id="gradeDesc">点击右上角开始，约 40 秒</div>
             </div>
           </div>
         </div>
@@ -1257,22 +1600,33 @@ function relConsoleHtml() {
       <button class="btn xs" id="jcStop">停止</button>
       <button class="btn xs ghost" id="jcHide">收起</button>
     </div>
+    <div class="jc-live" id="jcLive"></div>
     <pre id="jcLog">${esc(toolLog)}</pre>
   </div>`;
+}
+
+/* 执行窗口公共渲染：浮到右下角、自动滚到底、跑起来就开实时指标 */
+function jcFrame(title, text, state) {
+  const box = $("#jobCon");
+  if (!box) return;
+  box.hidden = false;
+  box.classList.add("dock");
+  $("#jcTitle").textContent = title || "";
+  $("#jcState").textContent = state || "";
+  const pre = $("#jcLog");
+  pre.textContent = text || "";
+  pre.scrollTop = pre.scrollHeight;
+  // 只在真的「在跑 / 在等授权」时拉实时指标：还没提权成功时不要假装在运行
+  const running = !!state && /运行|等待|执行|启动/.test(state)
+    && !/完成|失败|取消|结束|退出|超时/.test(state);
+  if (running) liveStart(); else liveStop();
 }
 
 function relShowLog(title, text, state) {
   toolLog = text || "";
   toolLogTitle = title || "";
   toolLogState = state || "";
-  const box = $("#jobCon");
-  if (!box) return;
-  box.hidden = false;
-  $("#jcTitle").textContent = title || "";
-  $("#jcState").textContent = state || "";
-  const pre = $("#jcLog");
-  pre.textContent = text || "";
-  pre.scrollTop = pre.scrollHeight;
+  jcFrame(title, text, state);
 }
 
 async function relCopyText(txt, row) {
@@ -1284,16 +1638,13 @@ async function relCopyText(txt, row) {
 }
 
 async function relStartJob(path, body, title) {
-  relShowLog(title, "", "启动…");
+  relShowLog(title, "正在准备…（要 root 的话会先弹一次密码框）", "准备…");
   const box = $("#jobCon");
   if (box) box.scrollIntoView({ block: "nearest", behavior: "smooth" });
-  toast("已提交：" + title);
   try {
-    const r = await api(path, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
+    const r = await postJob(path, body);
+    if (!r || !r.job) throw new Error((r && r.error) || "任务没启动起来");
+    toast("已提交：" + title);
     jobId = r.job.id;
     let seen = -1, authToasted = false;
     const snap = await pollJob(jobId, j => {
@@ -1334,6 +1685,7 @@ function relBind(root) {
   };
   const hide = $("#jcHide");
   if (hide) hide.onclick = () => {
+    liveStop();
     toolLog = "";
     const b = $("#jobCon");
     if (b) b.hidden = true;
@@ -1605,20 +1957,14 @@ async function pageTools(main) {
     ["加压", "warn", "会占满 CPU / GPU / 磁盘，别在业务高峰跑"],
     ["改引导", "bad", "要改引导项并重启，进专用环境里做"],
     ["写固件", "bad", "写固件不可逆，务必先备份"],
+    ["需编译", "mute", "发行版没包，要先自己 build"],
   ].map(x => `<span class="lg"><b class="${x[1]}">${x[0]}</b>${x[2]}</span>`).join("");
 
   function showLog(title, text, state) {
     toolLog = text || "";
     toolLogTitle = title || "";
     toolLogState = state || "";
-    const box = $("#jobCon");
-    if (!box) return;
-    box.hidden = false;
-    $("#jcTitle").textContent = title || "";
-    $("#jcState").textContent = state || "";
-    const pre = $("#jcLog");
-    pre.textContent = text || "";
-    pre.scrollTop = pre.scrollHeight;
+    jcFrame(title, text, state);
   }
 
   async function copyText(txt, row) {
@@ -1636,16 +1982,15 @@ async function pageTools(main) {
   }
 
   async function startJob(path, body, title) {
-    showLog(title, "", "启动…");
+    // 先把执行窗口摆出来（用户要知道输出会去哪），但别说「已提交」——
+    // 要 root 的时候这一步还在等密码框，说提交了就误导
+    showLog(title, "正在准备…（要 root 的话会先弹一次密码框）", "准备…");
     const box = $("#jobCon");
     if (box) box.scrollIntoView({ block: "nearest", behavior: "smooth" });
-    toast("已提交：" + title);
     try {
-      const r = await api(path, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(body),
-      });
+      const r = await postJob(path, body);
+      if (!r || !r.job) throw new Error((r && r.error) || "任务没启动起来");
+      toast("已提交：" + title);
       jobId = r.job.id;
       let seen = -1;
       let authToasted = false;
@@ -1684,6 +2029,9 @@ async function pageTools(main) {
   }
 
   function bind(s) {
+    // 重绘后把键盘选中行找回来，不然后续按键没有落点
+    const rows = toolsRows();
+    if (rows.length) toolsSelect(toolSel, false);
     $("#btnRefresh").onclick = () => { toolLog = ""; draw(); };
     $("#btnInstallAll") && ($("#btnInstallAll").onclick = async () => {
       const n = (s.aptable || []).length;
@@ -1694,7 +2042,7 @@ async function pageTools(main) {
       if (!ok) return;
       startJob("/api/tools/install", {}, "安装源里可得的 " + n + " 个包");
     });
-    $("#jcHide").onclick = () => { toolLog = ""; $("#jobCon").hidden = true; };
+    $("#jcHide").onclick = () => { liveStop(); toolLog = ""; $("#jobCon").hidden = true; };
     $("#jcStop").onclick = () => {
       if (!jobId) return;
       api("/api/job/cancel", { method: "POST", body: JSON.stringify({ id: jobId }) });
@@ -1745,7 +2093,7 @@ async function pageTools(main) {
     <div class="page-head">
       <div><h1 class="page-title">外部工具</h1>
         <p class="page-desc">${s.total || 0} 个工具，已装 ${s.have || 0} 个；能在界面里直接跑 ${canRun} 个，
-          其余给命令</p></div>
+          其余给命令。部件 → 工具对照表：终端里 <code>hwbox --map</code></p></div>
       <div class="actions">
         <button class="btn" id="btnRefresh">重新扫描</button>
         ${(s.apt_cover && s.bulk) ? `<button class="btn primary" id="btnInstallAll">
@@ -1755,11 +2103,15 @@ async function pageTools(main) {
 
     ${!s.root ? note(
       s.can_install
-        ? `当前是<b>普通用户</b>：安装软件包、以及少数要 root 的工具（SMART 直读、nvme-cli 等）需要提权，
-           点「安装」时会弹一次系统授权框（走 ${esc(s.elevate || "pkexec")}）。授权框没弹出来、
-           或者点了没反应，就关掉窗口改用 <code>sudo hwbox --gui</code> 启动，所有按钮都能直接用。`
-        : `当前是<b>普通用户</b>，而且这台机器上没有 pkexec / sudo 可用 —— 安装和要 root 的工具跑不了。
-           请改用 <code>sudo hwbox --gui</code> 启动。`, s.can_install ? "warn" : "bad") : ""}
+        ? (s.elevate === "pkexec"
+          ? `当前是<b>普通用户</b>：装包和少数要 root 的工具（perf、i7z、storcli 等）会在点击时
+             弹一次<b>系统授权框</b>，输密码即可，其余都能直接用。没看到弹窗就改用
+             <code>sudo hwbox --gui</code> 启动。`
+          : `当前是<b>普通用户</b>：装包和少数要 root 的工具（perf、i7z、storcli 等）第一次点击时
+             会弹一个<b>密码框</b>，输一次 sudo 密码，本次打开页面内都有效（不保存、刷新即失效）。
+             其余工具不用 root，点了直接跑。`)
+        : `当前是<b>普通用户</b>，且这台机器上没有 pkexec / sudo 可用 —— 装包和要 root 的工具跑不了。
+           请改用 <code>sudo hwbox --gui</code> 启动。`, s.can_install ? "" : "bad") : ""}
 
     <div class="job-console" id="jobCon" ${toolLog ? "" : "hidden"}>
       <div class="jc-top">
@@ -1770,7 +2122,16 @@ async function pageTools(main) {
         <button class="btn xs" id="jcStop">停止</button>
         <button class="btn xs ghost" id="jcHide">收起</button>
       </div>
+      <div class="jc-live" id="jcLive"></div>
       <pre id="jcLog">${esc(toolLog)}</pre>
+    </div>
+
+    <div class="kbd-hint">
+      <span>键盘操作：</span>
+      <span><kbd>↑</kbd><kbd>↓</kbd> 选行</span>
+      <span><kbd>Enter</kbd> 一键运行 / 安装</span>
+      <span><kbd>i</kbd> 安装</span><span><kbd>r</kbd> 运行</span>
+      <span><kbd>c</kbd> 复制命令</span><span><kbd>o</kbd> 官网</span>
     </div>
 
     <div class="grid g4 mb12">
@@ -1911,6 +2272,65 @@ function pollJob(id, onTick, every) {
 /* ============================================================
    路由与启动
    ============================================================ */
+/* ---------- 工具页：↑↓ 选行、Enter 一键跑/装、i 安装 r 运行 c 复制 o 官网 ---------- */
+let toolSel = 0;
+
+function toolsRows() {
+  return Array.prototype.slice.call(document.querySelectorAll(".tool-row"));
+}
+
+function toolsSelect(i, scroll) {
+  const rows = toolsRows();
+  if (!rows.length) return;
+  toolSel = Math.max(0, Math.min(rows.length - 1, i));
+  rows.forEach((r, k) => r.classList.toggle("sel", k === toolSel));
+  if (scroll !== false) rows[toolSel].scrollIntoView({ block: "nearest" });
+}
+
+function toolsAct(kind) {
+  const row = toolsRows()[toolSel];
+  if (!row) return;
+  const name = ((row.querySelector(".tn b") || {}).textContent || "").trim();
+  let btn;
+  if (kind === "run") btn = row.querySelector("button[data-run]");
+  else if (kind === "install") btn = row.querySelector("button[data-install]");
+  else if (kind === "copy") btn = row.querySelector("button[data-copy]");
+  else if (kind === "web") btn = row.querySelector("a.btn");
+  else {
+    btn = row.querySelector("button[data-run]")
+      || row.querySelector("button[data-install]")
+      || row.querySelector("button[data-copy]");
+  }
+  if (!btn || btn.disabled) {
+    const what = kind === "install" ? "安装" : kind === "run" ? "运行" : "执行";
+    toast(name + "：这一项不能直接" + what + "，把鼠标移到行尾按钮上看原因", "warn", 3800);
+    return;
+  }
+  btn.click();
+  // 加压类第一次点只是「上膛」，键盘用户看不到鼠标的悬停提示，得明说要再按一次
+  if (btn.dataset && btn.dataset.danger === "1" && btn.dataset.armed === "1") {
+    toast(name + " 是加压测试，再按一次 " + (kind === "run" ? "r" : "Enter")
+          + " 确认运行（4 秒内）", "warn", 4200);
+  }
+}
+
+document.addEventListener("keydown", ev => {
+  if (S.page !== "tools") return;
+  const t = ev.target;
+  if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
+  if (document.querySelector(".modal-mask")) return;
+  const rows = toolsRows();
+  if (!rows.length) return;
+  const k = ev.key;
+  if (k === "ArrowDown" || k === "j") { ev.preventDefault(); toolsSelect(toolSel + 1); }
+  else if (k === "ArrowUp" || k === "k") { ev.preventDefault(); toolsSelect(toolSel - 1); }
+  else if (k === "Enter") { ev.preventDefault(); toolsAct("any"); }
+  else if (k === "i" || k === "I") { ev.preventDefault(); toolsAct("install"); }
+  else if (k === "r" || k === "R") { ev.preventDefault(); toolsAct("run"); }
+  else if (k === "c" || k === "C") { ev.preventDefault(); toolsAct("copy"); }
+  else if (k === "o" || k === "O") { ev.preventDefault(); toolsAct("web"); }
+});
+
 const PAGES = {
   overview: pageOverview,
   cpu: pageCpu,

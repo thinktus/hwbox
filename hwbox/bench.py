@@ -192,6 +192,31 @@ def disk_seq(path, size_mb=256, cancel=None, on_progress=None):
     return res
 
 
+def _open_direct(path, flags):
+    """尽量用 O_DIRECT 打开。
+
+    不加 O_DIRECT 的随机读全打在页缓存上，测出来的是内存速度
+    （4K 随机读轻松报到 70 万 IOPS），对判断盘的好坏没有意义。
+    tmpfs 之类不支持 O_DIRECT 的文件系统会在第一次读写时报 EINVAL，
+    调用方负责回退。
+    """
+    direct = getattr(os, "O_DIRECT", 0)
+    if direct:
+        try:
+            return os.open(path, flags | direct), True
+        except OSError:
+            pass
+    return os.open(path, flags), False
+
+
+def _aligned_buf(n, fill):
+    """O_DIRECT 要求缓冲区按页对齐：mmap 申请出来的正好是对齐的。"""
+    import mmap
+    m = mmap.mmap(-1, n)
+    m[:] = fill[:n]
+    return m
+
+
 def disk_rand(path, size_mb=64, cancel=None):
     """4K 随机读写 IOPS。"""
     if not path or not os.path.isdir(path):
@@ -203,9 +228,23 @@ def disk_rand(path, size_mb=64, cancel=None):
     ops_target = min(8000, total_blocks * 2)
     res = {}
     try:
+        # 先把文件铺满并落盘，随机写就不会掺进分配空间的耗时
         with open(tmp, "wb") as f:
             f.write(buf * min(total_blocks, 4096))
-        fd = os.open(tmp, os.O_RDWR)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        bufm = _aligned_buf(blk, buf)
+        mv = memoryview(bufm)
+        fd, direct = _open_direct(tmp, os.O_RDWR)
+        try:
+            os.pwrite(fd, mv, 0)          # 探一下 O_DIRECT 到底能不能用
+        except OSError:
+            os.close(fd)
+            fd, direct = os.open(tmp, os.O_RDWR), False
+        res["direct"] = direct
         # 随机写
         rnd = 7919
         t0 = time.perf_counter()
@@ -215,7 +254,7 @@ def disk_rand(path, size_mb=64, cancel=None):
                 break
             rnd = (rnd * 1103515245 + 12345) & 0x7FFFFFFF
             off = (rnd % total_blocks) * blk
-            os.pwrite(fd, buf, off)
+            os.pwrite(fd, mv, off)
             n += 1
         dt = max(1e-6, time.perf_counter() - t0)
         res["write_iops"] = n / dt
@@ -227,12 +266,20 @@ def disk_rand(path, size_mb=64, cancel=None):
                 break
             rnd = (rnd * 1103515245 + 12345) & 0x7FFFFFFF
             off = (rnd % total_blocks) * blk
-            os.pread(fd, blk, off)
+            if direct:
+                os.preadv(fd, [mv], off)
+            else:
+                os.pread(fd, blk, off)
             n += 1
         dt = max(1e-6, time.perf_counter() - t0)
         res["read_iops"] = n / dt
         os.close(fd)
-    except (OSError, AttributeError) as e:
+        try:
+            mv.release()
+            bufm.close()
+        except Exception:
+            pass
+    except (OSError, AttributeError, ValueError) as e:
         res["error"] = str(e)
     finally:
         try:

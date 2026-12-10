@@ -11,6 +11,7 @@
 
 import argparse
 import os
+import shutil
 import socket
 import sys
 import time
@@ -50,6 +51,86 @@ def lan_ips():
     return out or ["127.0.0.1"]
 
 
+def read_sudo_password():
+    """在终端里问一次 sudo 密码；不是终端（管道/重定向）时从 stdin 读一行。"""
+    import getpass
+    try:
+        if sys.stdin.isatty():
+            return getpass.getpass("sudo 密码（不显示）：")
+        line = sys.stdin.readline()
+        return line.rstrip("\n")
+    except (KeyboardInterrupt, EOFError):
+        return None
+
+
+def cmd_authorize():
+    """一次性授权：读内存条 + SMART 并写缓存，之后普通用户直接可用。"""
+    from hwbox import collect as COL
+    from hwbox import disk as DK
+    from hwbox import priv as P
+
+    nodes = [d["node"] for d in DK.list_disks()]
+    if P.sudo_n_ok():
+        print("当前身份已能免密提权，直接读取…")
+        pwd = None
+    else:
+        if not shutil.which("sudo"):
+            print("这台机器上没有 sudo，没法用密码提权。")
+            print("可以改用：sudo hwbox    （整个界面以 root 运行）")
+            return 1
+        import getpass
+        user = getpass.getuser()
+        print("读取内存条明细和硬盘 SMART 需要 root 权限。")
+        print("请输入 %s 的 sudo 密码：只用于这一次提权，不保存、不写日志。" % user)
+        pwd = read_sudo_password()
+        if not pwd:
+            print("已取消。")
+            return 1
+
+    print("")
+    mem = P.authorize_memory(pwd)
+    if mem.get("ok"):
+        slots = COL.mem_slots()
+        used = sum(1 for s in slots if s.get("populated"))
+        print("内存条：读到 %d 条（共 %d 个插槽）" % (used, len(slots)))
+    else:
+        print("内存条：%s" % (mem.get("error") or "没读到"))
+
+    if not nodes:
+        print("硬盘：没有可读的物理磁盘")
+    elif not DK.smartctl_available():
+        print("硬盘：没装 smartmontools（sudo apt install smartmontools）")
+    else:
+        res = P.authorize_smart(nodes, pwd)
+        if res.get("ok"):
+            print("硬盘：%d 块读到%s" % (
+                len(res["done"]),
+                "，%d 块失败" % len(res["failed"]) if res["failed"] else ""))
+            for f in res["failed"][:3]:
+                print("  %s：%s" % (f["node"], f["error"]))
+        else:
+            print("硬盘：%s" % (res.get("error") or "没读到"))
+
+    print("")
+    print("缓存目录：%s" % (P.cache_dir() or "（不可写）"))
+    print("之后直接运行 hwbox / hwbox --gui 就能看到这些数据，不用再输密码。")
+    print("要作废就运行：hwbox --forget")
+    return 0
+
+
+def cmd_forget():
+    from hwbox import collect as COL
+    from hwbox import disk as DK
+    from hwbox import priv as P
+
+    d = P.cache_dir()
+    P.clear_cache()
+    COL.reset_mem_cache()
+    DK.clear_smart_cache()
+    print("已清除授权缓存：%s" % (d or "（没有缓存目录）"))
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(
         prog="hwbox", description="Linux 硬件检测工具箱（终端版 / 图形版）",
@@ -62,11 +143,23 @@ def main(argv=None):
   sudo hwbox --gui         图形界面 + 完整健康数据
   hwbox --report out.txt   直接生成文本报告
   hwbox --report out.html  生成排版版报告（可打印成 PDF）
+  hwbox --authorize        输一次 sudo 密码，缓存内存条与 SMART
+                           （之后普通用户启动也能看到，不用再输）
+  hwbox --forget           清除上面那份授权缓存
   hwbox --serve            网页服务：本机 http://127.0.0.1:27182/，
                            局域网 http://本机IP:27182/（不用口令）
   hwbox --demo --gui       用示例数据预览图形界面（任何系统可用）
+  hwbox --map              硬件 → 工具映射表（哪块硬件用哪个工具，本机装没装）
+  hwbox --map-md           同一张表输出 Markdown，方便贴文档
 """)
     ap.add_argument("--demo", action="store_true", help="使用示例数据")
+    ap.add_argument("--authorize", action="store_true",
+                    help="输入一次 sudo 密码，读取内存条与 SMART 并缓存")
+    ap.add_argument("--forget", action="store_true", help="清除授权缓存")
+    ap.add_argument("--map", action="store_true",
+                    help="打印硬件 → 工具映射表（含本机安装状态）")
+    ap.add_argument("--map-md", action="store_true",
+                    help="硬件 → 工具映射表，Markdown 格式")
     ap.add_argument("--gui", action="store_true", help="打开图形界面窗口")
     ap.add_argument("--serve", action="store_true",
                     help="以网页服务方式运行，局域网内其它机器也能直接打开")
@@ -89,6 +182,24 @@ def main(argv=None):
 
     if args.version:
         print("hwbox %s" % __import__("hwbox").VERSION)
+        return 0
+
+    if args.forget:
+        return cmd_forget()
+
+    if args.authorize:
+        return cmd_authorize()
+
+    if args.map or args.map_md:
+        from hwbox import toolsmap as TM
+        if args.map_md:
+            print(TM.render_md())
+        else:
+            try:
+                cols = shutil.get_terminal_size((100, 24)).columns
+            except Exception:
+                cols = 100
+            print(TM.render_text(cols))
         return 0
 
     if args.demo or os.environ.get("HWBOX_DEMO") == "1":

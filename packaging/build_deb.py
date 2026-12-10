@@ -46,11 +46,13 @@ LAYOUT = {
     "hwbox/disk.py": "usr/lib/hwbox/hwbox/disk.py",
     "hwbox/health.py": "usr/lib/hwbox/hwbox/health.py",
     "hwbox/pages.py": "usr/lib/hwbox/hwbox/pages.py",
+    "hwbox/priv.py": "usr/lib/hwbox/hwbox/priv.py",
     "hwbox/report.py": "usr/lib/hwbox/hwbox/report.py",
     "hwbox/report_html.py": "usr/lib/hwbox/hwbox/report_html.py",
     "hwbox/desktop.py": "usr/lib/hwbox/hwbox/desktop.py",
     "hwbox/server.py": "usr/lib/hwbox/hwbox/server.py",
     "hwbox/tools.py": "usr/lib/hwbox/hwbox/tools.py",
+    "hwbox/toolsmap.py": "usr/lib/hwbox/hwbox/toolsmap.py",
     "hwbox/ui.py": "usr/lib/hwbox/hwbox/ui.py",
     "hwbox/util.py": "usr/lib/hwbox/hwbox/util.py",
     "hwbox/web/index.html": "usr/lib/hwbox/hwbox/web/index.html",
@@ -62,9 +64,17 @@ LAYOUT = {
 }
 
 # 生成的两个启动器
+# PATH 里的 python3 可能是某个自带解释器（开发环境 / 容器里很常见），没装 gi，
+# 那样 hwbox --gui 会悄悄退回浏览器标签页。两个启动器都要挑一个能 import gi 的。
 LAUNCHER_TUI = """#!/bin/sh
-# hwbox 终端界面
-exec python3 /usr/lib/hwbox/hwbox.py "$@"
+# hwbox 终端界面（也带 --gui）
+PY=python3
+if ! "$PY" -c 'import gi' >/dev/null 2>&1; then
+    for p in /usr/bin/python3 /usr/local/bin/python3; do
+        if [ -x "$p" ] && "$p" -c 'import gi' >/dev/null 2>&1; then PY="$p"; break; fi
+    done
+fi
+exec "$PY" /usr/lib/hwbox/hwbox.py "$@"
 """
 
 LAUNCHER_GUI = """#!/bin/sh
@@ -328,8 +338,11 @@ PREFIX=${PREFIX:-/usr/local}
 
 echo "安装到 $PREFIX ..."
 sudo=""
-[ -w "$PREFIX" ] || sudo="sudo"
-$sudo mkdir -p "$PREFIX/lib/hwbox" "$PREFIX/bin"
+if ! ( mkdir -p "$PREFIX/lib/hwbox" "$PREFIX/bin" \
+        && [ -w "$PREFIX/lib/hwbox" ] && [ -w "$PREFIX/bin" ] ) 2>/dev/null; then
+    sudo="sudo"
+    $sudo mkdir -p "$PREFIX/lib/hwbox" "$PREFIX/bin"
+fi
 $sudo cp -r "$HERE/hwbox" "$HERE/hwbox.py" "$PREFIX/lib/hwbox/"
 
 $sudo tee "$PREFIX/bin/hwbox" >/dev/null <<EOF

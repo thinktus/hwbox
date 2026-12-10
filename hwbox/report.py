@@ -59,10 +59,18 @@ def build_text(hide_serial=False):
 
     # CPU
     c = COL.cpu_info()
+    sockets = c.get("sockets") or 1
     L.append("[ 处理器 ]")
-    L.append(_r("型号", c.get("model") or "未知"))
+    L.append(_r("型号", ("%d × " % sockets if sockets > 1 else "") +
+                (c.get("model") or "未知")))
     L.append(_r("厂商", c.get("vendor") or "—"))
+    L.append(_r("路数", "%d 路" % sockets if sockets > 1 else "单路"))
     L.append(_r("核心", "%s 核 / %s 线程" % (c.get("cores"), c.get("threads"))))
+    for p in c.get("packages") or []:
+        if sockets > 1:
+            L.append("    CPU%s  %s  %s 核 / %s 线程" % (
+                p.get("id", "?"), p.get("model", "—"),
+                p.get("cores", "—"), p.get("threads", "—")))
     if COL.cpu_freq_now():
         L.append(_r("当前频率", U.fmt_hz(COL.cpu_freq_now())))
     if c.get("cache"):
@@ -92,9 +100,13 @@ def build_text(hide_serial=False):
         if m.get("swap_total"):
             L.append(_r("交换分区", "%s / %s" % (U.fmt_bytes(m.get("swap_used")),
                                               U.fmt_bytes(m["swap_total"]))))
-    mods = COL.mem_modules()
+    slots = COL.mem_slots()
+    mods = [mo for mo in slots if mo.get("populated")] if slots else COL.mem_modules()
     if mods:
         L.append(_r("内存条", "%d 条" % len(mods)))
+        if slots:
+            L.append(_r("插槽", "共 %d 个，已插 %d，空 %d" % (
+                len(slots), len(mods), len(slots) - len(mods))))
         for mo in mods:
             L.append("    " + "  ".join([
                 U.dpad(mo.get("Locator", "—"), 6),
@@ -103,6 +115,14 @@ def build_text(hide_serial=False):
                 U.dpad(mo.get("Speed", mo.get("Configured Memory Speed", "—")), 12),
                 str(mo.get("Part Number", "—")),
             ]))
+    else:
+        st = COL.mem_status()
+        if not U.have("dmidecode"):
+            L.append(_r("内存条", "未读取（没装 dmidecode）"))
+        elif st.get("need_auth"):
+            L.append(_r("内存条", "未读取（执行 hwbox --authorize 后可读）"))
+        else:
+            L.append(_r("内存条", "本机没有提供 DMI 内存表"))
     L.append("")
 
     # 磁盘
@@ -150,13 +170,15 @@ def build_text(hide_serial=False):
 
     # 显卡
     gpus = COL.gpu_list()
-    nv = COL.gpu_driver()
+    nv = COL.gpu_nvidia()
     L.append("[ 显卡 ]")
     for g in gpus:
         L.append(_r(g.get("slot", "—"), "%s  [%s]" % (g.get("name", "—"), g.get("pci_id", "—"))))
-    if nv:
-        L.append(_r("NVIDIA", "%s  驱动 %s  显存 %s MB" % (
-            nv.get("name", "—"), nv.get("driver", "—"), nv.get("mem", "—"))))
+    for i, x in enumerate(nv):
+        L.append(_r("NVIDIA #%s" % x.get("index", i),
+                    "%s  驱动 %s  显存 %s MB  温度 %s  利用率 %s%%" % (
+                        x.get("name", "—"), x.get("driver", "—"), x.get("mem", "—"),
+                        x.get("temp", "—"), x.get("util", "—"))))
     if not gpus and not nv:
         L.append("  未发现独立显卡")
     L.append("")
@@ -194,6 +216,7 @@ def build_text(hide_serial=False):
     # 评估
     L.append("[ 评估 ]")
     issues = 0
+    unknown = []
     for d in disks:
         s = DK.smart(d["node"])
         lvl, msg = DK.smart_verdict(s)
@@ -202,6 +225,20 @@ def build_text(hide_serial=False):
             issues += 1
         elif lvl == "warn":
             L.append("  [注意] %s %s" % (d["node"], msg))
+            issues += 1
+        elif lvl == "unknown":
+            unknown.append(d["node"])
+    if unknown:
+        # 读不到必须说出来，否则报告看着「各项正常」，其实健康数据是空的
+        if not DK.smartctl_available():
+            why = "未安装 smartmontools"
+        elif DK.smart(unknown[0]).get("need_auth"):
+            why = "执行 hwbox --authorize 后可读"
+        else:
+            why = "这些盘不提供 SMART"
+        L.append("  [注意] %d 块盘的 SMART 读不到（%s）：%s"
+                 % (len(unknown), why, "、".join(unknown)))
+        issues += 1
     if t is not None and t >= 80:
         L.append("  [注意] 处理器温度 %.0f°C" % t)
         issues += 1

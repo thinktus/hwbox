@@ -5,6 +5,7 @@ import os
 import re
 import time
 
+from . import priv as PRIV
 from . import util as U
 from .util import IS_LINUX, read, read_line, read_int, run, run_ok
 
@@ -142,6 +143,33 @@ def primary_mount(disk_node):
     return mounts[0]
 
 
+def writable_dir(disk_node):
+    """在这块盘的文件系统里找一个当前用户可写的目录，用于测速。
+
+    返回 (目录, 主挂载点)；找不到返回 (None, 主挂载点)。
+
+    只认跟主挂载点同一个 st_dev 的目录：/tmp 常常是 tmpfs，
+    随手往那儿写，测出来的是内存速度，不是这块盘的速度。
+    """
+    base = primary_mount(disk_node) or "/"
+    try:
+        target = os.stat(base).st_dev
+    except OSError:
+        target = None
+    cands = [p["mount"] for p in partitions(disk_node) if p["mount"]]
+    cands += [os.path.expanduser("~"), "/var/tmp", "/tmp"]
+    for c in cands:
+        try:
+            if not c or not os.path.isdir(c) or not os.access(c, os.W_OK):
+                continue
+            if target is not None and os.stat(c).st_dev != target:
+                continue
+            return c, base
+        except OSError:
+            continue
+    return None, base
+
+
 def usage(mount):
     """(总量, 已用, 可用, 百分比)"""
     if not mount:
@@ -167,6 +195,41 @@ _SMART_CACHE = {}
 SMART_TTL = 20.0
 
 
+def clear_smart_cache():
+    """授权成功、用户点刷新时清掉，让下一次读取真的重跑 smartctl。"""
+    _SMART_CACHE.clear()
+
+
+def _smart_json_ok(rc, out):
+    """smartctl -j 的输出能不能用。
+
+    注意：设备打不开（普通用户没权限）时 smartctl 也会吐一份合法 JSON，
+    只是 exit_status 里带了「打开失败」的位。必须按 exit_status 判断，
+    否则会把一份错误报告当成正常数据。
+    位含义：1 命令行错误 / 2 设备打不开 / 4 部分 SMART 命令失败 /
+            8 健康检查未通过 / 16 预失效属性 / 32 寿命属性 / 64 自检记录
+    1 和 2 是「没读到」，其余都还能用。
+    """
+    out = (out or "").strip()
+    if not out.startswith("{"):
+        return False
+    try:
+        j = json.loads(out)
+    except Exception:
+        return False
+    st = (j.get("smartctl") or {}).get("exit_status")
+    if st is None:
+        return True
+    try:
+        return (int(st) & 3) == 0
+    except (TypeError, ValueError):
+        return True
+
+
+def _smart_text_ok(rc, out):
+    return "=== START OF INFORMATION SECTION ===" in (out or "")
+
+
 def smart(node_name, force_scan=False):
     """读取 SMART（带短周期缓存）。返回 dict；无 smartctl 或无权限时带 error 字段。"""
     now = time.time()
@@ -184,7 +247,8 @@ def _smart_read(node_name):
          "health": None, "temp": None, "power_on_hours": None,
          "power_cycles": None, "attrs": [], "model": "", "serial": "",
          "firmware": "", "protocol": "", "capacity": None,
-         "reallocated": None, "pending": None, "wear": None, "errors_log": None}
+         "reallocated": None, "pending": None, "wear": None, "errors_log": None,
+         "source": "", "cache_ts": 0.0, "need_auth": False}
 
     if not IS_LINUX:
         d["error"] = "非 Linux 环境"
@@ -193,21 +257,35 @@ def _smart_read(node_name):
         d["error"] = "未安装 smartmontools"
         return d
 
-    # 优先 JSON 输出（smartctl >= 7.0）
-    ok, out = run_ok(["smartctl", "-a", "-j", path], timeout=12)
-    if ok or out.strip().startswith("{"):
+    # 普通用户读 SMART 会失败：priv.probe 会依次试直读、sudo -n、
+    # 以及上次授权留下的缓存，都拿不到才提示授权。
+    r = PRIV.probe(["smartctl", "-a", "-j", path], timeout=12,
+                   cache="smart-%s.json" % node_name,
+                   accept=_smart_json_ok)
+    d["source"] = r["source"]
+    d["cache_ts"] = r["ts"]
+    if r["text"].strip().startswith("{"):
         try:
-            j = json.loads(out)
-            return _parse_json(j, d)
+            return _parse_json(json.loads(r["text"]), d)
         except Exception:
             pass
 
-    # 退回文本输出
-    ok, out = run_ok(["smartctl", "-a", path], timeout=12)
-    if not out.strip():
-        d["error"] = "无法读取（需要 root 权限）"
-        return d
-    return _parse_text(out, d)
+    # 老版本 smartctl 没有 -j，退回文本输出
+    r2 = PRIV.probe(["smartctl", "-a", path], timeout=12,
+                    cache="smart-%s.txt" % node_name,
+                    accept=_smart_text_ok)
+    d["source"] = d["source"] or r2["source"]
+    d["cache_ts"] = d["cache_ts"] or r2["ts"]
+    if r2["text"].strip():
+        return _parse_text(r2["text"], d)
+
+    d["need_auth"] = bool(r["need_auth"] or r2["need_auth"])
+    if d["need_auth"]:
+        d["error"] = "需要授权"
+        d["error_detail"] = r["error"] or r2["error"] or "权限不足"
+    else:
+        d["error"] = "读不到 SMART：%s" % (r["error"] or r2["error"] or "权限不足")
+    return d
 
 
 def _parse_json(j, d):

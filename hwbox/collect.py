@@ -6,6 +6,7 @@ import re
 import socket
 import time
 
+from . import priv as PRIV
 from . import util as U
 from .util import IS_LINUX, read, read_line, read_int, read_glob, run, run_ok
 
@@ -89,6 +90,15 @@ def virtualization():
     return False, ""
 
 
+_DMI_PLACEHOLDER = ("system product name", "system manufacturer", "default string",
+                    "to be filled by o.e.m.", "not specified", "not applicable",
+                    "unknown", "none", "oem")
+
+
+def _dmi_placeholder(v):
+    return str(v or "").strip().lower() in _DMI_PLACEHOLDER
+
+
 def board_info():
     if not IS_LINUX:
         return {}
@@ -102,6 +112,12 @@ def board_info():
         v = read_line(os.path.join(base, f))
         if v:
             d[k] = v
+    # 组装机/白牌机常见 "System manufacturer / System Product Name" 占位符，
+    # 这时用主板型号代替整机型号，别把无意义字符串当成设备型号。
+    if _dmi_placeholder(d.get("product")):
+        d["product"] = d.get("board") or ""
+    if _dmi_placeholder(d.get("vendor")):
+        d["vendor"] = d.get("board_vendor") or ""
     return d
 
 
@@ -117,52 +133,123 @@ def boot_time():
 # ============================================================
 #  处理器
 # ============================================================
+def _int_or_none(v):
+    try:
+        return int(str(v).strip())
+    except (TypeError, ValueError):
+        return None
+
+
+def _parse_cpuinfo(txt):
+    """把 /proc/cpuinfo 拆成块，按 physical id 统计路数、每路核心/线程。
+
+    多路服务器上 `siblings` / `cpu cores` 都是“每颗 CPU”的值，不能直接当整机总量；
+    这里按 (physical id, core id) 去重，得到真实的物理核数。
+    """
+    d = {"model": "", "vendor": "", "sockets": 1, "cores": None, "threads": None,
+         "cores_per_socket": None, "threads_per_socket": None,
+         "packages": [], "mhz": None, "cache": "", "flags": []}
+    if not txt:
+        return d
+
+    blocks, cur = [], {}
+    for line in txt.splitlines():
+        if not line.strip():
+            if cur:
+                blocks.append(cur)
+                cur = {}
+            continue
+        if ":" in line:
+            k, v = line.split(":", 1)
+            cur[k.strip()] = v.strip()
+    if cur:
+        blocks.append(cur)
+    if not blocks:
+        return d
+
+    def pick(key):
+        for b in blocks:
+            if b.get(key):
+                return b[key].strip()
+        return ""
+
+    d["model"] = (pick("model name") or pick("Processor") or pick("cpu model")
+                  or pick("Model") or pick("Hardware"))
+    d["vendor"] = (pick("vendor_id") or pick("CPU implementer")
+                   or pick("vendor") or pick("Manufacturer"))
+    d["flags"] = (pick("flags") or pick("Features") or "").split()
+    d["mhz"] = None
+    m = re.search(r"^cpu MHz\s*:\s*([\d.]+)", txt, re.M)
+    if m:
+        d["mhz"] = float(m.group(1))
+    m = re.search(r"^cache size\s*:\s*(.+)$", txt, re.M)
+    if m:
+        d["cache"] = m.group(1).strip()
+
+    groups = {}
+    for b in blocks:
+        sid = b.get("physical id")
+        if sid is None:
+            sid = "0"
+        groups.setdefault(sid, []).append(b)
+
+    packages = []
+    total_cores = 0
+    for sid, bs in groups.items():
+        core_ids = {b.get("core id") for b in bs if b.get("core id") is not None}
+        cores = len(core_ids) or _int_or_none(bs[0].get("cpu cores")) or len(bs)
+        total_cores += cores
+        mhz = None
+        try:
+            mhz = float(bs[0].get("cpu MHz"))
+        except (TypeError, ValueError):
+            pass
+        packages.append({
+            "id": sid,
+            "model": bs[0].get("model name") or bs[0].get("Processor") or d["model"],
+            "cores": cores,
+            "threads": len(bs),
+            "mhz": mhz,
+            "cache": bs[0].get("cache size") or "",
+        })
+
+    # physical id 有 0..N，按数字排；非数字（ARM 等）保持原顺序
+    packages.sort(key=lambda p: (_int_or_none(p["id"]) is None, _int_or_none(p["id"]) or 0))
+    d["packages"] = packages
+    d["sockets"] = len(packages) or 1
+    d["threads"] = len(blocks)
+    d["cores"] = total_cores or d["threads"]
+
+    per_core = {p["cores"] for p in packages}
+    per_thread = {p["threads"] for p in packages}
+    d["cores_per_socket"] = per_core.pop() if len(per_core) == 1 else None
+    d["threads_per_socket"] = per_thread.pop() if len(per_thread) == 1 else None
+    return d
+
+
 def cpu_info():
-    d = {"model": "", "vendor": "", "cores": None, "threads": None,
-         "mhz": None, "cache": "", "flags": [], "arch": platform.machine()}
     if IS_LINUX:
         txt = read("/proc/cpuinfo")
-        if txt:
-            m = re.search(r"^model name\s*:\s*(.+)$", txt, re.M)
-            if m:
-                d["model"] = m.group(1).strip()
-            if not d["model"]:
-                m = re.search(r"^(?:Model|Processor)\s*:\s*(.+)$", txt, re.M)
-                if m:
-                    d["model"] = m.group(1).strip()
-            m = re.search(r"^vendor_id\s*:\s*(.+)$", txt, re.M)
-            if m:
-                d["vendor"] = m.group(1).strip()
-            m = re.search(r"^cpu cores\s*:\s*(\d+)", txt, re.M)
-            if m:
-                d["cores"] = int(m.group(1))
-            m = re.search(r"^siblings\s*:\s*(\d+)", txt, re.M)
-            if m:
-                d["threads"] = int(m.group(1))
-            m = re.search(r"^cpu MHz\s*:\s*([\d.]+)", txt, re.M)
-            if m:
-                d["mhz"] = float(m.group(1))
-            m = re.search(r"^cache size\s*:\s*(.+)$", txt, re.M)
-            if m:
-                d["cache"] = m.group(1).strip()
-            m = re.search(r"^flags\s*:\s*(.+)$", txt, re.M)
-            if m:
-                d["flags"] = m.group(1).split()
-            m = re.search(r"^Processor\s*:\s*(.+)$", txt, re.M)
-            if m and not d["model"]:
-                d["model"] = m.group(1).strip()
-        if d["threads"] is None:
-            n = 0
-            for line in txt.splitlines():
-                if line.startswith("processor"):
-                    n += 1
-            d["threads"] = n or os.cpu_count()
-        if d["cores"] is None:
+        d = _parse_cpuinfo(txt)
+        if not d["model"]:
+            d["model"] = platform.processor() or ""
+        if not d["threads"]:
+            d["threads"] = os.cpu_count()
+        if not d["cores"]:
             d["cores"] = d["threads"]
-    else:
-        d["model"] = platform.processor() or "演示处理器"
-        d["threads"] = os.cpu_count()
-        d["cores"] = d["threads"]
+        if not d["packages"]:
+            d["packages"] = [{"id": "0", "model": d["model"], "cores": d["cores"],
+                              "threads": d["threads"], "mhz": d["mhz"], "cache": d["cache"]}]
+        d["arch"] = platform.machine()
+        return d
+
+    d = {"model": platform.processor() or "演示处理器", "vendor": "",
+         "sockets": 1, "cores": os.cpu_count(), "threads": os.cpu_count(),
+         "cores_per_socket": os.cpu_count(), "threads_per_socket": os.cpu_count(),
+         "packages": [], "mhz": None, "cache": "", "flags": [],
+         "arch": platform.machine()}
+    d["packages"] = [{"id": "0", "model": d["model"], "cores": d["cores"],
+                      "threads": d["threads"], "mhz": None, "cache": ""}]
     return d
 
 
@@ -319,18 +406,38 @@ def mem_info():
     return d
 
 
-def mem_modules():
-    """内存条明细，需 root + dmidecode。"""
+_DMI_MEM = {"ts": 0.0, "out": "", "source": "", "cache_ts": 0.0,
+            "need_auth": False, "error": ""}
+
+
+def _dmi_memory_raw():
+    """dmidecode -t memory 的输出。
+
+    dmidecode 读 /dev/mem，普通用户直接跑会失败。这里交给 priv.probe：
+    直读 → sudo -n → 上次授权的缓存，都拿不到才返回空（界面提示授权）。
+    同一次运行内短期缓存，失败结果也缓存 5 秒，免得每次刷新都白跑一遍。
+    """
     if not IS_LINUX or not U.have("dmidecode"):
-        return []
-    ok, out = run_ok(["dmidecode", "-t", "memory"], timeout=6)
-    if not ok or not out:
-        return []
+        return ""
+    now = time.time()
+    if _DMI_MEM["ts"] and now - _DMI_MEM["ts"] < (10 if _DMI_MEM["out"] else 5):
+        return _DMI_MEM["out"]
+    r = PRIV.probe(["dmidecode", "-t", "memory"], timeout=8,
+                   cache="dmi-memory.txt",
+                   accept=lambda rc, out: "Memory Device" in (out or ""))
+    _DMI_MEM.update(ts=now, out=r["text"], source=r["source"],
+                    cache_ts=r["ts"], need_auth=r["need_auth"],
+                    error=r["error"])
+    return r["text"]
+
+
+def _parse_dmi_memory(out):
+    """解析所有 Memory Device 条目，空插槽也保留（populated=False）。"""
     mods, cur = [], None
     for line in out.splitlines():
         s = line.strip()
         if s.startswith("Memory Device"):
-            if cur and cur.get("size") and cur["size"] not in ("No Module Installed", "Unknown"):
+            if cur is not None:
                 mods.append(cur)
             cur = {}
             continue
@@ -339,9 +446,41 @@ def mem_modules():
         m = re.match(r"^(\w[\w \.()#/-]*):\s*(.+)$", s)
         if m:
             cur[m.group(1).strip()] = m.group(2).strip()
-    if cur and cur.get("size") and cur["size"] not in ("No Module Installed", "Unknown"):
+    if cur is not None:
         mods.append(cur)
+    for mo in mods:
+        size = (mo.get("Size") or "").strip()
+        low = size.lower()
+        mo["populated"] = bool(size) and low not in (
+            "no module installed", "not installed", "unknown", "0 mb", "0 gb", "0")
     return mods
+
+
+def mem_slots():
+    """全部内存插槽（含空槽）。普通用户会走 sudo -n 或上次授权的缓存。"""
+    return _parse_dmi_memory(_dmi_memory_raw())
+
+
+def mem_modules():
+    """已安装的内存条明细。"""
+    return [mo for mo in mem_slots() if mo.get("populated")]
+
+
+def mem_status():
+    """内存条数据的来路：live / sudo / cache / 空（需要授权）。"""
+    _dmi_memory_raw()
+    return {
+        "source": _DMI_MEM["source"],
+        "ts": _DMI_MEM["cache_ts"] if _DMI_MEM["source"] == "cache" else 0.0,
+        "need_auth": bool(_DMI_MEM["need_auth"]) and not _DMI_MEM["out"],
+        "error": _DMI_MEM["error"],
+    }
+
+
+def reset_mem_cache():
+    """授权成功或用户点刷新时，让下一次读取重新走一遍。"""
+    _DMI_MEM.update(ts=0.0, out="", source="", cache_ts=0.0,
+                    need_auth=False, error="")
 
 
 # ============================================================
@@ -406,46 +545,92 @@ def gpu_list():
     for line in txt.splitlines():
         low = line.lower()
         if "vga compatible controller" in low or "3d controller" in low or "display controller" in low:
-            parts = line.split(":", 2)
-            slot = parts[0].strip() if parts else ""
-            desc = parts[2].strip() if len(parts) > 2 else line
+            # 行格式：01:00.0 VGA compatible controller [0300]: NVIDIA ... [10de:28e0]
+            # PCI 地址本身带冒号，不能按冒号直接切
+            m = re.match(r"^(\S+)\s+[^:]+:\s*(.*)$", line)
+            if not m:
+                continue
+            slot, desc = m.group(1).strip(), m.group(2).strip()
             # 拆出厂商 PCI ID
-            m = re.search(r"\[([0-9a-f]{4}:[0-9a-f]{4})\]", desc)
-            pid = m.group(1) if m else ""
-            name = re.sub(r"\s*\[[0-9a-f]{4}:[0-9a-f]{4}\]\s*$", "", desc).strip()
-            name = re.sub(r"\(rev [0-9a-f]+\)", "", name).strip()
+            mid = re.search(r"\[([0-9a-f]{4}:[0-9a-f]{4})\]", desc)
+            pid = mid.group(1) if mid else ""
+            name = re.sub(r"\(rev [0-9a-f]+\)", "", desc)
+            name = re.sub(r"\s*\[[0-9a-f]{4}:[0-9a-f]{4}\]\s*$", "", name).strip()
             out.append({"slot": slot, "name": name, "pci_id": pid})
     return out
 
 
-def gpu_driver():
-    """NVIDIA 驱动版本与显存，若有 nvidia-smi。"""
-    d = {}
+def _short_pci(v):
+    """00000000:01:00.0 -> 01:00.0，便于和 lspci 的槽位对上。"""
+    p = [x for x in str(v or "").strip().split(":") if x]
+    return ":".join(p[-2:]) if len(p) >= 2 else str(v or "").strip()
+
+
+def _parse_nvidia_smi(out):
+    """解析 nvidia-smi CSV，多卡每行一条。"""
+    res = []
+    for line in out.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        p = [x.strip() for x in line.split(",")]
+        if len(p) < 3:
+            continue
+        rec = {"index": p[0], "name": p[1], "mem": p[2]}
+        if len(p) > 3:
+            rec["driver"] = p[3]
+        if len(p) > 4:
+            rec["temp"] = p[4]
+        if len(p) > 5:
+            rec["util"] = p[5]
+        if len(p) > 6:
+            rec["pci"] = _short_pci(p[6])
+        res.append(rec)
+    return res
+
+
+def gpu_nvidia():
+    """所有 NVIDIA GPU 的实时状态；没有 nvidia-smi 返回 []。"""
     if not U.have("nvidia-smi"):
-        return d
-    ok, out = run_ok(["nvidia-smi", "--query-gpu=name,memory.total,driver_version,temperature.gpu,utilization.gpu",
-                      "--format=csv,noheader,nounits"], timeout=5)
-    if ok and out.strip():
-        p = [x.strip() for x in out.strip().splitlines()[0].split(",")]
-        if len(p) >= 3:
-            d = {"name": p[0], "mem": p[1], "driver": p[2]}
-            if len(p) > 3:
-                d["temp"] = p[3]
-            if len(p) > 4:
-                d["util"] = p[4]
-    return d
+        return []
+    fields = ["index,name,memory.total,driver_version,temperature.gpu,"
+              "utilization.gpu,pci.bus_id",
+              # 老驱动可能不认 pci.bus_id，退回不带槽位的查询
+              "index,name,memory.total,driver_version,temperature.gpu,utilization.gpu"]
+    for q in fields:
+        ok, out = run_ok(["nvidia-smi", "--query-gpu=" + q,
+                          "--format=csv,noheader,nounits"], timeout=6)
+        if ok:
+            return _parse_nvidia_smi(out)
+    return []
+
+
+def gpu_driver():
+    """兼容旧调用：返回第一块 NVIDIA GPU 的信息。"""
+    gpus = gpu_nvidia()
+    return gpus[0] if gpus else {}
 
 
 # ============================================================
 #  传感器
 # ============================================================
 def hwmon_list():
-    """[{chip, label, value, unit, kind}]，按类型分类。"""
+    """[{chip, label, value, unit, kind}]，已按类型 / 芯片 / 标签自然排序。"""
     out = []
     if not IS_LINUX:
         return out
-    for chip in read_glob("/sys/class/hwmon", r"^hwmon\d+$"):
+    chips = read_glob("/sys/class/hwmon", r"^hwmon\d+$")
+    # 同名芯片要能分清：两块 NVMe 的 hwmon 都叫 nvme，不标设备就成对不上了
+    meta, dup = {}, {}
+    for chip in chips:
         cname = read_line(os.path.join(chip, "name")) or os.path.basename(chip)
+        dev = os.path.basename(os.path.realpath(os.path.join(chip, "device")))
+        meta[chip] = (cname, dev)
+        dup.setdefault(cname, 0)
+        dup[cname] += 1
+    for chip in chips:
+        cname, dev = meta.get(chip, (os.path.basename(chip), ""))
+        shown = "%s(%s)" % (cname, dev) if dup.get(cname, 0) > 1 and dev else cname
         for kind, unit, div in (("temp", "°C", 1000.0), ("fan", "RPM", 1.0),
                                 ("in", "V", 1000.0), ("power", "W", 1e6)):
             for f in read_glob(chip, r"^%s\d+_input$" % kind):
@@ -454,8 +639,13 @@ def hwmon_list():
                 if v is None:
                     continue
                 label = read_line(os.path.join(chip, base + "_label"))
-                out.append({"chip": cname, "label": label or base,
+                out.append({"chip": shown, "label": label or base,
                             "value": v / div, "unit": unit, "kind": kind})
+    order = {"temp": 0, "fan": 1, "power": 2, "in": 3}
+    # Package 排在同芯片最前面，其余按 Core 编号自然序（Core 4 在 Core 12 前）
+    out.sort(key=lambda x: (order.get(x["kind"], 9), x["chip"],
+                            0 if x["label"].lower().startswith("package") else 1,
+                            U.natkey(x["label"])))
     return out
 
 

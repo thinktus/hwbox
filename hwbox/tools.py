@@ -122,7 +122,9 @@ TOOLS = [
        pkg="lmbench", run="lat_mem_rd 64m 128", risk="load"),
     _t("sysbench", "sysbench", "cpu",
        "CPU / 内存 / 线程 / 文件 IO 一把抓，最通用的压测工具",
-       pkg="sysbench", run="sysbench cpu --threads=8 run", risk="load"),
+       pkg="sysbench", run="sysbench cpu --threads=8 run", risk="load",
+       note="三种常用模式：cpu（质数）/ memory（带宽）/ fileio（磁盘），"
+            "界面里跑的是 cpu，其余把命令复制出去改一下"),
     _t("cpuburn", "burnP6", "cpu",
        "汇编手写的纯烤机（burnP6 / burnK7 / burnMMX / burnBX 一套），专烧供电与散热",
        pkg=None, url="https://sources.debian.org/src/cpuburn/",
@@ -141,7 +143,8 @@ TOOLS = [
        "实时延迟抖动测量，看最坏情况延迟（实时业务必测）",
        pkg="rt-tests", run="cyclictest -m -Sp90 -i200 -h400 -D10m", risk="load", root=True),
     _t("nbench", "nbench", "cpu", "BYTEmark 整数 / 浮点 / 内存综合基准",
-       pkg="nbench", run="nbench", risk="load",
+       pkg="nbench", url="https://www.tux.org/~mayer/linux/bmark.html",
+       run="nbench", risk="load",
        note="近几版 Debian 已不带这个包，要用得找源码"),
     _t("i7z", "i7z", "cpu", "逐核频率、温度、C-state 实时查看",
        pkg="i7z", run="i7z", root=True,
@@ -149,6 +152,43 @@ TOOLS = [
     _t("x86info", "x86info", "cpu", "老派 CPUID 信息读取",
        pkg="x86info", run="x86info -a",
        note="2008 年后基本停更，新平台会误报"),
+    _t("stress", "stress", "cpu",
+       "极简加压：平方根循环 + 可选内存 / IO 子进程，几十 KB，装完就能跑",
+       pkg="stress", run="stress --cpu 8 --io 4 --vm 2 --timeout 60s", risk="load",
+       builtin="hwbox 处理器页能看占用，但没有加压功能"),
+    _t("7z", "7z", "cpu",
+       "7-Zip 自带跑分：压缩 / 解压循环，顺手把 CPU 和内存一起压（7z b）",
+       pkg="p7zip-full", alt=["7zz"], run="7z b", risk="load",
+       note="老版本 Debian 包名 p7zip-full，新版本实际装的是 7zip；命令都是 7z b"),
+    _t("ffmpeg", "ffmpeg", "cpu",
+       "真实负载烤机：x264 转码压满多核，比合成循环更接近实际工作",
+       pkg="ffmpeg",
+       run="ffmpeg -f lavfi -i testsrc2=size=1280x720:rate=60 -t 20 -c:v libx264 -preset ultrafast -f null -",
+       risk="load", builtin="hwbox 没有视频编码负载，只有整数 / 浮点跑分"),
+    _t("HPL / Linpack", "xhpl", "cpu",
+       "HPC 浮点算力标准（Linpack），服务器验收报告里常要这一项",
+       pkg=None, url="https://www.netlib.org/benchmark/hpl/", run="./xhpl", risk="build",
+       note="要先装 BLAS（OpenBLAS / MKL）再编译，还要按内存写 HPL.dat；"
+            "装了 NVIDIA HPC SDK 的话可直接跑 hpl.sh"),
+    _t("Geekbench", "geekbench6", "cpu",
+       "跨平台单核 / 多核跑分，方便和别的机器横向比（Geekbench 6）",
+       pkg=None, url="https://www.geekbench.com/download/linux/",
+       alt=["geekbench5", "geekbench_x86_64"], run="geekbench6", risk="load",
+       note="官网下 tar.gz 解压即用；结果要传到官网才看得到详细分项"),
+    _t("cpuid", "cpuid", "cpu",
+       "直接读 CPUID：特性位、缓存、拓扑，比 x86info 新且准",
+       pkg="cpuid", run="cpuid", builtin="hwbox 处理器页已给型号、缓存与拓扑"),
+    _t("s-tui", "s-tui", "cpu",
+       "终端里的频率 / 温度 / 占用曲线，压测时盯着看最直观",
+       pkg="s-tui", run="s-tui", builtin="hwbox 有逐核占用，但没有时间曲线"),
+    _t("stockfish", "stockfish", "cpu",
+       "国际象棋引擎，自带 bench 当整数性能基准（Fritz Chess 的替代）",
+       pkg="stockfish", run="stockfish bench", risk="load"),
+    _t("y-cruncher", "y-cruncher", "cpu",
+       "算 π 与大数运算的烤机 + 跑分，超频圈常用（wPrime 的替代）",
+       pkg=None, url="https://www.numberworld.org/y-cruncher/",
+       run="./y-cruncher bench 100m", risk="load",
+       note="官网下载解压即用；长时间跑发热很大，先看传感器页"),
 
     # ── 内存 ──
     _t("memtest86+", "/boot/memtest86+.bin", "mem",
@@ -166,6 +206,17 @@ TOOLS = [
     _t("STREAM", "stream", "mem", "内存带宽的事实标准，HPL 同源算法",
        pkg=None, url="https://github.com/jeffhammond/STREAM",
        run="./stream", risk="build", builtin="hwbox 跑分页有简化版带宽实测"),
+    _t("stressapptest", "stressapptest", "mem",
+       "内存 + 缓存 + IO 混合压力，服务器验收常用（Google 出品）",
+       pkg="stressapptest", run="stressapptest -s 60 -M 2048 -m 8", risk="load"),
+    _t("edac-util", "edac-util", "mem",
+       "读 EDAC，看 ECC 有没有记过错：可纠正 / 不可纠正各多少",
+       pkg="edac-utils", run="edac-util -v",
+       builtin="hwbox 内存页读容量与插槽，看不到 ECC 错误计数"),
+    _t("decode-dimms", "decode-dimms", "mem",
+       "从 SPD EEPROM 读内存条原始信息：时序、rank、厂商、序列号",
+       pkg="i2c-tools", run="decode-dimms", root=True,
+       builtin="hwbox 用 dmidecode 读插槽，这里能看 SPD 原始字节与时序"),
 
     # ── 显卡 · 驱动与计算平台 ──
     _t("NVIDIA 驱动", "nvidia-smi", "gpu_drv",
@@ -185,6 +236,10 @@ TOOLS = [
        run="./gpu_burn 600", risk="load", note="源码编译，需 CUDA toolkit"),
 
     # ── 显卡 · NVIDIA ──
+    _t("nvidia-settings", "nvidia-settings", "gpu_nv",
+       "NVIDIA 官方设置面板，命令行 -q 可查时钟、风扇、显存分配",
+       pkg="nvidia-settings", run="nvidia-settings -q gpus",
+       builtin="显卡页已给型号、驱动、温度；这里是驱动侧全量属性"),
     _t("nvtop", "nvtop", "gpu_nv", "多卡实时监控，TUI 里最顺手的那个",
        pkg="nvtop", run="nvtop",
        builtin="显卡页只列设备，不做实时曲线"),
@@ -198,6 +253,12 @@ TOOLS = [
        pkg="datacenter-gpu-manager", url="https://developer.nvidia.com/dcgm",
        run="dcgmproftester12 --no-dcgm-validation -t 1001 -d 60",
        risk="load", root=True, alt=["dcgmproftester13", "dcgmproftester"], bulk=False),
+    _t("cuda_memtest", "cuda_memtest", "gpu_nv",
+       "专门查显存软错 / 坏块：跑一遍比 gpu-burn 更能说明显存本身有没有问题",
+       pkg=None, url="https://github.com/ComputationalRadiationPhysics/cuda_memtest",
+       run="cuda_memtest --disable_test 0 --num_passes 1 --num_iterations 100",
+       risk="load", root=True,
+       note="要自己 make；多卡用 --device 指定。算力机验收建议 gpu-burn 之后再单独跑一遍"),
     _t("NCCL Tests", "all_reduce_perf", "gpu_nv",
        "多卡 / 多机通信带宽与正确性，AI 集群跑分必备",
        pkg=None, url="https://github.com/NVIDIA/nccl-tests",
@@ -234,6 +295,10 @@ TOOLS = [
        note="Linux 版停在 1.9.2（2011 年），新卡基本跑不起来"),
 
     # ── 显卡 · AMD ──
+    _t("rocminfo", "rocminfo", "gpu_amd",
+       "ROCm 的 agent / 队列 / 显存拓扑，装完 ROCm 第一件事就是跑它",
+       pkg="rocminfo", run="rocminfo",
+       note="Debian / Ubuntu 官方源有包；只是查询，不动显卡"),
     _t("amd-smi", "amd-smi", "gpu_amd",
        "ROCm 官方 GPU 管理与监控，已取代 rocm-smi",
        pkg=None, url="https://rocm.docs.amd.com/",
@@ -265,6 +330,25 @@ TOOLS = [
        note="需要 X 或 Wayland 会话"),
     _t("vkmark", "vkmark", "gpu_gen", "Vulkan 基准，测驱动与渲染管线",
        pkg="vkmark", run="vkmark", risk="load"),
+    _t("glxgears", "glxgears", "gpu_gen",
+       "最简单的 OpenGL 冒烟：开窗看帧率，只验证「驱动 / 渲染通不通」",
+       pkg="mesa-utils", run="glxgears", builtin="hwbox 显卡页能看到驱动与 OpenGL 版本",
+       note="vsync 开着时帧率被锁在 60，别拿它当性能数字"),
+    _t("GpuTest", "GpuTest", "gpu_gen",
+       "跨平台 OpenGL 压力测试（含 FurMark 同款皮毛场景），烤核心 + 显存",
+       pkg=None, url="https://www.geeks3d.com/gputest/", risk="load",
+       note="官网下压缩包解压即用，要图形界面；多卡可分别指定"),
+    _t("Blender", "blender", "gpu_gen",
+       "真实渲染负载：Cycles 跑一帧，CPU / GPU 渲染算力都能测",
+       pkg="blender", run="blender -b", risk="load",
+       note="要有 .blend 场景才有意义；官方 Blender Benchmark 是另一个独立安装包"),
+    _t("xmrig", "xmrig", "gpu_gen",
+       "挖矿算法负载（RandomX / KawPow），纯拿来压 CPU 与 GPU 看稳定性",
+       pkg="xmrig", run="xmrig --bench=1M", risk="load",
+       note="--bench 只跑本地基准、不连矿池；公司环境先确认合规再装"),
+    _t("MangoHud", "mangohud", "gpu_gen",
+       "游戏 / Vulkan 程序的叠加层：帧率、帧时间、GPU 温度频率压在画面上",
+       pkg="mangohud", run="mangohud glxgears", builtin="hwbox 压测窗口自带 GPU 利用率与温度曲线"),
     _t("glxinfo", "glxinfo", "gpu_gen", "查 OpenGL 渲染器、直接渲染是否启用",
        pkg="mesa-utils", run="glxinfo -B", builtin="hwbox 能读设备，但读不到 GL 栈"),
 
@@ -276,13 +360,53 @@ TOOLS = [
     _t("iozone", "iozone", "disk", "文件系统综合基准，覆盖读写 / 重写 / 随机 / 跨文件",
        pkg="iozone3", run="iozone -a -s 1g -r 4k", risk="load"),
     _t("bonnie++", "bonnie++", "disk", "吞吐与元数据操作（创建 / 删除 / stat）压力",
-       pkg="bonnie++", run="bonnie++ -d /tmp -s 4g -u root", risk="load", root=True),
+       pkg="bonnie++", run="bonnie++ -d /tmp -s 2g", risk="load",
+       note="普通用户直接跑；root 身份下要加 -u root"),
     _t("tiobench", "tiotest", "disk", "多线程 IO 测试",
-       pkg="tiobench", run="tiotest -t 8 -f 8 -r 1000", risk="load",
+       pkg="tiobench", url="https://sourceforge.net/projects/tiobench/",
+       run="tiotest -t 8 -f 8 -r 1000", risk="load",
        note="2003 年后停更，Debian 只到 wheezy，测 IO 用 fio 更靠谱"),
     _t("stressant", "stressant", "disk", "老化测试：磁盘 / CPU / 网络一起压",
        pkg="stressant", run="stressant --log-file stressant.log", risk="load",
        note="Debian 源里时有时无，装不上属正常"),
+    _t("nvme-cli", "nvme", "disk",
+       "NVMe 专用：控制器 / 命名空间清单、SMART 日志、固件版本",
+       pkg="nvme-cli", run="nvme list",
+       builtin="磁盘页已解析 NVMe SMART，这里给原生命令全量输出"),
+    _t("hdparm", "hdparm", "disk",
+       "SATA 盘的缓存与直读测速、APM / 待机设置",
+       pkg="hdparm", run="hdparm -tT /dev/sda", root=True,
+       note="把 /dev/sda 换成实际盘；-tT 只读，不动数据"),
+    _t("ioping", "ioping", "disk",
+       "像 ping 一样测 IO 延迟，比吞吐更容易暴露卡顿",
+       pkg="ioping", run="ioping -c 10 ."),
+    _t("f3", "f3probe", "disk",
+       "验 U 盘 / SD 卡真实容量，抓扩容盘（MyDiskTest 的替代）",
+       pkg="f3", run="f3probe --time-ops /dev/sdX", root=True,
+       alt=["f3write", "f3read"],
+       note="f3probe 非破坏性；f3write/f3read 要写满整盘，别对着有数据的盘跑"),
+    _t("badblocks", "badblocks", "disk",
+       "整盘坏道扫描，读写校验比只看 SMART 更直接（HD Tune 的替代）",
+       pkg="e2fsprogs", run="badblocks -svn /dev/sdX", risk="load", root=True,
+       note="-n 是非破坏性读写测试；不加 -n 会清数据，务必换成空闲盘"),
+    _t("dd", "dd", "disk",
+       "最快的顺序读写粗测：一条命令看这块盘大概多少 MB/s",
+       pkg="coreutils", run="dd if=/dev/zero of=/tmp/hwbox-dd.bin bs=1M count=1024 oflag=direct",
+       risk="load", builtin="磁盘页的顺序测速用的是同一套 O_DIRECT 思路，结果更可信",
+       note="不加 oflag=direct 测的是页缓存，数字会虚高；dd 只测顺序，4K 随机看 fio / ioping"),
+    _t("iostat", "iostat", "disk",
+       "按盘看吞吐、IOPS、await 与利用率，判断瓶颈在盘还是在应用",
+       pkg="sysstat", run="iostat -x 1 5"),
+    _t("vmstat", "vmstat", "sys",
+       "内存换页、IO 等待、运行队列一屏看完，压测时最省事的观察窗",
+       pkg="procps", run="vmstat 1 5"),
+    _t("iotop", "iotop", "disk",
+       "按进程看谁在读写磁盘，定位「盘忙但不知道谁在忙」",
+       pkg="iotop", run="iotop -o -b -n 3 -d 1", root=True,
+       note="要 root 才能看到所有进程；-b 是批处理模式，界面里能直接滚动"),
+    _t("ncdu", "ncdu", "disk",
+       "按目录统计占用，找“谁把盘吃满了”（WizTree 的替代）",
+       pkg="ncdu", run="ncdu /"),
 
     # ── RAID 卡与 HBA ──
     _t("storcli", "storcli64", "raid",
@@ -306,6 +430,10 @@ TOOLS = [
     _t("netperf", "netperf", "net", "TCP / UDP 吞吐与请求响应延迟",
        pkg="netperf", run="netperf -H <对端> -t TCP_STREAM", risk="load",
        note="已停更，脚本化批量测试仍好用"),
+    _t("mtr", "mtr", "net",
+       "ping + traceroute 合体：逐跳看丢包和抖动，判断是链路还是对端",
+       pkg="mtr-tiny", run="mtr -rwc 10 8.8.8.8",
+       note="把 8.8.8.8 换成对端地址；-r 出报告，-w 不截断列宽"),
     _t("ethtool", "ethtool", "net", "协商速率、驱动、丢包与错误计数",
        pkg="ethtool", run="ethtool -S eth0", builtin="网络页已读速率，但不含错误计数"),
 
@@ -329,6 +457,26 @@ TOOLS = [
     _t("stress-ng", "stress-ng", "sys", "全维度压力：CPU / 内存 / IO / 调度器",
        pkg="stress-ng", run="stress-ng --cpu 8 --timeout 60s", risk="load",
        builtin="hwbox 压测页只做 CPU 满载"),
+    _t("inxi", "inxi", "sys",
+       "一条命令汇总整机硬件与系统，输出紧凑，贴工单最方便",
+       pkg="inxi", run="inxi -Fxz", builtin="hwbox 概览页给同等信息，排版更细"),
+    _t("lshw", "lshw", "sys",
+       "PCI / USB / 内存 / 磁盘的设备树清单，验证“这块卡到底认没认”最快",
+       pkg="lshw", run="lshw -short", root=True,
+       builtin="hwbox 按部件分页展示，这里是设备树全量"),
+    _t("htop", "htop", "sys",
+       "最经典的进程 / CPU / 内存监视器，几乎每台机器都有",
+       pkg="htop", run="htop", builtin="hwbox 有逐核占用与负载，但没有进程树"),
+    _t("sensors", "sensors", "sys",
+       "lm-sensors：CPU / 主板 / 显卡温度、风扇转速、电压，命令行一次看完",
+       pkg="lm-sensors", run="sensors", builtin="hwbox 传感器页直接读 hwmon，不用装也看得到"),
+    _t("btop", "btop", "sys",
+       "彩色资源监视：CPU / 内存 / 磁盘 / 网络一屏（Process Explorer 的替代）",
+       pkg="btop", run="btop"),
+    _t("ipmitool", "ipmitool", "sys",
+       "服务器带外管理：BMC 的温度、风扇、电压、电源与事件日志",
+       pkg="ipmitool", run="ipmitool sdr", root=True,
+       builtin="hwbox 只读本机 hwmon，读不到 BMC 和整机电源"),
     _t("peak-mem", "peak-mem", "sys",
        "统计一条命令跑完时的进程树峰值内存",
        pkg=None, url="https://github.com/charmitro/peak-mem",
@@ -533,8 +681,8 @@ def detect():
 #
 #  命令一律是 argv 列表，不经过 shell —— 没有 $()、管道、重定向可注入。
 _GUI_RAW = {
-    "sysbench":   (["sysbench", "cpu", "--threads=4", "--time=10", "run"], 40),
-    "cyclictest": (["cyclictest", "-t", "4", "-p", "80", "-i", "1000", "-l", "10000", "-q"], 90),
+    "sysbench":   (["sysbench", "cpu", "--threads={cpus}", "--time=10", "run"], 60),
+    "cyclictest": (["cyclictest", "-t", "{cpus}", "-p", "80", "-i", "1000", "-l", "10000", "-q"], 120),
     "nbench":     (["nbench"], 180),
     "x86info":    (["x86info", "-a"], 20),
     "memtester":  (["memtester", "256M", "1"], 150),
@@ -552,8 +700,8 @@ _GUI_RAW = {
                     "--group_reporting"], 90),
     "iozone":     (["iozone", "-a", "-s", "64m", "-r", "4k", "-i", "0", "-i", "1",
                     "-f", "/tmp/hwbox-iozone.tmp"], 240),
-    "tiobench":   (["tiotest", "-t", "4", "-f", "4", "-r", "500"], 120),
-    "bonnie++":   (["bonnie++", "-d", "/tmp", "-s", "64", "-r", "16", "-u", "root"], 180),
+    "tiobench":   (["tiotest", "-t", "{cpus}", "-f", "4", "-r", "500"], 150),
+    "bonnie++":   (["bonnie++", "-d", "/tmp", "-s", "2g"], 180),
     "storcli":    (["storcli64", "/c0", "show"], 40),
     "MegaCLI":    (["MegaCli64", "-AdpAllInfo", "-aALL"], 40),
     "sar":        (["sar", "-u", "1", "5"], 20),
@@ -561,7 +709,33 @@ _GUI_RAW = {
     "pidstat":    (["pidstat", "-d", "1", "5"], 25),
     "perf":       (["perf", "stat", "-a", "sleep", "3"], 40),
     "PAPI":       (["papi_avail"], 20),
-    "stress-ng":  (["stress-ng", "--cpu", "4", "--timeout", "30s", "--metrics-brief"], 60),
+    # --cpu 0 表示「所有处理器」：固定 4 个在 32 线程机器上只有 12%，看着像没压上去
+    "stress-ng":  (["stress-ng", "--cpu", "0", "--timeout", "30s", "--metrics-brief"], 60),
+    "cpuid":      (["cpuid"], 15),
+    "stockfish":  (["stockfish", "bench"], 120),
+    "stressapptest": (["stressapptest", "-s", "30", "-M", "1024", "-m", "{cpus}"], 120),
+    "edac-util":  (["edac-util", "-v"], 15),
+    "decode-dimms": (["decode-dimms"], 30),
+    "nvme-cli":   (["nvme", "list"], 20),
+    "ioping":     (["ioping", "-c", "10", "."], 40),
+    "inxi":       (["inxi", "-Fxz"], 40),
+    "lshw":       (["lshw", "-short"], 30),
+    "rocminfo":   (["rocminfo"], 30),
+    "ipmitool":   (["ipmitool", "sdr"], 30),
+    "stress":     (["stress", "--cpu", "{cpus}", "--vm", "2", "--vm-bytes", "512M",
+                    "--timeout", "30s"], 60),
+    "7z":         (["7z", "b"], 180),
+    "ffmpeg":     (["ffmpeg", "-hide_banner", "-f", "lavfi", "-i",
+                    "testsrc2=size=1280x720:rate=60", "-t", "20", "-c:v", "libx264",
+                    "-preset", "ultrafast", "-f", "null", "-"], 120),
+    "iostat":     (["iostat", "-x", "1", "5"], 25),
+    "vmstat":     (["vmstat", "1", "5"], 25),
+    "iotop":      (["iotop", "-o", "-b", "-n", "3", "-d", "1"], 30),
+    "sensors":    (["sensors"], 15),
+    "mtr":        (["mtr", "-rwc", "10", "8.8.8.8"], 40),
+    "xmrig":      (["xmrig", "--bench=1M", "--no-color"], 240),
+    "cuda_memtest": (["cuda_memtest", "--disable_test", "0", "--num_passes", "1",
+                      "--num_iterations", "100"], 240),
 }
 
 
@@ -584,8 +758,6 @@ def gui_argv(name):
         if not iface:
             return None, 0
         return ["ethtool", "-i", iface], 15
-    if name == "ipmitool":
-        return None, 0
     if name == "CUDA Toolkit":
         # nvcc 常在 /usr/local/cuda/bin，不在 PATH；运行时用实际找到的全路径
         nvcc = (shutil.which("nvcc") or "/usr/local/cuda/bin/nvcc"
@@ -593,10 +765,22 @@ def gui_argv(name):
         if not nvcc:
             return None, 0
         return [nvcc, "--version"], 30
+    if name == "bonnie++":
+        # bonnie++ 以 root 跑时必须显式 -u root，普通用户则不能带 -u
+        argv = ["bonnie++", "-d", "/tmp", "-s", "2g"]
+        if os.geteuid() == 0 if hasattr(os, "geteuid") else False:
+            argv += ["-u", "root"]
+        return argv, 180
     raw = _GUI_RAW.get(name)
     if not raw:
         return None, 0
-    return list(raw[0]), raw[1]
+    return _expand(list(raw[0])), raw[1]
+
+
+def _expand(argv):
+    """把 {cpus} 换成实际线程数：压测要压满，不能写死 4 个。"""
+    n = os.cpu_count() or 4
+    return [a.replace("{cpus}", str(max(1, n))) for a in argv]
 
 
 # 需要人填参数的，界面上不代跑，但可以给一句「为什么」
@@ -633,4 +817,20 @@ WHY_NOT_RUN = {
     "memtest86+": "要重启进引导环境，跑完再回来",
     "mprime": "跑到你手动停为止，界面不代跑",
     "hardinfo2": "要图形界面，自己在桌面里开",
+    "s-tui": "常驻监控界面（TUI），终端里跑",
+    "btop": "常驻监控界面（TUI），终端里跑",
+    "ncdu": "交互式目录浏览，目录要自己挑",
+    "nvidia-settings": "要 X 会话，或自己开设置面板",
+    "hdparm": "要指定盘，形如 hdparm -tT /dev/sda",
+    "f3": "要指定盘，形如 f3probe /dev/sdb；写满整盘的步骤界面不代跑",
+    "badblocks": "要指定盘，且不加 -n 会清数据，界面不代跑",
+    "y-cruncher": "官网下载解压，参数要按 CPU 规模自己选",
+    "htop": "常驻监控界面（TUI），终端里跑",
+    "glxgears": "要图形界面，自己在桌面里开；只作冒烟，不是基准",
+    "GpuTest": "官网下载解压，要图形界面",
+    "Blender": "要 .blend 场景文件才有意义；官方 Blender Benchmark 是另一个安装包",
+    "MangoHud": "是叠加层，要挂在游戏 / Vulkan 程序上跑",
+    "dd": "要指定盘和大小，形如 dd if=/dev/zero of=/tmp/t.bin bs=1M count=1024 oflag=direct",
+    "HPL / Linpack": "要先装 BLAS 再编译，还要按内存写 HPL.dat",
+    "Geekbench": "官网下载解压，跑之前要接受许可",
 }

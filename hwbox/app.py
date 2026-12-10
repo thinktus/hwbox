@@ -11,10 +11,12 @@ from . import bench as B
 from . import collect as COL
 from . import disk as DK
 from . import pages as P
+from . import priv as PRIV
 from . import tools as TL
 from . import util as U
 from . import ui as UI
 from .ui import C as T
+from .ui import paint
 
 VERSION = "0.1.0"
 
@@ -91,6 +93,25 @@ class RawTerminal(object):
         except Exception:
             self._old = None
         return self
+
+    def pause(self):
+        """临时回到常规终端模式，好让 getpass 正常读一行密码。"""
+        if self._old is None:
+            return
+        try:
+            import termios
+            termios.tcsetattr(self._fd, termios.TCSADRAIN, self._old)
+        except Exception:
+            pass
+
+    def resume(self):
+        if self._old is None:
+            return
+        try:
+            import tty
+            tty.setcbreak(self._fd)
+        except Exception:
+            pass
 
     def __exit__(self, *a):
         if self._old is not None:
@@ -213,7 +234,7 @@ class App(object):
                     if self.tool_mode else P.tools_page(w))
         if key == "report":
             return P.report_page(w)
-        return [T.mute + "未知页面"]
+        return [paint("未知页面", T.mute)]
 
     # ── 绘制 ──
     def draw(self):
@@ -222,7 +243,7 @@ class App(object):
         try:
             content = self.render_page(content_w)
         except Exception as e:
-            content = ["", T.bad + " 页面渲染出错：" + str(e)]
+            content = ["", paint(" 页面渲染出错：" + str(e), T.bad)]
 
         # 兜底：任何一行都不能超出内容区，否则右边框会被顶破
         content = [UI.clip(line, content_w) for line in content]
@@ -245,10 +266,17 @@ class App(object):
 
     def _footer(self):
         if self.message and time.time() < self.msg_until:
-            return T.accent + " " + self.message
+            return paint(" " + self.message, T.accent)
         if self.task and self.task.get("running"):
-            return " 正在执行：%s  %s" % (self.task.get("name", ""),
-                                       self.task.get("progress", ""))
+            pct, temp = self._live_metrics()
+            bits = []
+            if pct is not None:
+                bits.append("CPU %.0f%%" % pct)
+            if temp:
+                bits.append("%.0f℃" % temp)
+            tail = ("  " + "  ".join(bits)) if bits else ""
+            return " 正在执行：%s  %s%s   x 终止" % (
+                self.task.get("name", ""), self.task.get("progress", ""), tail)
         total = getattr(self, "_total", 0)
         vis = getattr(self, "_vis", 0)
         if total > vis:
@@ -276,6 +304,18 @@ class App(object):
                 return
             elif k in ("down", "j"):
                 self.tool_idx = (self.tool_idx + 1) % max(1, len(self.tool_acts))
+                return
+            elif k in ("x", "X"):
+                t = self.task or {}
+                p = t.get("proc")
+                if t.get("running") and p is not None and p.poll() is None:
+                    try:
+                        p.terminate()
+                    except Exception:
+                        pass
+                    self.notify("已请求终止…", 3)
+                else:
+                    self.notify("当前没有在跑的任务")
                 return
             elif k in ("\r", "\n", " "):
                 self.run_tool_action()
@@ -357,18 +397,39 @@ class App(object):
             self.notify("没有可操作的条目：装好的都能跑，没包的只能手动下载", 4)
 
     def run_tool_action(self):
-        """在工具操作模式里执行当前选中的条目。"""
+        """在工具操作模式里执行当前选中的条目。
+
+        要 root 的时候：已是 root → 直接跑；配了 NOPASSWD → sudo -n；
+        否则在终端里问一次 sudo 密码（只用于这一次，不落盘）。输出实时
+        刷在操作页里，同时留一份到 /tmp/hwbox-tool.log。
+        """
         if not self.tool_acts:
             return
         a = self.tool_acts[self.tool_idx]
         if self.task and self.task.get("running"):
             self.notify("已有任务在跑，等它结束")
             return
-        pre = _tui_elevate()
+
         need_root = (a["kind"] in ("install", "install_all")) or a.get("root")
-        if need_root and pre is None:
-            self.notify("需要 root：请用 sudo hwbox 启动本程序", 5)
-            return
+        pre, feed, pw = [], False, ""
+        if need_root:
+            if U.is_root():
+                pre = []
+            elif PRIV.sudo_n_ok():
+                pre = ["sudo", "-n"]
+            elif shutil.which("sudo"):
+                pw = self.ask_password("需要 root 权限，输入 sudo 密码（回车取消）：")
+                if not pw:
+                    self.notify("已取消：装包 / 这个工具需要 sudo 密码", 5)
+                    return
+                pre, feed = ["sudo", "-S", "-p", ""], True
+            elif PRIV.pkexec_ok():
+                pre = ["pkexec"]
+                self.notify("屏幕中央会弹系统授权框，输入密码后继续", 6)
+            else:
+                self.notify("需要 root，但这台机器上没有 sudo / pkexec", 5)
+                return
+
         if a["kind"] in ("install", "install_all"):
             from .server import _INSTALL_ARGV
             pm = TL.pkg_manager()
@@ -379,40 +440,120 @@ class App(object):
             argv = pre + base + a["pkgs"]
             title = a["label"]
         else:
-            argv = (pre if a.get("root") else []) + a["argv"]
+            argv = pre + a["argv"]
             title = "运行 " + a["name"]
+
         logpath = "/tmp/hwbox-tool.log"
-        if pre == ["pkexec"]:
-            self.notify("屏幕中央会弹系统授权框，输入密码后继续（输出见 /tmp/hwbox-tool.log）", 6)
+        limit = a.get("sec") if a["kind"] == "run" else 900
 
         def work():
+            t0 = time.time()
+            self.task["log"] = []
             try:
-                with open(logpath, "w") as f:
-                    f.write("$ " + " ".join(argv) + "\n")
+                with open(logpath, "w", encoding="utf-8", errors="replace") as f:
+                    head = "$ " + " ".join(argv)
+                    f.write(head + "\n")
                     f.flush()
-                    p = subprocess.Popen(argv, stdout=f, stderr=subprocess.STDOUT,
-                                         stdin=subprocess.DEVNULL)
-                    self.task["progress"] = "执行中…"
-                    t0 = time.time()
-                    limit = a.get("sec") if a["kind"] == "run" else 900
+                    self._task_log(head)
+                    p = subprocess.Popen(
+                        argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                        stdin=subprocess.PIPE if feed else subprocess.DEVNULL,
+                        text=True, errors="replace", bufsize=1)
+                    self.task["proc"] = p
+                    if feed:
+                        try:
+                            p.stdin.write(pw + "\n")
+                            p.stdin.flush()
+                        except Exception:
+                            pass
+
+                    def pump():
+                        try:
+                            for line in p.stdout:
+                                f.write(line)
+                                f.flush()
+                                self._task_log(line.rstrip("\n"))
+                        except Exception:
+                            pass
+
+                    th = threading.Thread(target=pump, daemon=True)
+                    th.start()
                     while p.poll() is None:
+                        self.task["progress"] = "执行中 %ds" % int(time.time() - t0)
                         if limit and time.time() - t0 > limit:
                             p.terminate()
-                            f.write("[超时，已终止]\n")
+                            self._task_log("[超时 %d 秒，已终止]" % limit)
                             break
-                        time.sleep(0.2)
+                        time.sleep(0.15)
                     code = p.wait()
-                self.task["result"] = "退出码 %d，输出见 %s" % (code, logpath)
+                    th.join(timeout=1.5)
+                self.task["progress"] = "结束（退出码 %d）" % code
+                self.task["result"] = "退出码 %d · 完整日志 %s" % (code, logpath)
                 if a["kind"] in ("install", "install_all"):
                     P.invalidate_related_cache()
-                self.notify("完成：%s" % title, 6)
+                    self.notify("装完了：%s" % title, 6)
+                else:
+                    self.notify("结束：%s（退出码 %d）" % (title, code), 6)
             except Exception as e:
                 self.task["result"] = "失败：%s" % e
+                self._task_log("[失败] %s" % e)
                 self.notify("失败：%s" % e, 6)
             finally:
                 self.task["running"] = False
 
         self._run_task(title, work)
+
+    # ── 交互式提权与实时输出 ──
+    def ask_password(self, prompt="sudo 密码（回车取消）："):
+        """暂停界面读一行密码。getpass 需要常规终端模式，读完立刻恢复。"""
+        term = getattr(self, "_term", None)
+        out = sys.stdout
+        if term:
+            term.pause()
+        try:
+            import getpass
+            out.write("\x1b[2J\x1b[H")
+            out.write(" " + prompt)
+            out.flush()
+            pw = getpass.getpass("")
+            out.write("\x1b[?25l")
+            out.flush()
+        except Exception:
+            pw = ""
+        finally:
+            if term:
+                term.resume()
+        return (pw or "").strip()
+
+    def _task_log(self, line):
+        """任务输出：留最近 120 行给操作页实时显示。"""
+        if not self.task:
+            return
+        buf = self.task.setdefault("log", [])
+        buf.append(line)
+        if len(buf) > 120:
+            del buf[:60]
+        self.task["lines"] = len(buf)
+
+    def _live_metrics(self):
+        """极简实时读数：总 CPU 占用 + CPU 温度。压测时用来看「有没有真的在跑」。"""
+        pct = None
+        try:
+            with open("/proc/stat", "r") as f:
+                nums = [int(x) for x in f.readline().split()[1:]]
+            idle, total = nums[3] + (nums[4] if len(nums) > 4 else 0), sum(nums)
+            prev = getattr(self, "_cpu_prev", None)
+            self._cpu_prev = (idle, total, time.time())
+            if prev and total > prev[1] and time.time() - prev[2] < 6:
+                pct = max(0.0, min(100.0, (1 - (idle - prev[0]) / float(total - prev[1])) * 100))
+        except Exception:
+            pass
+        temp = None
+        try:
+            temp = COL.cpu_temp()
+        except Exception:
+            pass
+        return pct, temp
 
     def notify(self, text, seconds=2.5):
         self.message = text
@@ -423,7 +564,8 @@ class App(object):
         if self.task and self.task.get("running"):
             self.notify("已有任务在跑，等它结束")
             return
-        self.task = {"name": name, "running": True, "progress": "0%", "result": None}
+        self.task = {"name": name, "running": True, "progress": "0%",
+                     "result": None, "log": []}
         t = threading.Thread(target=fn, daemon=True)
         self.task_thread = t
         t.start()
@@ -538,7 +680,9 @@ class App(object):
     # ── 主循环 ──
     def run(self):
         interactive = sys.stdin.isatty() and sys.stdout.isatty()
-        with RawTerminal(interactive):
+        term = RawTerminal(interactive)
+        self._term = term
+        with term:
             if interactive:
                 sys.stdout.write("\x1b[?25l")   # 隐藏光标
             try:
@@ -546,7 +690,8 @@ class App(object):
                     self.draw()
                     if not interactive:
                         break
-                    k = read_key(0.5)
+                    busy = bool(self.task and self.task.get("running"))
+                    k = read_key(0.25 if busy else 0.5)
                     if k:
                         self.handle(k)
             except KeyboardInterrupt:

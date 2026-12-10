@@ -196,6 +196,76 @@ def dfit(s, width, align="l"):
     return dpad(dtrunc(s, width), width, align)
 
 
+def natkey(s):
+    """自然排序键：「Core 4」排在「Core 12」前面，而不是按字典序排到最后。
+
+    数字段按整数比，其余按小写字符串比；不同段之间先比类型位，
+    所以不会出现 int 和 str 相撞的 TypeError。
+    """
+    parts = re.split(r"(\d+)", str(s))
+    return [(0, int(p)) if p.isdigit() else (1, p.strip().lower()) for p in parts]
+
+
+# 这些字符出现在行首很难看，折行时把它们连同前一个字一起挪到下一行
+_NO_LEAD = "，。、；：！？）》」』】〕”’,.;:!?%)]}"
+
+_MIX_TOKEN = re.compile(
+    r"[A-Za-z0-9_@./:+=%$~^,;!?'\"()\[\]{}<>|&*#-]+|\s+|.", re.S)
+
+
+def _merge_closing(toks):
+    """把收尾标点并进前一个词，避免折行后标点跑到行首（f3 / ，目录 这种）。
+
+    单独一个「，」不携带信息，并进前词后整词换行，宽度计算也更简单。
+    """
+    out = []
+    for tok in toks:
+        if out and tok and tok[0] in _NO_LEAD and dwidth(tok) <= 2 \
+                and not out[-1].isspace():
+            out[-1] += tok
+        else:
+            out.append(tok)
+    return out
+
+
+def wrap_mixed(s, width, indent=""):
+    """中英混排折行：中文逐字断，英文 / 路径 / 命令按整词断。
+
+    U.wrap 会把 --authorize 劈成 --author / ize，wrap_words 又完全不认中文
+    （一整句中文没有空格，会被当成一个超长单词）。说明文字两边都有，用这个。
+    """
+    s = str(s)
+    if width <= 0:
+        return [s]
+    out, cur, cur_w = [], "", 0
+    for tok in _merge_closing(_MIX_TOKEN.findall(s)):
+        if tok == "\n":
+            out.append(cur.rstrip())
+            cur, cur_w = "", 0
+            continue
+        if tok.isspace():
+            if cur and cur_w + 1 <= width:
+                cur += " "
+                cur_w += 1
+            continue
+        tw = dwidth(tok)
+        if cur_w + tw <= width:
+            cur += tok
+            cur_w += tw
+            continue
+        if cur.strip():
+            out.append(cur.rstrip())
+        cur, cur_w = "", 0
+        while tw > width:                 # 单个词比整行还宽：只能硬切
+            head, tok = _cut(tok, width)
+            out.append(head)
+            tw = dwidth(tok)
+        cur, cur_w = tok, tw
+    if cur.strip():
+        out.append(cur.rstrip())
+    return [(indent + l) if l else l for l in out] or [indent]
+
+
 def wrap(s, width, indent=""):
     """按显示宽度折行，中文按两列算。返回行列表（不含缩进时自动补）。
 

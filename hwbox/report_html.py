@@ -117,7 +117,7 @@ def build_html(hide_serial=False):
     m = COL.mem_info()
     disks = DK.list_disks()
     gpus = COL.gpu_list()
-    nv = COL.gpu_driver()
+    nvs = COL.gpu_nvidia()
     hw = COL.hwmon_list()
     ifaces = COL.net_ifaces()
     addrs = COL.net_addrs()
@@ -205,10 +205,18 @@ def build_html(hide_serial=False):
     sys_html = '<div class="grid">%s</div>' % "".join(sys_rows)
 
     # ---- 处理器 ----
+    sockets = c.get("sockets") or 1
     cpu_rows = [
-        _kv("型号", c.get("model") or "未知"),
+        _kv("型号", ("%d × " % sockets if sockets > 1 else "") + (c.get("model") or "未知")),
+        _kv("路数", "%d 路" % sockets if sockets > 1 else "单路"),
         _kv("核心", "%s 核 / %s 线程" % (c.get("cores"), c.get("threads"))),
     ]
+    for p in c.get("packages") or []:
+        if sockets > 1:
+            cpu_rows.append(_kv("CPU%s" % p.get("id", "?"),
+                                "%s · %s 核 / %s 线程" % (
+                                    p.get("model", "—"), p.get("cores", "—"),
+                                    p.get("threads", "—"))))
     f = COL.cpu_freq_now()
     if f:
         cpu_rows.append(_kv("当前频率", U.fmt_hz(f)))
@@ -245,8 +253,13 @@ def build_html(hide_serial=False):
         ] + ([swap] if swap else []))
     else:
         mem_html = '<div class="muted">未读到内存信息</div>'
-    mods = COL.mem_modules()
+    slots = COL.mem_slots()
+    mods = [mo for mo in slots if mo.get("populated")] if slots else COL.mem_modules()
     if mods:
+        if slots:
+            mem_html += ('<div class="muted" style="margin-top:8px;font-size:12px">'
+                         '插槽共 %d 个，已插 %d 条，空 %d 个</div>'
+                         % (len(slots), len(mods), len(slots) - len(mods)))
         rows = "".join(
             "<tr><td>%s</td><td class=\"num\">%s</td><td>%s</td><td class=\"num\">%s</td>"
             "<td class=\"mono\">%s</td></tr>"
@@ -258,6 +271,16 @@ def build_html(hide_serial=False):
         mem_html += ('<table><thead><tr><th>槽位</th><th class="num">容量</th><th>类型</th>'
                      '<th class="num">频率</th><th>型号</th></tr></thead><tbody>%s</tbody>'
                      '</table>' % rows)
+    else:
+        st = COL.mem_status()
+        if not U.have("dmidecode"):
+            why = "没装 dmidecode"
+        elif st.get("need_auth"):
+            why = "执行 hwbox --authorize 后可读"
+        else:
+            why = "本机没有提供 DMI 内存表"
+        mem_html += ('<div class="muted" style="margin-top:8px;font-size:12px">'
+                     '内存条明细未读取（%s）</div>' % _e(why))
 
     # ---- 存储 ----
     disk_html = []
@@ -311,10 +334,11 @@ def build_html(hide_serial=False):
     for g in gpus:
         gpu_rows.append("<tr><td class=\"mono\">%s</td><td>%s</td><td class=\"mono\">%s</td></tr>"
                         % (_e(g.get("slot")), _e(g.get("name")), _e(g.get("pci_id"))))
-    if nv:
-        gpu_rows.append('<tr><td class="mono">NVIDIA</td><td>%s</td>'
-                        '<td class="mono">驱动 %s · %s MB</td></tr>'
-                        % (_e(nv.get("name")), _e(nv.get("driver")), _e(nv.get("mem"))))
+    for x in nvs:
+        gpu_rows.append('<tr><td class="mono">NVIDIA #%s</td><td>%s</td>'
+                        '<td class="mono">驱动 %s · %s MB · %s°C · %s%%</td></tr>'
+                        % (_e(x.get("index")), _e(x.get("name")), _e(x.get("driver")),
+                           _e(x.get("mem")), _e(x.get("temp")), _e(x.get("util"))))
     gpu_html = ('<table><thead><tr><th>位置</th><th>适配器</th><th>标识</th></tr></thead>'
                 '<tbody>%s</tbody></table>' % "".join(gpu_rows)) if gpu_rows \
         else '<div class="muted">未发现独立显卡</div>'
@@ -367,7 +391,9 @@ def build_html(hide_serial=False):
          % (LEVEL_HEX.get(level, "#6b7280"), _e(LEVEL_TEXT.get(level, "—")),
             _e(v_title), v_body)),
         _section("系统", sys_html),
-        _section("处理器", cpu_html, "%s 核 / %s 线程" % (c.get("cores"), c.get("threads"))),
+        _section("处理器", cpu_html, "%s%s 核 / %s 线程" % (
+            ("%d 路 × " % sockets) if sockets > 1 else "",
+            c.get("cores"), c.get("threads"))),
         _section("内存", mem_html),
         _section("存储", "".join(disk_html), "%d 块设备" % len(disks)),
         _section("显卡", gpu_html),

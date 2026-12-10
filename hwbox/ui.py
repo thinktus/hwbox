@@ -164,7 +164,14 @@ def _cell_width(cell):
 
 
 def _calc_widths(cols, rows, total):
-    """列宽：优先保持内容自然宽度，富余只交给 flex 列。返回 (widths, 实际总宽)。"""
+    """列宽：优先保持内容自然宽度，富余与亏空都只由 flex 列承担。
+
+    返回 (widths, 实际总宽)。
+
+    压缩时同样只压 flex 列，固定列保持最小宽度。早先的写法把亏空按比例
+    平摊给所有列，结果「√」这种 1 格宽的标记列被撑到十几格，表头看上去
+    像多出一列空白，整张表右移一截（工具列表在窄终端下就是这样）。
+    """
     n = len(cols)
     gap = 2 * (n - 1)
     natural = []
@@ -175,32 +182,42 @@ def _calc_widths(cols, rows, total):
                 w = max(w, _cell_width(r[i]))
         natural.append(max(w, col.minw))
 
-    avail = total - gap
+    if total <= 0:
+        return natural, sum(natural) + gap
+    avail = max(n, total - gap)
     need = sum(natural)
 
-    if need > avail:
-        # 需要压缩：先保底最小宽度，再按权重分配
-        mins = [c.minw for c in cols]
-        if sum(mins) >= avail:
-            widths = [max(3, int(avail * m / float(sum(mins)))) for m in mins]
-        else:
-            rest = avail - sum(mins)
-            tw = sum(c.weight for c in cols) or 1.0
-            widths = [mins[i] + int(rest * cols[i].weight / tw) for i in range(n)]
+    if need <= avail:
+        extra = avail - need
+        widths = list(natural)
+        flex_idx = [i for i, c in enumerate(cols) if c.flex]
+        if extra > 0 and flex_idx:
+            tw = sum(cols[i].weight for i in flex_idx) or 1.0
+            for i in flex_idx:
+                widths[i] += int(extra * cols[i].weight / tw)
+            widths[flex_idx[-1]] += avail - sum(widths)
+        return widths, sum(widths) + gap
+
+    # 需要压缩：固定列守住最小宽度，剩下的全给 flex 列
+    mins = [max(1, c.minw) for c in cols]
+    flex_idx = [i for i, c in enumerate(cols) if c.flex]
+    if not flex_idx:
+        flex_idx = [max(range(n), key=lambda i: mins[i])]
+    fixed = [i for i in range(n) if i not in flex_idx]
+    room = avail - sum(mins[i] for i in fixed)
+
+    if room < 6 * len(flex_idx):
+        # 窄到连弹性列都放不下：只能整体等比压缩
+        total_min = sum(mins) or 1
+        widths = [max(3, int(avail * m / float(total_min))) for m in mins]
         widths[-1] += avail - sum(widths)
         return widths, sum(widths) + gap
 
-    # 不压缩：富余只给 flex 列
-    extra = avail - need
-    flex_idx = [i for i, c in enumerate(cols) if c.flex]
-    if extra > 0 and flex_idx:
-        tw = sum(cols[i].weight for i in flex_idx) or 1.0
-        widths = list(natural)
-        for i in flex_idx:
-            widths[i] += int(extra * cols[i].weight / tw)
-        widths[flex_idx[-1]] += avail - sum(widths)
-    else:
-        widths = list(natural)
+    widths = list(mins)
+    tw = sum(cols[i].weight for i in flex_idx) or 1.0
+    for i in flex_idx:
+        widths[i] = max(6, int(room * cols[i].weight / tw))
+    widths[flex_idx[-1]] += avail - sum(widths)
     return widths, sum(widths) + gap
 
 
