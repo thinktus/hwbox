@@ -1,0 +1,177 @@
+# hwbox — Linux 硬件检测工具箱
+
+一台服务器交到手上，想快速知道它是什么配置、盘还能不能用、温度正常不正常、性能够不够——
+把零散在 `/proc`、`/sys`、`smartctl`、`lspci` 里的信息集中成一份能直接看的结论。
+
+两种界面，同一套采集层：
+
+| 命令 | 界面 | 适合 |
+|---|---|---|
+| `hwbox` | 终端界面 | SSH 登录后直接跑，不占端口、不开浏览器 |
+| `hwbox --gui` / `hwbox-gui` | 图形界面，独立窗口 | 本地桌面用，图表、进度条、一键跑工具都在这儿 |
+| `hwbox --serve` | 网页服务 | 装在服务器上，局域网里用浏览器直接打开（本机 IP + 端口） |
+
+只依赖 `python3`（≥ 3.8），不装任何第三方包。
+
+## 安装
+
+```sh
+sudo dpkg -i hwbox_0.1.0_all.deb
+```
+
+装完在应用菜单里会出现两个条目：**hwbox**（终端版）和 **hwbox GUI**（图形版）。
+命令行同样可用 `hwbox` 和 `hwbox-gui`。
+
+图形版会开一个**独立窗口**（没有地址栏和标签页），三级回退：
+
+1. **Chromium 内核的 `--app` 窗口** —— 机器上有 Chrome / Edge / Chromium / Brave 就用这个。
+   剪贴板、下载、缩放都是浏览器自己的成熟实现，最不容易出怪毛病。
+2. **GTK + WebKit2** —— 更原生，但 WebKitGTK 在软件渲染的机器（虚拟机、无 GPU 加速的桌面）上，
+   窗口放大后 viewport 不跟着变：右侧和下方留白，点那儿也没反应。所以放在第二档。
+   需要 `python3-gi` + `gir1.2-webkit2-4.1`（deb 里写成了 Recommends）。
+3. **默认浏览器标签页** —— 最差，但一定能开。
+
+三种情况启动时都会打印用了哪一种。想强制指定就加 `--window`：
+
+```sh
+hwbox --gui --window chrome    # 只用 Chromium --app 窗口
+hwbox --gui --window gtk       # 只用 GTK + WebKit
+hwbox --gui --window browser   # 只在浏览器标签里开
+```
+
+免安装版：
+
+```sh
+tar xzf hwbox-0.1.0.tar.gz && cd hwbox-0.1.0
+PREFIX=~/.local ./install.sh     # 装到用户目录，不要 sudo
+```
+
+## 读得到什么
+
+- **整机**：主机名、系统、内核、架构、设备型号、主板、BIOS、运行时间、负载
+- **处理器**：型号、核心与线程、实时频率、缓存层级、每核负载、指令集、占用最高的进程
+- **内存**：总量与占用明细、交换分区、内存条（槽位/容量/类型/频率/厂商/型号/rank）、带宽实测
+- **磁盘**：块设备枚举、分区表、挂载点与占用、SMART 健康（温度、通电时间、启停次数、寿命消耗、
+  重映射扇区、NVMe 与 SATA 属性明细）、自检记录、顺序与 4K 随机读写测速
+- **显卡**：适配器列表、驱动、显存
+- **传感器**：hwmon 的温度、风扇、电压、功耗
+- **网络**：接口状态、速率、IPv4/IPv6、MAC、收发字节
+- **跑分**：处理器单核/多核、内存带宽、磁盘顺序读写，加权成总分与等级
+- **外部工具**：56 个专业工具（压测 / 烤机 / 剖析 / RAID / 网络）的安装状态检查；
+  图形版里能直接点「安装」「运行」的 24 个，输出就在页面里滚动
+- **报告**：纯文本报告，或排版好的单文件 HTML / PDF，`--no-serial` 可隐藏序列号
+
+## 外部工具页
+
+hwbox 自己只做「开箱即用」的那部分。压测、烤机、内核剖析、固件刷新这些专业工具不重复造，
+但会告诉你这台机器上已经有什么、缺的怎么装、能跑的直接跑：
+
+- **已装 / 未装**：按 `PATH` 里的可执行文件判断，56 个工具分 10 类
+- **一键安装**：每个未装的行都有「安装」按钮，也可以一次装完这一系源里可得的全部；
+  装包走 `sudo -n`（配了 NOPASSWD 就秒过）或 `pkexec`（弹一次系统授权框），不是以 root 跑整个界面。
+  普通用户打开这一页时，页面顶部会明说「现在能不能装、走哪个提权」—— 点了没反应基本只有两种原因：
+  授权框没弹出来，或者干脆没装 pkexec / sudo，那就用 `sudo hwbox --gui` 启动
+- **一键运行**：24 个「参数固定、单次跑完、有硬超时」的工具可以直接点「运行」，
+  输出实时滚在页面顶部的执行窗口里；加压类要点两次（第一次变成「确认运行」）防误触
+- **其余只给命令**：TUI 监控（nvtop / i7z / radeontop）、要填对端地址的（iperf3 / netperf）、
+  要自己拼参数的（ncu / nsys）、写固件的（sas3flash）—— 这些没法替你决定参数，复制命令自己跑
+- **包名会跟着发行版走**：`iozone3` 在 Arch 上叫 `iozone`，`mesa-utils` 在 Fedora 上叫
+  `glx-utils`、openSUSE 上叫 `Mesa-demo-utils`，`hardinfo` 在 Fedora / Arch 上已经改名
+  `hardinfo2`。这些差异查过 repology 与 Debian 归档，写死在映射表里
+- **「本系无包」会单独标出来**：比如 Fedora 官方源没有 `intel-gpu-tools`、`iozone`
+  （只在 RPM Fusion）、`lmbench`、`mbw`。这类条目不会塞进聚合命令里 ——
+  一条 `apt install` 只要混进一个不存在的包名，整条都会失败
+- **风险标注**：`只读` 随时可跑、`加压` 会占满资源、`改引导` 要重启、`写固件` 不可逆
+
+## 报告
+
+三种格式，同一份数据：
+
+| 输出 | 用途 |
+|---|---|
+| `hwbox --report out.txt` | 贴工单、发聊天窗口 |
+| `hwbox --report out.html` | 排版好的单文件报告，样式内联，发给谁都打得开 |
+| 图形版「下载 PDF」 | 用本机 Chrome / Edge / Chromium 的 headless 打印，A4 分页 |
+
+PDF 那条需要机器上有 Chromium 内核的浏览器；没有的话按钮会变成「PDF（需浏览器）」，
+点它会给提示：打开报告后按 `Ctrl+P` → 另存为 PDF。报告里没有外链，断网也能看。
+
+## 常用参数
+
+```
+hwbox                    终端界面
+hwbox --gui              图形界面，开一个独立窗口
+hwbox-gui                同上（应用菜单里那一项）
+hwbox --gui --port 8800  指定端口（默认 27182）
+hwbox --gui --window chrome  强制用 Chromium --app 窗口（GTK 版有毛病时用这个）
+sudo hwbox --gui         以 root 运行，可读 SMART、可装包不用弹授权框
+hwbox --report out.txt   直接生成文本报告
+hwbox --report out.html  生成排版版 HTML 报告
+hwbox --dump             把所有页面打印到标准输出（开发用）
+hwbox --demo             用示例数据预览界面
+```
+
+服务器上开给别人看：
+
+```
+hwbox --serve                        # 监听 0.0.0.0，端口 27182，不用口令
+hwbox --serve --port 8800            # 换端口
+hwbox --serve --token 你的口令        # 想拦一下再加口令
+hwbox --serve --host 127.0.0.1       # 只在本机，不开给外部
+```
+
+启动后会打印 `http://<本机IP>:27182/`，同一网段的机器直接用浏览器打开就行，
+输入框、口令、`?t=...` 那一串都没有。
+
+端口定在 **27182**（e = 2.718281828…，好记，也不在任何常见服务列表里）；
+真被占了会自动往后顺延 5 个，启动时打印的是实际端口。
+**只在可信任的网段这样开** —— 界面能读到主机名、序列号、SMART，也能触发加压任务。
+
+环境变量 `HWBOX_PM=dnf`（或 `apt` / `yum` / `pacman` / `zypper` / `apk`）可以强行指定
+按哪个发行版给包名 —— 在容器里、或者想先看看换台机器命令会长什么样时用得上。
+不设就按本机实际存在的包管理器判断。
+
+## 权限说明
+
+| 功能 | 不 root 时 |
+|---|---|
+| SMART 健康、内存条明细 | 读不到，界面会给出提示而不是报错 |
+| 分区、容量、传感器、负载 | 正常可读 |
+| 装包 | 弹一次 `pkexec` 授权框；没装 pkexec 时提示用 `sudo hwbox --gui` |
+| 需要 root 的工具（perf / cyclictest / storcli / memtester…） | 同上，单条命令提权，不是整个界面用 root 跑 |
+
+想不用 sudo 也能读 SMART，可以把用户加进 `disk` 组，或者配一条 polkit 规则只放开
+`smartctl -a` 这个只读动作。装 `smartmontools` 是读 SMART 的前提（deb 里是 Recommends）。
+
+## 测速会写盘
+
+磁盘测速会在目标分区建一个测试文件，写入真实数据后删除。不要在有业务压力的盘上跑，
+也不要在剩余空间低于测试文件大小两倍的盘上跑。
+
+## 开发
+
+```
+hwbox.py              入口与参数
+hwbox/collect.py      处理器、内存、传感器、网络、显卡
+hwbox/disk.py         块设备、分区、SMART、测速
+hwbox/bench.py        跑分与评分
+hwbox/health.py       健康判定（两种界面共用，保证结论一致）
+hwbox/ui.py           终端渲染：宽度安全的表格、面板、整屏框架
+hwbox/pages.py        终端界面各页
+hwbox/tools.py        外部专业工具清单与可用性检测
+hwbox/app.py          终端主循环与按键
+hwbox/server.py       图形界面的本地 HTTP 服务与任务队列
+hwbox/web/            图形界面的前端
+hwbox/report.py       文本报告
+hwbox/report_html.py  排版版 HTML 报告 / 调浏览器打印 PDF
+hwbox/desktop.py      桌面窗口（GTK WebKit → Chromium --app → 浏览器）
+hwbox/demo.py         示例数据（--demo）
+packaging/build_deb.py    打 deb 与 tar.gz
+packaging/verify_deb.py   安装前校验
+```
+
+```sh
+python3 packaging/build_deb.py --verify   # 打包并检查结构
+python3 packaging/verify_deb.py           # 校验安装包
+python3 hwbox.py --demo --dump            # 不接真实硬件也能看所有页面
+```

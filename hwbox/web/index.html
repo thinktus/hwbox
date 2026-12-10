@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>hwbox · Linux 硬件工具箱</title>
+<link rel="stylesheet" href="/style.css">
+<link rel="icon" href="/logo.svg" type="image/svg+xml">
+</head>
+<body>
+<div class="app">
+
+  <aside class="side">
+    <div class="brand">
+      <svg viewBox="0 0 40 40" fill="none">
+        <rect x="3" y="7" width="34" height="26" rx="3.5" stroke="#29d3e8" stroke-width="2.2"/>
+        <rect x="9" y="14" width="7" height="7" rx="1.2" fill="#29d3e8" opacity=".85"/>
+        <rect x="20" y="14" width="11" height="2.2" rx="1.1" fill="#29d3e8" opacity=".5"/>
+        <rect x="20" y="19" width="7" height="2.2" rx="1.1" fill="#29d3e8" opacity=".35"/>
+        <path d="M9 27h20" stroke="#29d3e8" stroke-width="2.2" stroke-linecap="round" opacity=".55"/>
+      </svg>
+      <div>
+        <div class="name">hwbox</div>
+        <div class="ver" id="verText">硬件工具箱</div>
+      </div>
+    </div>
+
+    <nav class="nav" id="nav"></nav>
+
+    <div class="side-foot" id="sideFoot">
+      <div>读取中…</div>
+    </div>
+  </aside>
+
+  <div class="main">
+    <div class="topbar">
+      <span class="host" id="topHost">—</span>
+      <span class="sep">|</span>
+      <span id="topOs">—</span>
+      <span class="spacer"></span>
+      <span id="topChips" class="row"></span>
+    </div>
+    <div class="content" id="content"></div>
+  </div>
+
+</div>
+<script src="/app.js"></script>
+</body>
+</html>

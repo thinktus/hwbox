@@ -1,0 +1,391 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""把 hwbox 打成 Debian 安装包（以及一个免安装的 tar.gz）。
+
+本脚本只用标准库，在 Windows 上也能完整构造 deb：
+  deb = ar 归档，内含 debian-binary、control.tar.xz、data.tar.xz
+
+用法：
+    python packaging/build_deb.py            # 打包
+    python packaging/build_deb.py --verify   # 打包并校验结构
+"""
+
+import hashlib
+import io
+import lzma
+import os
+import sys
+import tarfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+PKG = "hwbox"
+VERSION = "0.1.0"
+ARCH = "all"
+MAINTAINER = "hwbox <hwbox@localhost>"
+SECTION = "utils"
+DESCRIPTION = "Linux 硬件检测工具箱（终端界面 + 图形界面）"
+LONG_DESC = """hwbox 把服务器上零散的硬件信息、健康状态和性能数据集中到一处：
+CPU 型号与拓扑、内存条明细、磁盘 SMART、分区与容量、传感器读数、
+网络接口、整机跑分，并能一键导出文本报告。
+采集全部走 /proc、/sys 与系统自带命令，不依赖第三方 Python 包，
+只要求 python3。"""
+
+DIST = os.path.join(ROOT, "dist")
+
+# 需要打进包里的文件（源路径 → 安装路径）
+LAYOUT = {
+    "hwbox.py": "usr/lib/hwbox/hwbox.py",
+    "hwbox/__init__.py": "usr/lib/hwbox/hwbox/__init__.py",
+    "hwbox/app.py": "usr/lib/hwbox/hwbox/app.py",
+    "hwbox/bench.py": "usr/lib/hwbox/hwbox/bench.py",
+    "hwbox/collect.py": "usr/lib/hwbox/hwbox/collect.py",
+    "hwbox/demo.py": "usr/lib/hwbox/hwbox/demo.py",
+    "hwbox/disk.py": "usr/lib/hwbox/hwbox/disk.py",
+    "hwbox/health.py": "usr/lib/hwbox/hwbox/health.py",
+    "hwbox/pages.py": "usr/lib/hwbox/hwbox/pages.py",
+    "hwbox/report.py": "usr/lib/hwbox/hwbox/report.py",
+    "hwbox/report_html.py": "usr/lib/hwbox/hwbox/report_html.py",
+    "hwbox/desktop.py": "usr/lib/hwbox/hwbox/desktop.py",
+    "hwbox/server.py": "usr/lib/hwbox/hwbox/server.py",
+    "hwbox/tools.py": "usr/lib/hwbox/hwbox/tools.py",
+    "hwbox/ui.py": "usr/lib/hwbox/hwbox/ui.py",
+    "hwbox/util.py": "usr/lib/hwbox/hwbox/util.py",
+    "hwbox/web/index.html": "usr/lib/hwbox/hwbox/web/index.html",
+    "hwbox/web/style.css": "usr/lib/hwbox/hwbox/web/style.css",
+    "hwbox/web/app.js": "usr/lib/hwbox/hwbox/web/app.js",
+    "hwbox/web/logo.svg": "usr/lib/hwbox/hwbox/web/logo.svg",
+    "packaging/hwbox.svg": "usr/share/icons/hicolor/scalable/apps/hwbox.svg",
+    "packaging/hwbox.png": "usr/share/pixmaps/hwbox.png",
+}
+
+# 生成的两个启动器
+LAUNCHER_TUI = """#!/bin/sh
+# hwbox 终端界面
+exec python3 /usr/lib/hwbox/hwbox.py "$@"
+"""
+
+LAUNCHER_GUI = """#!/bin/sh
+# hwbox 图形界面：起本地服务并开一个独立窗口
+# GTK + WebKit 窗口需要 python3-gi；PATH 里的 python3 可能是某个自带解释器
+# （如开发环境捆绑的 Python），没装 gi。挑一个能 import gi 的解释器来跑，
+# 否则会退回崩溃的 Chromium --app 窗口（root 下尤其明显）。
+PY=python3
+if ! "$PY" -c 'import gi' >/dev/null 2>&1; then
+    for p in /usr/bin/python3 /usr/local/bin/python3; do
+        if [ -x "$p" ] && "$p" -c 'import gi' >/dev/null 2>&1; then PY="$p"; break; fi
+    done
+fi
+exec "$PY" /usr/lib/hwbox/hwbox.py --gui "$@"
+"""
+
+DESKTOP_TUI = """[Desktop Entry]
+Type=Application
+Name=hwbox
+Name[zh_CN]=hwbox 终端版
+GenericName=Hardware Inspector
+Comment=Linux hardware inspection in the terminal
+Comment[zh_CN]=在终端里查看整机硬件、健康状态与跑分
+Exec=hwbox
+Icon=hwbox
+Terminal=true
+Categories=System;Monitor;
+Keywords=hardware;smart;disk;sensor;benchmark;
+"""
+
+DESKTOP_GUI = """[Desktop Entry]
+Type=Application
+Name=hwbox GUI
+Name[zh_CN]=hwbox 图形版
+GenericName=Hardware Inspector
+Comment=Linux hardware inspector with a graphical window
+Comment[zh_CN]=图形化的整机硬件检测与跑分
+Exec=hwbox --gui
+Icon=hwbox
+Terminal=false
+Categories=System;Monitor;
+Keywords=hardware;smart;disk;sensor;benchmark;
+"""
+
+CONTROL = """Package: {pkg}
+Version: {ver}
+Architecture: {arch}
+Maintainer: {maint}
+Installed-Size: {size}
+Section: {section}
+Priority: optional
+Depends: python3 (>= 3.8)
+Recommends: smartmontools, pciutils, usbutils, dmidecode, python3-gi, gir1.2-webkit2-4.1
+Suggests: lm-sensors, x11-xserver-utils
+Homepage: https://example.invalid/hwbox
+Description: {desc}
+{long}
+"""
+
+POSTINST = """#!/bin/sh
+set -e
+if [ "$1" = "configure" ]; then
+    # 刷新桌面数据库与图标缓存，让菜单里立刻出现 hwbox
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database -q /usr/share/applications || true
+    fi
+    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+        gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
+    fi
+fi
+exit 0
+"""
+
+POSTRM = """#!/bin/sh
+set -e
+if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
+    # 运行过程中 Python 会在包里生成 __pycache__，dpkg 清单里没有它们
+    rm -rf /usr/lib/hwbox/hwbox/__pycache__ 2>/dev/null || true
+    rmdir /usr/lib/hwbox/hwbox 2>/dev/null || true
+    rmdir /usr/lib/hwbox 2>/dev/null || true
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database -q /usr/share/applications || true
+    fi
+fi
+exit 0
+"""
+
+
+# ============================================================
+#  ar / tar 构造
+# ============================================================
+def _tarinfo(name, mode, size=0, mtime=None, typ=tarfile.REGTYPE):
+    ti = tarfile.TarInfo(name)
+    ti.type = typ
+    ti.mode = mode
+    ti.size = size
+    ti.mtime = int(mtime or time.time())
+    ti.uid = 0
+    ti.gid = 0
+    ti.uname = "root"
+    ti.gname = "root"
+    return ti
+
+
+def _dirs_of(path):
+    """收集某文件路径上所有需要显式创建的目录（含 ./ 前缀）。"""
+    parts = path.split("/")
+    out = []
+    for i in range(1, len(parts)):
+        out.append("./" + "/".join(parts[:i]))
+    return out
+
+
+def build_data_tar(entries):
+    """entries: [(安装路径, 内容bytes, 权限)] → 未压缩 tar bytes"""
+    buf = io.BytesIO()
+    dirs = set()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.GNU_FORMAT) as tf:
+        for path, data, mode in sorted(entries, key=lambda x: x[0]):
+            for d in _dirs_of(path):
+                if d not in dirs:
+                    dirs.add(d)
+                    tf.addfile(_tarinfo(d, 0o755, typ=tarfile.DIRTYPE))
+            raw = data if isinstance(data, bytes) else data.encode("utf-8")
+            ti = _tarinfo("./" + path, mode, len(raw))
+            tf.addfile(ti, io.BytesIO(raw))
+    return buf.getvalue()
+
+
+def build_control_tar(files):
+    """files: [(名字, 内容, 权限)] → 未压缩 tar bytes（条目名为 ./xxx）"""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.GNU_FORMAT) as tf:
+        tf.addfile(_tarinfo("./", 0o755, typ=tarfile.DIRTYPE))
+        for name, data, mode in files:
+            raw = data.encode("utf-8") if isinstance(data, str) else data
+            tf.addfile(_tarinfo("./" + name, mode, len(raw)), io.BytesIO(raw))
+    return buf.getvalue()
+
+
+def _ar_header(name, size):
+    # 标准 ar 头 60 字节：名称 16、mtime 12、uid 6、gid 6、mode 8、size 10、魔数 2
+    h = "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n".format(
+        name, int(time.time()), 0, 0, "100644", size)
+    return h.encode("ascii")
+
+
+def build_ar(members):
+    """members: [(名字, bytes)] → deb 文件 bytes"""
+    out = io.BytesIO()
+    out.write(b"!<arch>\n")
+    for name, data in members:
+        if len(data) % 2:
+            data = data + b"\n"          # ar 要求 2 字节对齐
+        out.write(_ar_header(name, len(data)))
+        out.write(data)
+    return out.getvalue()
+
+
+def read_ar(path):
+    """解析 deb，返回 [(名字, data)]，供校验用。"""
+    with open(path, "rb") as f:
+        blob = f.read()
+    assert blob[:8] == b"!<arch>\n", "不是 ar 归档"
+    pos, out = 8, []
+    while pos + 60 <= len(blob):
+        hdr = blob[pos:pos + 60]
+        name = hdr[0:16].decode("ascii").strip().rstrip("/")
+        size = int(hdr[48:58].decode("ascii").strip())
+        data = blob[pos + 60:pos + 60 + size]
+        out.append((name, data))
+        pos += 60 + size + (size % 2)
+    return out
+
+
+# ============================================================
+#  打包
+# ============================================================
+def collect_entries():
+    entries = []
+    missing = []
+    for src, dst in LAYOUT.items():
+        full = os.path.join(ROOT, src)
+        if not os.path.exists(full):
+            missing.append(src)
+            continue
+        with open(full, "rb") as f:
+            data = f.read()
+        mode = 0o644
+        entries.append((dst, data, mode))
+    if missing:
+        raise SystemExit("缺少文件：\n  " + "\n  ".join(missing))
+
+    entries.append(("usr/bin/hwbox", LAUNCHER_TUI, 0o755))
+    entries.append(("usr/bin/hwbox-gui", LAUNCHER_GUI, 0o755))
+    entries.append(("usr/share/applications/hwbox.desktop", DESKTOP_TUI, 0o644))
+    entries.append(("usr/share/applications/hwbox-gui.desktop", DESKTOP_GUI, 0o644))
+    return entries
+
+
+def build():
+    os.makedirs(DIST, exist_ok=True)
+    entries = collect_entries()
+
+    installed_size = sum(len(d) if isinstance(d, bytes) else len(d.encode())
+                         for _, d, _ in entries)
+    installed_kb = max(1, installed_size // 1024)
+
+    ctrl = CONTROL.format(pkg=PKG, ver=VERSION, arch=ARCH, maint=MAINTAINER,
+                          size=installed_kb, section=SECTION,
+                          desc=DESCRIPTION,
+                          long="\n".join(" " + l for l in LONG_DESC.splitlines()))
+    lines = []
+    for path, data, _mode in sorted(entries, key=lambda x: x[0]):
+        raw = data if isinstance(data, bytes) else data.encode("utf-8")
+        lines.append("%s  %s" % (hashlib.md5(raw).hexdigest(), path))
+    md5sums = "\n".join(lines) + "\n"
+
+    control_files = [
+        ("control", ctrl, 0o644),
+        ("postinst", POSTINST, 0o755),
+        ("postrm", POSTRM, 0o755),
+        ("md5sums", md5sums, 0o644),
+    ]
+
+    data_xz = lzma.compress(build_data_tar(entries), preset=6)
+    ctrl_xz = lzma.compress(build_control_tar(control_files), preset=6)
+
+    deb = build_ar([("debian-binary", b"2.0\n"),
+                    ("control.tar.xz", ctrl_xz),
+                    ("data.tar.xz", data_xz)])
+
+    deb_path = os.path.join(DIST, "%s_%s_%s.deb" % (PKG, VERSION, ARCH))
+    with open(deb_path, "wb") as f:
+        f.write(deb)
+
+    # 免安装 tar.gz：解压后跑 ./install.sh 或直接 python3 hwbox.py
+    tgz_path = os.path.join(DIST, "%s-%s.tar.gz" % (PKG, VERSION))
+    with tarfile.open(tgz_path, "w:gz") as tf:
+        for src in sorted(LAYOUT):
+            if not src.startswith(("hwbox.py", "hwbox/")):
+                continue
+            full = os.path.join(ROOT, src)
+            tf.add(full, arcname="hwbox-%s/%s" % (VERSION, src))
+        install_sh = INSTALL_SH.replace("@VER@", VERSION)
+        raw = install_sh.encode("utf-8")
+        ti = tarfile.TarInfo("hwbox-%s/install.sh" % VERSION)
+        ti.size, ti.mode, ti.mtime = len(raw), 0o755, int(time.time())
+        tf.addfile(ti, io.BytesIO(raw))
+
+    return deb_path, tgz_path, len(entries), installed_kb
+
+
+INSTALL_SH = r"""#!/bin/sh
+# hwbox @VER@ 免安装版
+#   ./install.sh            装到 /usr/local（需要 sudo）
+#   PREFIX=~/.local ./install.sh   装到用户目录
+set -e
+HERE=$(cd "$(dirname "$0")" && pwd)
+PREFIX=${PREFIX:-/usr/local}
+
+echo "安装到 $PREFIX ..."
+sudo=""
+[ -w "$PREFIX" ] || sudo="sudo"
+$sudo mkdir -p "$PREFIX/lib/hwbox" "$PREFIX/bin"
+$sudo cp -r "$HERE/hwbox" "$HERE/hwbox.py" "$PREFIX/lib/hwbox/"
+
+$sudo tee "$PREFIX/bin/hwbox" >/dev/null <<EOF
+#!/bin/sh
+# 挑一个带 python3-gi 的解释器，图形界面才能用 GTK+WebKit 窗口
+PY=python3
+if ! "\$PY" -c 'import gi' >/dev/null 2>&1; then
+    for p in /usr/bin/python3 /usr/local/bin/python3; do
+        if [ -x "\$p" ] && "\$p" -c 'import gi' >/dev/null 2>&1; then PY="\$p"; break; fi
+    done
+fi
+exec "\$PY" $PREFIX/lib/hwbox/hwbox.py "\$@"
+EOF
+$sudo ln -sf hwbox "$PREFIX/bin/hwbox-gui"
+$sudo chmod +x "$PREFIX/bin/hwbox"
+
+echo "完成。运行 hwbox 打开终端界面，hwbox --gui 打开图形界面。"
+"""
+
+
+def verify(deb_path):
+    print("\n结构校验")
+    print("-" * 52)
+    members = dict(read_ar(deb_path))
+    need = ["debian-binary", "control.tar.xz", "data.tar.xz"]
+    for n in need:
+        print("  %-16s %s" % (n, "存在" if n in members else "缺失!"))
+    print("  debian-binary    %r" % members["debian-binary"])
+
+    with tarfile.open(fileobj=io.BytesIO(lzma.decompress(members["control.tar.xz"]))) as tf:
+        names = [i.name for i in tf.getmembers()]
+        ctrl = tf.extractfile("./control").read().decode()
+    print("  control 条目     %s" % ", ".join(names))
+    for line in ctrl.splitlines()[:7]:
+        print("    " + line)
+
+    with tarfile.open(fileobj=io.BytesIO(lzma.decompress(members["data.tar.xz"]))) as tf:
+        mem = tf.getmembers()
+    bad = [i.name for i in mem if not i.name.startswith("./")]
+    exe = [(i.name, oct(i.mode)) for i in mem if i.name in ("./usr/bin/hwbox", "./usr/bin/hwbox-gui")]
+    print("  data 条目 %d 个，前缀异常 %d 个" % (len(mem), len(bad)))
+    print("  启动器权限       %s" % exe)
+
+
+def main():
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    deb, tgz, nfiles, kb = build()
+    print("打包完成")
+    print("  %-46s %6.1f KB" % (os.path.basename(deb), os.path.getsize(deb) / 1024))
+    print("  %-46s %6.1f KB" % (os.path.basename(tgz), os.path.getsize(tgz) / 1024))
+    print("  共 %d 个文件，安装后约 %d KB" % (nfiles, kb))
+    if "--verify" in sys.argv:
+        verify(deb)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

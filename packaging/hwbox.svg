@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#16202c"/>
+      <stop offset="1" stop-color="#0b1016"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#5eead4"/>
+      <stop offset="1" stop-color="#22d3ee"/>
+    </linearGradient>
+  </defs>
+
+  <rect x="4" y="4" width="120" height="120" rx="24" fill="url(#bg)" stroke="#22303f" stroke-width="2"/>
+
+  <!-- 机箱轮廓 -->
+  <rect x="26" y="34" width="76" height="60" rx="8" fill="none" stroke="url(#edge)" stroke-width="4"/>
+
+  <!-- 硬盘位 -->
+  <rect x="38" y="46" width="52" height="11" rx="3" fill="#22d3ee" opacity="0.9"/>
+  <rect x="38" y="63" width="34" height="11" rx="3" fill="#5eead4" opacity="0.6"/>
+
+  <!-- 指示灯 -->
+  <circle cx="88" cy="68.5" r="5" fill="#5eead4"/>
+  <circle cx="88" cy="63.5" r="5" fill="#5eead4" opacity="0.35"/>
+
+  <!-- 底部散热条 -->
+  <rect x="34" y="100" width="60" height="4" rx="2" fill="#22d3ee" opacity="0.55"/>
+</svg>

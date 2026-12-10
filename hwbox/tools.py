@@ -1,0 +1,636 @@
+"""外部专业工具清单与可用性检测。
+
+hwbox 自己只做「开箱即用」的那部分：信息采集、健康评估、轻量跑分。
+剩下的专业工具（压测、烤机、剖析、固件）不重复造，这里只负责回答三个问题：
+
+    这台机器上已经有什么
+    缺的怎么装
+    装完用什么命令跑
+
+刻意不代跑任何工具 —— 其中大半是压测类，误跑会拖慢甚至打挂生产机。
+"""
+
+import os
+import shutil
+import subprocess
+
+# 已装包清单缓存：detect() 一个页面会被调用多次，包管理器只查一次
+_PKGSET = None
+
+
+def _installed_pkgs():
+    """本机已安装的包名集合。dpkg 系用 dpkg-query，其它系退到 rpm。"""
+    global _PKGSET
+    if _PKGSET is not None:
+        return _PKGSET
+    names = set()
+    try:
+        r = subprocess.run(["dpkg-query", "-W", "-f=${Package}\\n"],
+                           capture_output=True, text=True, timeout=8)
+        if r.returncode == 0:
+            names = {x.strip() for x in r.stdout.splitlines() if x.strip()}
+    except Exception:
+        pass
+    if not names:
+        try:
+            r = subprocess.run(["rpm", "-qa", "--qf", "%{NAME}\\n"],
+                               capture_output=True, text=True, timeout=8)
+            if r.returncode == 0:
+                names = {x.strip() for x in r.stdout.splitlines() if x.strip()}
+        except Exception:
+            pass
+    _PKGSET = names
+    return names
+
+
+def _find_pkg_file(pkg, names):
+    """包已装但二进制不在 PATH 时，从包的文件清单里找可执行文件全路径。"""
+    try:
+        r = subprocess.run(["dpkg", "-L", pkg], capture_output=True,
+                           text=True, timeout=6)
+        if r.returncode != 0:
+            return ""
+        for line in r.stdout.splitlines():
+            p = line.strip()
+            if os.path.basename(p) in names and os.access(p, os.X_OK):
+                return p
+    except Exception:
+        pass
+    return ""
+
+# ============================================================
+#  分类
+# ============================================================
+CATS = [
+    ("cpu", "处理器"),
+    ("mem", "内存"),
+    ("gpu_drv", "显卡 · 驱动与计算平台"),
+    ("gpu_nv", "显卡 · NVIDIA"),
+    ("gpu_amd", "显卡 · AMD"),
+    ("gpu_intel", "显卡 · Intel"),
+    ("gpu_gen", "显卡 · 通用图形基准"),
+    ("disk", "磁盘与文件系统"),
+    ("raid", "RAID 卡与 HBA"),
+    ("net", "网络"),
+    ("sys", "系统与追踪"),
+]
+
+# 风险等级：跑之前要知道会发生什么
+# light 用灰而非绿，避免和「已安装」的绿点混淆
+RISK = {
+    "light": ("只读", "mute"),
+    "load": ("加压", "warn"),
+    "boot": ("改引导", "bad"),
+    "flash": ("写固件", "bad"),
+    "build": ("需编译", "mute"),
+}
+
+
+def _t(name, bin, cat, what, pkg=None, url=None, run=None,
+       risk="light", root=False, builtin="", note="", alt=None, bulk=True):
+    return {
+        "name": name,
+        "bin": bin,
+        "alt": list(alt or []),
+        "cat": cat,
+        "what": what,
+        "pkg": pkg,
+        "url": url,
+        "run": run or bin,
+        "risk": risk,
+        "root": root,
+        "builtin": builtin,
+        "note": note,
+        # bulk=False：单个能装，但不能塞进「一条命令装完」——得先配第三方源
+        "bulk": bulk,
+    }
+
+
+# ============================================================
+#  清单
+# ============================================================
+# 说明：
+#   pkg  —— Debian/Ubuntu 源里的包名，None 表示需自行下载或编译
+#   bin  —— 用来判断「装没装」的可执行文件名，以 / 开头则按路径判断
+#   risk —— light 只读 / load 加压 / boot 改引导 / flash 写固件 / build 需编译
+TOOLS = [
+    # ── 处理器 ──
+    _t("CPU-X", "cpu-x", "cpu", "图形化 CPU / 主板 / 内存信息面板，桌面版 AIDA64",
+       pkg="cpu-x", run="cpu-x", builtin="概览页已给出同等信息"),
+    _t("lmbench", "lat_mem_rd", "cpu",
+       "微基准套件：系统调用开销、内存延迟与带宽、进程切换",
+       pkg="lmbench", run="lat_mem_rd 64m 128", risk="load"),
+    _t("sysbench", "sysbench", "cpu",
+       "CPU / 内存 / 线程 / 文件 IO 一把抓，最通用的压测工具",
+       pkg="sysbench", run="sysbench cpu --threads=8 run", risk="load"),
+    _t("cpuburn", "burnP6", "cpu",
+       "汇编手写的纯烤机（burnP6 / burnK7 / burnMMX / burnBX 一套），专烧供电与散热",
+       pkg=None, url="https://sources.debian.org/src/cpuburn/",
+       run="for i in $(seq $(nproc)); do burnP6 & done", risk="load",
+       alt=["burnK6", "burnK7", "burnMMX", "burnBX", "burnP5"],
+       note="Debian 2016 年已移除，需取源码编译；散热不良会真烧硬件"),
+    _t("UnixBench", "Run", "cpu", "老牌综合 Unix 基准，单核多核各出一分",
+       pkg=None, url="https://github.com/kdlucas/byte-unixbench",
+       run="./Run", risk="build", note="源码编译；已多年停更，结果只适合同机对比"),
+    _t("Phoronix Test Suite", "phoronix-test-suite", "cpu",
+       "测试套件编排框架，内置 600+ 个基准，能出可比对的分数",
+       pkg="phoronix-test-suite", url="https://github.com/phoronix-test-suite/phoronix-test-suite",
+       run="phoronix-test-suite benchmark pts/cpu", risk="load",
+       note="Debian 只打包到 wheezy，新版要自己下"),
+    _t("cyclictest", "cyclictest", "cpu",
+       "实时延迟抖动测量，看最坏情况延迟（实时业务必测）",
+       pkg="rt-tests", run="cyclictest -m -Sp90 -i200 -h400 -D10m", risk="load", root=True),
+    _t("nbench", "nbench", "cpu", "BYTEmark 整数 / 浮点 / 内存综合基准",
+       pkg="nbench", run="nbench", risk="load",
+       note="近几版 Debian 已不带这个包，要用得找源码"),
+    _t("i7z", "i7z", "cpu", "逐核频率、温度、C-state 实时查看",
+       pkg="i7z", run="i7z", root=True,
+       note="只认 Nehalem～Haswell 的老 Intel，新 CPU 上读数不准"),
+    _t("x86info", "x86info", "cpu", "老派 CPUID 信息读取",
+       pkg="x86info", run="x86info -a",
+       note="2008 年后基本停更，新平台会误报"),
+
+    # ── 内存 ──
+    _t("memtest86+", "/boot/memtest86+.bin", "mem",
+       "脱离操作系统跑的内存诊断，抓隐性位翻转最可靠",
+       pkg="memtest86+", run="重启后在 GRUB 里选 memtest86+", risk="boot",
+       alt=["/boot/memtest86+x64.bin", "/boot/memtest86+ia32.bin"],
+       builtin="hwbox 健康页只做容量与占用判断，查不了物理错误"),
+    _t("memtester", "memtester", "mem", "用户态内存稳定性测试，可按容量指定",
+       pkg="memtester", run="memtester 8G 2", risk="load", root=True),
+    _t("mprime", "mprime", "mem", "Prime95 的 Linux 版，长时间烤机与稳定性验证",
+       pkg=None, url="https://www.mersenne.org/download/",
+       run="./mprime -t", risk="load", note="官方下载解压即用"),
+    _t("mbw", "mbw", "mem", "memcpy 型内存带宽，简单直接",
+       pkg="mbw", run="mbw -n 5 512", risk="load"),
+    _t("STREAM", "stream", "mem", "内存带宽的事实标准，HPL 同源算法",
+       pkg=None, url="https://github.com/jeffhammond/STREAM",
+       run="./stream", risk="build", builtin="hwbox 跑分页有简化版带宽实测"),
+
+    # ── 显卡 · 驱动与计算平台 ──
+    _t("NVIDIA 驱动", "nvidia-smi", "gpu_drv",
+       "显卡驱动；nvidia-smi 看型号、驱动版本、温度、显存占用与运算进程",
+       pkg=None, url="https://www.nvidia.com/drivers/",
+       run="nvidia-smi", risk="light",
+       builtin="显卡页已读出型号与驱动版本",
+       note="装驱动用「软件和更新→附加驱动」或官网 runfile；装完需重启"),
+    _t("CUDA Toolkit", "nvcc", "gpu_drv",
+       "CUDA 编译器与工具链；编译 gpu-burn 等 CUDA 程序的前置条件",
+       pkg=None, url="https://developer.nvidia.com/cuda-downloads",
+       run="nvcc --version", risk="light",
+       alt=["/usr/local/cuda/bin/nvcc", "/usr/local/cuda-13/bin/nvcc"],
+       note="发行版源里的版本较旧，建议按官网选版本；装后把 /usr/local/cuda/bin 加进 PATH"),
+    _t("gpu-burn", "gpu_burn", "gpu_drv", "CUDA 满载烤机，看是否会掉卡降频",
+       pkg=None, url="https://github.com/wilicc/gpu-burn",
+       run="./gpu_burn 600", risk="load", note="源码编译，需 CUDA toolkit"),
+
+    # ── 显卡 · NVIDIA ──
+    _t("nvtop", "nvtop", "gpu_nv", "多卡实时监控，TUI 里最顺手的那个",
+       pkg="nvtop", run="nvtop",
+       builtin="显卡页只列设备，不做实时曲线"),
+    _t("DCGM (dcgmi)", "dcgmi", "gpu_nv",
+       "数据中心 GPU 管理与诊断；dcgmi diag 做整卡硬件体检",
+       pkg="datacenter-gpu-manager", url="https://developer.nvidia.com/dcgm",
+       run="dcgmi diag -r 2", risk="load", root=True,
+       note="需先配 NVIDIA 官方源，Ubuntu 默认源里没有", bulk=False),
+    _t("dcgmproftester", "dcgmproftester12", "gpu_nv",
+       "按指定利用率造负载，配合 dcgmi 做功耗与压力打点",
+       pkg="datacenter-gpu-manager", url="https://developer.nvidia.com/dcgm",
+       run="dcgmproftester12 --no-dcgm-validation -t 1001 -d 60",
+       risk="load", root=True, alt=["dcgmproftester13", "dcgmproftester"], bulk=False),
+    _t("NCCL Tests", "all_reduce_perf", "gpu_nv",
+       "多卡 / 多机通信带宽与正确性，AI 集群跑分必备",
+       pkg=None, url="https://github.com/NVIDIA/nccl-tests",
+       run="./all_reduce_perf -b 8 -e 8G -f 2 -g 8", risk="load", note="源码编译"),
+    _t("nvbandwidth", "nvbandwidth", "gpu_nv",
+       "显存、PCIe、NVLink P2P 带宽的官方测量工具",
+       pkg=None, url="https://github.com/NVIDIA/nvbandwidth",
+       run="./nvbandwidth", risk="load", note="源码编译，需 CMake"),
+    _t("Nsight Compute (ncu)", "ncu", "gpu_nv",
+       "内核级性能剖析，逐 kernel 看瓶颈在算力还是访存",
+       pkg=None, url="https://developer.nvidia.com/nsight-compute",
+       run="ncu --set full ./app", risk="load",
+       alt=["nv-nsight-cu-cli"], note="旧名 nv-nsight-cu-cli 已弃用"),
+    _t("Nsight Systems (nsys)", "nsys", "gpu_nv",
+       "系统级时间线追踪，看 CPU 与 GPU 的空转与同步",
+       pkg=None, url="https://developer.nvidia.com/nsight-systems",
+       run="nsys profile -o out ./app", risk="load"),
+    _t("cuda-bandwidthTest", "bandwidthTest", "gpu_nv",
+       "CUDA 自带的显存带宽测试",
+       pkg=None, url="https://github.com/NVIDIA/cuda-samples",
+       run="./bandwidthTest", risk="build", note="cuda-samples 里自行编译"),
+    _t("cuda-deviceQuery", "deviceQuery", "gpu_nv",
+       "列出计算能力、显存、驱动版本等设备属性",
+       pkg=None, url="https://github.com/NVIDIA/cuda-samples",
+       run="./deviceQuery", risk="build", builtin="显卡页已给出型号与驱动"),
+    _t("NVIDIA HPC Benchmarks", "hpl.sh", "gpu_nv",
+       "HPL / HPL-MxP / STREAM 的容器化套件，Top500 口径",
+       pkg=None, url="https://github.com/NVIDIA/HPC-benchmarks",
+       run="./hpl.sh --dat ./hpl-linux-x86_64/sample-dat/HPL-1GPU.dat",
+       risk="load", note="容器镜像，需 NGC 账号"),
+    _t("FurMark", "furmark", "gpu_nv", "极限拷机，专治散热与供电",
+       pkg=None, url="https://geeks3d.com/furmark/",
+       run="furmark", risk="load", alt=["FurMark"],
+       note="Linux 版停在 1.9.2（2011 年），新卡基本跑不起来"),
+
+    # ── 显卡 · AMD ──
+    _t("amd-smi", "amd-smi", "gpu_amd",
+       "ROCm 官方 GPU 管理与监控，已取代 rocm-smi",
+       pkg=None, url="https://rocm.docs.amd.com/",
+       run="amd-smi monitor", alt=["rocm-smi"], note="随 ROCm 安装"),
+    _t("amdgpu_top", "amdgpu_top", "gpu_amd",
+       "AMD 显卡实时监控 TUI，能看到各队列占用",
+       pkg=None, url="https://github.com/Umio-Yasuno/amdgpu_top",
+       run="amdgpu_top", risk="build", note="cargo 安装或发行版社区源"),
+    _t("radeontop", "radeontop", "gpu_amd", "老牌占用率与显存监控，轻量",
+       pkg="radeontop", run="radeontop", root=True),
+    _t("RVS", "rvs", "gpu_amd",
+       "ROCm Validation Suite，AMD 官方的验证与压测套件",
+       pkg=None, url="https://github.com/ROCm/ROCmValidationSuite",
+       run="rvs -c conf/gst_single.conf", risk="load", root=True,
+       note="等同于「AMD 版 dcgmi diag」"),
+    _t("rocm-bandwidth-test", "rocm-bandwidth-test", "gpu_amd",
+       "显存与卡间 P2P 带宽测量",
+       pkg=None, url="https://github.com/ROCm/rocm_bandwidth_test",
+       run="rocm-bandwidth-test", risk="load", note="随 ROCm 安装"),
+
+    # ── 显卡 · Intel ──
+    _t("intel_gpu_top", "intel_gpu_top", "gpu_intel",
+       "Intel 核显 / 独显的引擎占用与频率",
+       pkg="intel-gpu-tools", run="intel_gpu_top", root=True),
+
+    # ── 显卡 · 通用图形基准 ──
+    _t("glmark2", "glmark2", "gpu_gen", "OpenGL 2.0 / ES 2.0 基准，看图形栈是否正常",
+       pkg="glmark2", run="glmark2 --fullscreen", risk="load",
+       note="需要 X 或 Wayland 会话"),
+    _t("vkmark", "vkmark", "gpu_gen", "Vulkan 基准，测驱动与渲染管线",
+       pkg="vkmark", run="vkmark", risk="load"),
+    _t("glxinfo", "glxinfo", "gpu_gen", "查 OpenGL 渲染器、直接渲染是否启用",
+       pkg="mesa-utils", run="glxinfo -B", builtin="hwbox 能读设备，但读不到 GL 栈"),
+
+    # ── 磁盘 ──
+    _t("fio", "fio", "disk",
+       "最主流的 IO 压测，能精确描述读写比例、块大小、队列深度",
+       pkg="fio", run="fio --name=t --rw=randread --bs=4k --iodepth=32 --size=1G --runtime=30",
+       risk="load", builtin="磁盘页只有一次性的顺序读写测速"),
+    _t("iozone", "iozone", "disk", "文件系统综合基准，覆盖读写 / 重写 / 随机 / 跨文件",
+       pkg="iozone3", run="iozone -a -s 1g -r 4k", risk="load"),
+    _t("bonnie++", "bonnie++", "disk", "吞吐与元数据操作（创建 / 删除 / stat）压力",
+       pkg="bonnie++", run="bonnie++ -d /tmp -s 4g -u root", risk="load", root=True),
+    _t("tiobench", "tiotest", "disk", "多线程 IO 测试",
+       pkg="tiobench", run="tiotest -t 8 -f 8 -r 1000", risk="load",
+       note="2003 年后停更，Debian 只到 wheezy，测 IO 用 fio 更靠谱"),
+    _t("stressant", "stressant", "disk", "老化测试：磁盘 / CPU / 网络一起压",
+       pkg="stressant", run="stressant --log-file stressant.log", risk="load",
+       note="Debian 源里时有时无，装不上属正常"),
+
+    # ── RAID 卡与 HBA ──
+    _t("storcli", "storcli64", "raid",
+       "Broadcom / LSI RAID 卡管理，MegaCLI 的继任者",
+       pkg=None, url="https://www.broadcom.com/support/download-search",
+       run="storcli64 /c0 show all", risk="light", root=True, alt=["storcli"],
+       builtin="hwbox 只看到块设备，看不到阵列与电池"),
+    _t("sas3flash", "sas3flash", "raid", "SAS3 HBA 固件刷新与 NVDATA 更新",
+       pkg=None, url="https://www.broadcom.com/support/download-search",
+       run="sas3flash -list", risk="flash", root=True,
+       note="刷固件不可逆，务必先备份 NVDATA"),
+    _t("MegaCLI", "MegaCli64", "raid", "老版 LSI RAID 管理命令行",
+       pkg=None, url="https://www.broadcom.com/support/download-search",
+       run="MegaCli64 -AdpAllInfo -aALL", risk="light", root=True,
+       alt=["MegaCli"], note="已停止公开分发，功能被 storcli 完全覆盖"),
+
+    # ── 网络 ──
+    _t("iperf3", "iperf3", "net", "点对点带宽，最常用的那个",
+       pkg="iperf3", run="iperf3 -s   # 对端 iperf3 -c <本机IP>", risk="load",
+       builtin="网络页只列接口与速率，不测实际吞吐"),
+    _t("netperf", "netperf", "net", "TCP / UDP 吞吐与请求响应延迟",
+       pkg="netperf", run="netperf -H <对端> -t TCP_STREAM", risk="load",
+       note="已停更，脚本化批量测试仍好用"),
+    _t("ethtool", "ethtool", "net", "协商速率、驱动、丢包与错误计数",
+       pkg="ethtool", run="ethtool -S eth0", builtin="网络页已读速率，但不含错误计数"),
+
+    # ── 系统与追踪 ──
+    _t("hardinfo", "hardinfo", "sys", "图形化系统信息汇总，能顺带跑几个小基准",
+       pkg="hardinfo", run="hardinfo", builtin="hwbox 概览页覆盖大部分内容"),
+    _t("sar", "sar", "sys", "历史性能回看，需 sysstat 服务预先采集",
+       pkg="sysstat", run="sar -u 1 5",
+       builtin="hwbox 只看当下，没有历史曲线"),
+    _t("mpstat", "mpstat", "sys", "逐核 CPU 使用率与中断分布",
+       pkg="sysstat", run="mpstat -P ALL 1 3"),
+    _t("pidstat", "pidstat", "sys", "逐进程 CPU / IO / 内存 / 上下文切换",
+       pkg="sysstat", run="pidstat -d 1 3"),
+    _t("perf", "perf", "sys", "内核性能计数器剖析，CPU 侧定位热点的首选",
+       pkg="linux-tools-common", run="perf top", risk="load", root=True,
+       note="实际还要装 linux-tools-$(uname -r)"),
+    _t("PAPI", "papi_avail", "sys", "硬件性能计数器统一接口，被大量剖析工具依赖",
+       pkg="papi-tools", run="papi_avail"),
+    _t("trace-cmd", "trace-cmd", "sys", "ftrace 的命令行前端，抓内核态延迟",
+       pkg="trace-cmd", run="trace-cmd record -p function sleep 5", risk="load", root=True),
+    _t("stress-ng", "stress-ng", "sys", "全维度压力：CPU / 内存 / IO / 调度器",
+       pkg="stress-ng", run="stress-ng --cpu 8 --timeout 60s", risk="load",
+       builtin="hwbox 压测页只做 CPU 满载"),
+    _t("peak-mem", "peak-mem", "sys",
+       "统计一条命令跑完时的进程树峰值内存",
+       pkg=None, url="https://github.com/charmitro/peak-mem",
+       run="peak-mem -- ./build.sh", risk="build",
+       note="cargo install peak-mem；只看内存不压测"),
+]
+
+
+# ============================================================
+#  检测
+# ============================================================
+def _exists(path):
+    if path.startswith("/"):
+        return os.path.exists(path)
+    return bool(shutil.which(path))
+
+
+def _found(tool):
+    for name in [tool["bin"]] + tool["alt"]:
+        if not name:
+            continue
+        if _exists(name):
+            return shutil.which(name) or name
+    return ""
+
+
+def pkg_manager():
+    """判断本机包管理器，用来生成安装命令。
+
+    环境变量 HWBOX_PM 可以强行指定（在容器里、或者想先看看别的发行版会给出什么命令时用）。
+    """
+    forced = os.environ.get("HWBOX_PM", "").strip()
+    if forced:
+        return forced
+    for name in ("apt", "dnf", "yum", "pacman", "zypper", "apk"):
+        if shutil.which(name):
+            return name
+    return ""
+
+
+_INSTALL = {
+    "apt": "sudo apt install -y %s",
+    "dnf": "sudo dnf install -y %s",
+    "yum": "sudo yum install -y %s",
+    "pacman": "sudo pacman -S --needed %s",
+    "zypper": "sudo zypper install -y %s",
+    "apk": "sudo apk add %s",
+}
+
+_PM_LABEL = {
+    "apt": "Debian / Ubuntu",
+    "dnf": "Fedora / RHEL 8+",
+    "yum": "CentOS 7 / 老 RHEL",
+    "pacman": "Arch / Manjaro",
+    "zypper": "openSUSE / SLES",
+    "apk": "Alpine",
+}
+
+# 跨发行版包名差异。键是 Debian 名，值是别的系该叫什么。
+#   只收录「确认不同名」和「确认没有」两类，没收录的一律当同名处理。
+#   None 表示该系官方源里没有这个包，命令里就不给，免得用户照抄一堆 not found。
+#   核对来源：repology 各发行版仓库、sources.debian.org、packages.debian.org。
+PKG_ALIAS = {
+    # Debian 的源码包往非自由区叫 iozone3，别家就叫 iozone；Fedora 本体没有，只在 RPM Fusion
+    "iozone3": {"dnf": None, "pacman": "iozone", "zypper": "iozone", "apk": "iozone"},
+    # hardinfo 上游改名为 hardinfo2，Fedora / Arch 跟了新名字，openSUSE 两个都留
+    "hardinfo": {"dnf": "hardinfo2", "pacman": "hardinfo2", "zypper": "hardinfo",
+                 "apk": "hardinfo2"},
+    # glxinfo 那套：Fedora 叫 glx-utils，openSUSE 塞在 Mesa-demo-utils 里
+    "mesa-utils": {"dnf": "glx-utils", "pacman": "mesa-utils", "zypper": "Mesa-demo-utils",
+                   "apk": "mesa-utils"},
+    # perf：Debian 拆成 linux-tools-common + linux-perf，Fedora 塞进 kernel-tools，Arch / SUSE 就叫 perf
+    "linux-tools-common": {"dnf": "kernel-tools", "pacman": "perf", "zypper": "perf",
+                           "apk": None},
+    # papi 的命令行子包：Arch / SUSE 不拆，直接叫 papi
+    "papi-tools": {"dnf": "papi-tools", "pacman": "papi", "zypper": "papi", "apk": "papi"},
+    # 下面几个只在某些发行版有，别的系给了也是错。
+    # 反过来也有：Debian 早就不带的包，apt 里也得标 None，否则聚合命令装到一半全挂。
+    "lmbench": {"dnf": None, "pacman": None, "zypper": None, "apk": None},
+    "mbw": {"dnf": None, "pacman": "mbw", "zypper": None, "apk": None},
+    "stressant": {"dnf": None, "pacman": None, "zypper": None, "apk": None},
+    "tiobench": {"apt": None, "dnf": None, "pacman": None, "zypper": "tiobench", "apk": None},
+    # 这两个 Debian 最后打包到 wheezy（2013）就没了，apt 上装不出来
+    "phoronix-test-suite": {"apt": None},
+    "nbench": {"apt": None},
+    # intel-gpu-tools：Debian / Arch / SUSE 都有，Fedora 本体没有
+    "intel-gpu-tools": {"dnf": None, "pacman": "intel-gpu-tools",
+                        "zypper": "intel-gpu-tools", "apk": "intel-gpu-tools"},
+}
+
+
+def pkg_name(tool, pm=None):
+    """该工具在指定包管理器下的包名；空串表示这个系的源里没有。"""
+    pkg = tool.get("pkg")
+    if not pkg:
+        return ""
+    pm = pm if pm is not None else pkg_manager()
+    if not pm:
+        return pkg  # 认不出包管理器，按 Debian 名给，写错了用户能看出来
+    if pm == "yum":
+        pm = "dnf"  # CentOS 7 和老 RHEL 的包名跟 RHEL 8+ 基本一致，共用一张表
+    alias = PKG_ALIAS.get(pkg)
+    if alias and pm in alias:
+        return alias[pm] or ""
+    return pkg
+
+
+def install_cmd(tool, pm=None):
+    """返回该工具的安装命令。
+
+    空串有两种含义：本来就得源码装，或者这个发行版源里没有这个包 ——
+    两者对界面是一致的（都退回去复制官网地址），但后者会另标 missing_here。
+    """
+    pm = pm if pm is not None else pkg_manager()
+    pkg = pkg_name(tool, pm)
+    if not pkg:
+        return ""
+    fmt = _INSTALL.get(pm)
+    if not fmt:
+        return "用你的包管理器装 %s" % pkg
+    return fmt % pkg
+
+
+def detect():
+    """返回 (工具列表, 汇总)。列表项在原字段上补 installed / path / cmd / risk_label。"""
+    pm = pkg_manager()
+    out = []
+    installed_pkgs = _installed_pkgs()
+    for t in TOOLS:
+        d = dict(t)
+        path = _found(t)
+        pkg_here = pkg_name(t, pm)
+        # 兜底：包已装但可执行文件不在 PATH（如 lmbench 的 lat_mem_rd 在
+        # /usr/lib/lmbench/bin/<arch>/，memtest86+ 在新版叫 memtest86+x64.bin）
+        if not path and pkg_here and pkg_here in installed_pkgs:
+            names = set(n for n in [t["bin"]] + t["alt"] if n and not n.startswith("/"))
+            path = _find_pkg_file(pkg_here, names)
+        # 找到了 PATH 外的可执行文件时，把 run 命令里的程序名换成全路径，
+        # 这样「复制命令」得到的指令能直接粘贴执行
+        if path and path.startswith("/") and os.path.basename(path) == t["bin"]:
+            run = d.get("run") or ""
+            if run.startswith(t["bin"]):
+                d["run"] = path + run[len(t["bin"]):]
+        d["installed"] = bool(path)
+        d["path"] = path
+        d["pkg_here"] = pkg_here
+        # 有 Debian 包名、但在当前这个系上查不到 —— 那是「这个发行版没有」，不是「本来就得编译」
+        d["missing_here"] = bool(t.get("pkg")) and not d["pkg_here"]
+        d["cmd"] = install_cmd(t, pm)
+        label, level = RISK.get(t["risk"], ("—", "mute"))
+        d["risk_label"] = label
+        d["risk_level"] = level
+        argv, sec = gui_argv(d["name"])
+        d["runnable"] = bool(argv)
+        d["run_sec"] = sec
+        d["why_not"] = "" if argv else WHY_NOT_RUN.get(d["name"], "要自己定参数")
+        out.append(d)
+
+    by_cat = []
+    for key, title in CATS:
+        items = [x for x in out if x["cat"] == key]
+        if items:
+            by_cat.append({
+                "key": key,
+                "title": title,
+                "items": items,
+                "have": sum(1 for x in items if x["installed"]),
+                "total": len(items),
+            })
+
+    have = sum(1 for x in out if x["installed"])
+    need = [x for x in out if not x["installed"]]
+    # 只把「当前这个系的源里真有、且不需要先配第三方源」的包聚合成一条命令
+    aptable = sorted({x["pkg_here"] for x in need if x["pkg_here"] and x["bulk"]})
+    manual = [x for x in need if not x["pkg_here"] or not x["bulk"]]
+    bulk = ""
+    if aptable:
+        fmt = _INSTALL.get(pm, "安装 %s")
+        bulk = fmt % " ".join(aptable)
+
+    return out, {
+        "have": have,
+        "total": len(out),
+        "aptable": aptable,
+        "apt_cover": sum(1 for x in need if x["pkg_here"] and x["bulk"]),
+        "missing": sum(1 for x in need if x["missing_here"]),
+        "manual": len(manual),
+        "bulk": bulk,
+        "pm": pm,
+        "pm_label": _PM_LABEL.get(pm, "本机（包管理器未识别）"),
+    }
+
+
+# ============================================================
+#  图形界面里可以「点一下就真跑」的
+# ============================================================
+#  只收这三类：参数固定、单次跑完、有硬超时。
+#  没进表的不是不能跑，而是必须人来定参数、或者要交互终端 ——
+#  nvtop / i7z / radeontop 这类 TUI，iperf3 服务端要指定对端 IP，
+#  sas3flash 写固件不可逆，dcgmproftester 要按利用率写脚本。
+#  这些在界面上只给命令，复制出去自己跑。
+#
+#  命令一律是 argv 列表，不经过 shell —— 没有 $()、管道、重定向可注入。
+_GUI_RAW = {
+    "sysbench":   (["sysbench", "cpu", "--threads=4", "--time=10", "run"], 40),
+    "cyclictest": (["cyclictest", "-t", "4", "-p", "80", "-i", "1000", "-l", "10000", "-q"], 90),
+    "nbench":     (["nbench"], 180),
+    "x86info":    (["x86info", "-a"], 20),
+    "memtester":  (["memtester", "256M", "1"], 150),
+    "mbw":        (["mbw", "-n", "3", "256"], 60),
+    "NVIDIA 驱动": (["nvidia-smi"], 30),
+    "nvbandwidth": (["nvbandwidth", "-t", "device_to_device_memcpy_read_ce"], 120),
+    "DCGM (dcgmi)": (["dcgmi", "diag", "-r", "1"], 300),
+    "gpu-burn":   (["gpu_burn", "30"], 90),
+    "rocm-bandwidth-test": (["rocm-bandwidth-test", "-m"], 120),
+    "amd-smi":    (["amd-smi", "static"], 40),
+    "glxinfo":    (["glxinfo", "-B"], 30),
+    "fio":        (["fio", "--name=hwbox", "--filename=/tmp/hwbox-fio.tmp",
+                    "--size=256m", "--bs=1m", "--rw=read", "--direct=1",
+                    "--iodepth=16", "--runtime=10", "--time_based",
+                    "--group_reporting"], 90),
+    "iozone":     (["iozone", "-a", "-s", "64m", "-r", "4k", "-i", "0", "-i", "1",
+                    "-f", "/tmp/hwbox-iozone.tmp"], 240),
+    "tiobench":   (["tiotest", "-t", "4", "-f", "4", "-r", "500"], 120),
+    "bonnie++":   (["bonnie++", "-d", "/tmp", "-s", "64", "-r", "16", "-u", "root"], 180),
+    "storcli":    (["storcli64", "/c0", "show"], 40),
+    "MegaCLI":    (["MegaCli64", "-AdpAllInfo", "-aALL"], 40),
+    "sar":        (["sar", "-u", "1", "5"], 20),
+    "mpstat":     (["mpstat", "-P", "ALL", "1", "5"], 20),
+    "pidstat":    (["pidstat", "-d", "1", "5"], 25),
+    "perf":       (["perf", "stat", "-a", "sleep", "3"], 40),
+    "PAPI":       (["papi_avail"], 20),
+    "stress-ng":  (["stress-ng", "--cpu", "4", "--timeout", "30s", "--metrics-brief"], 60),
+}
+
+
+def _default_iface():
+    """挑一张真网卡，给 ethtool 用。"""
+    try:
+        names = sorted(n for n in os.listdir("/sys/class/net") if n != "lo")
+    except OSError:
+        return ""
+    for n in names:
+        if not n.startswith(("docker", "veth", "br-", "virbr", "tun", "tap")):
+            return n
+    return names[0] if names else ""
+
+
+def gui_argv(name):
+    """图形界面一键运行时用的 (argv, 超时秒)；不能代跑返回 (None, 0)。"""
+    if name == "ethtool":
+        iface = _default_iface()
+        if not iface:
+            return None, 0
+        return ["ethtool", "-i", iface], 15
+    if name == "ipmitool":
+        return None, 0
+    if name == "CUDA Toolkit":
+        # nvcc 常在 /usr/local/cuda/bin，不在 PATH；运行时用实际找到的全路径
+        nvcc = (shutil.which("nvcc") or "/usr/local/cuda/bin/nvcc"
+                if _exists("/usr/local/cuda/bin/nvcc") else "")
+        if not nvcc:
+            return None, 0
+        return [nvcc, "--version"], 30
+    raw = _GUI_RAW.get(name)
+    if not raw:
+        return None, 0
+    return list(raw[0]), raw[1]
+
+
+# 需要人填参数的，界面上不代跑，但可以给一句「为什么」
+WHY_NOT_RUN = {
+    "CPU-X": "要图形界面，自己在桌面里开",
+    "hardinfo": "要图形界面，自己在桌面里开",
+    "FurMark": "要图形界面，自己在桌面里开",
+    "glmark2": "会全屏渲染，需要显示器",
+    "vkmark": "会全屏渲染，需要显示器",
+    "lmbench": "交互式菜单，要按提示一步步选",
+    "cpuburn": "要用 shell 循环拉起多个 burnP6，界面不代跑",
+    "UnixBench": "要先 make 编译，再跑 Run",
+    "Phoronix Test Suite": "会联网下载测试套件，耗时不可控",
+    "STREAM": "要先编译（gcc），再按核数调 -O3 参数",
+    "cuda-bandwidthTest": "CUDA 样例，要先 make",
+    "cuda-deviceQuery": "CUDA 样例，要先 make",
+    "NCCL Tests": "要指定多卡或多机拓扑",
+    "NVIDIA HPC Benchmarks": "容器套件，要传 --gpus 与规模参数",
+    "nvtop": "常驻监控界面（TUI），终端里跑",
+    "i7z": "常驻监控界面（TUI），终端里跑",
+    "radeontop": "常驻监控界面（TUI），终端里跑",
+    "amdgpu_top": "常驻监控界面（TUI），终端里跑",
+    "intel_gpu_top": "常驻监控界面（TUI），终端里跑",
+    "Nsight Compute (ncu)": "要指定被测程序，形如 ncu ./app",
+    "Nsight Systems (nsys)": "要指定被测程序，形如 nsys profile ./app",
+    "RVS": "整套验证要写配置，按模块挑",
+    "dcgmproftester": "要按目标利用率填参数，还要配 dcgmi 采集",
+    "trace-cmd": "采集完还要 trace-cmd report 才能看，分两步",
+    "peak-mem": "要指定被测命令，形如 peak-mem -- ./build.sh",
+    "stressant": "会同时压磁盘和网络，时长不可控",
+    "iperf3": "服务端要指定对端 IP，得两台机器配合",
+    "netperf": "要填对端主机，形如 netperf -H 10.0.0.2",
+    "sas3flash": "刷固件不可逆，界面坚决不代跑",
+    "memtest86+": "要重启进引导环境，跑完再回来",
+    "mprime": "跑到你手动停为止，界面不代跑",
+    "hardinfo2": "要图形界面，自己在桌面里开",
+}
