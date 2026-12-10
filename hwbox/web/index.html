@@ -6,6 +6,13 @@
 <title>hwbox · Linux 硬件工具箱</title>
 <link rel="stylesheet" href="/style.css">
 <link rel="icon" href="/logo.svg" type="image/svg+xml">
+<script>
+  /* 尽早应用上次选的主题，避免刷新时闪一下默认色 */
+  try {
+    var t = localStorage.getItem("hwbox-theme");
+    if (t) document.documentElement.setAttribute("data-theme", t);
+  } catch (e) {}
+</script>
 </head>
 <body>
 <div class="app">
@@ -39,6 +46,13 @@
       <span id="topOs">—</span>
       <span class="spacer"></span>
       <span id="topChips" class="row"></span>
+      <div class="theme-pick" id="themePick" title="切换配色主题">
+        <button data-theme="graphite" title="深空青（默认）"><i style="background:#29d3e8"></i></button>
+        <button data-theme="midnight" title="午夜蓝"><i style="background:#4d9fff"></i></button>
+        <button data-theme="forest" title="森林绿"><i style="background:#3ddc97"></i></button>
+        <button data-theme="amber" title="暖砂橙"><i style="background:#f5a742"></i></button>
+        <button data-theme="light" title="浅色"><i style="background:#e6ebf3"></i></button>
+      </div>
     </div>
     <div class="content" id="content"></div>
   </div>

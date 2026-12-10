@@ -1185,28 +1185,55 @@ function relRiskTag(it) {
   return `<span class="tag ${cls}">${esc(it.risk_label)}</span>`;
 }
 
-function relActsFor(it) {
+/* 一行固定四个按钮：复制 / 安装 / 运行 / 官网。
+   不可用的按钮不隐藏，置灰并带 title 说明为什么要先做什么——
+   免得用户对着「没有运行按钮」猜。 */
+function toolActsFor(it) {
+  const copy = it.installed ? (it.run || "") : (it.cmd || it.url || "");
+  const copyHint = it.installed
+    ? (it.runnable ? "复制运行命令" : (it.why_not || "复制运行命令"))
+    : it.cmd ? "复制安装命令：" + it.cmd
+      : it.url ? "复制下载地址：" + it.url : "没有可复制的命令";
+  const bCopy = `<button class="btn xs ghost" data-copy="${esc(copy)}"
+    title="${esc(copyHint)}"${copy ? "" : " disabled"}>复制</button>`;
+
+  // 安装：只有「有包名且未装」才可点
+  let bInstall;
   if (it.installed) {
-    if (it.runnable) {
-      const danger = it.risk === "load" ? "1" : "0";
-      return `<button class="btn xs${danger === "1" ? " danger" : ""}"
-        data-run="${esc(it.name)}" data-danger="${danger}"
-        title="运行 ${esc(it.name)}，上限 ${it.run_sec} 秒">运行</button>`;
-    }
-    return `<button class="btn xs ghost" data-copy="${esc(it.run)}"
-      title="${esc(it.why_not || "要自己定参数")}">复制命令</button>`;
-  }
-  if (it.pkg_here) {
-    return `<button class="btn xs primary" data-install="${esc(it.name)}"
+    bInstall = `<button class="btn xs ghost" disabled title="已安装">已装</button>`;
+  } else if (it.pkg_here) {
+    bInstall = `<button class="btn xs primary" data-install="${esc(it.name)}"
       title="装 ${esc(it.pkg_here)}">安装</button>`;
+  } else {
+    bInstall = `<button class="btn xs ghost" disabled
+      title="源里没有对应包，请用「官网」或自行下载">安装</button>`;
   }
-  return it.url
-    ? `<button class="btn xs ghost" data-copy="${esc(it.url)}" title="复制官网地址">官网</button>`
-    : "";
+
+  // 运行：只有「已装且可代跑」才可点
+  let bRun;
+  if (!it.installed) {
+    bRun = `<button class="btn xs ghost" disabled title="先安装才能运行">运行</button>`;
+  } else if (it.runnable) {
+    const danger = it.risk === "load";
+    bRun = `<button class="btn xs${danger ? " danger" : ""}"
+      data-run="${esc(it.name)}" data-danger="${danger ? "1" : "0"}"
+      title="运行 ${esc(it.name)}，上限 ${it.run_sec} 秒${danger ? "（加压，需点两次确认）" : ""}">运行</button>`;
+  } else {
+    bRun = `<button class="btn xs ghost" disabled
+      title="${esc(it.why_not || "要自己定参数，用「复制」拿命令自己跑")}">运行</button>`;
+  }
+
+  // 官网：有链接才可点（打开新窗口）
+  const bWeb = it.url
+    ? `<a class="btn xs ghost" href="${esc(it.url)}" target="_blank" rel="noopener"
+        title="打开官网：${esc(it.url)}" onclick="event.stopPropagation()">官网</a>`
+    : `<button class="btn xs ghost" disabled title="没有官网链接">官网</button>`;
+
+  return bCopy + bInstall + bRun + bWeb;
 }
 
 function relRowHtml(it) {
-  const copy = it.installed ? it.run : (it.cmd || it.url || "");
+  const copy = it.installed ? (it.run || "") : (it.cmd || it.url || "");
   const hint = it.installed
     ? (it.runnable ? "点行空白处复制运行命令" : (it.why_not || "复制运行命令"))
     : it.cmd ? "复制安装命令：" + it.cmd : "复制下载地址：" + (it.url || "");
@@ -1216,7 +1243,7 @@ function relRowHtml(it) {
     <span class="tk"></span>
     <div class="tn"><b>${esc(it.name)}</b>
       <i>${esc(it.what)}${it.note ? " · " + esc(it.note) : ""}</i></div>
-    <div class="acts">${gone}${relRiskTag(it)}${relActsFor(it)}</div>
+    <div class="acts">${gone}${relRiskTag(it)}${toolActsFor(it)}</div>
   </div>`;
 }
 
@@ -1312,7 +1339,7 @@ function relBind(root) {
     if (b) b.hidden = true;
   };
   $$(".tool-row", root).forEach(el => {
-    el.onclick = ev => { if (ev.target.closest("button")) return; relCopyText(el.dataset.copy, el); };
+    el.onclick = ev => { if (ev.target.closest("button, a")) return; relCopyText(el.dataset.copy, el); };
   });
   $$("button[data-copy]", root).forEach(b => {
     b.onclick = ev => { ev.stopPropagation(); relCopyText(b.dataset.copy, b.closest(".tool-row")); };
@@ -1354,7 +1381,7 @@ async function renderRelatedTools(main, cats, title, force) {
       <div class="card-head"><span class="card-title">${esc(title)}</span>
         <span class="right"><span class="cnt${have ? " on" : ""}">${have}/${tools.length} 已装</span></span></div>
       <div class="card-body flush">
-        <div class="rel-note">「加压」是风险标记不是按钮；蓝色「安装」才是按钮。装好后点「运行」，加压类要点两次确认。</div>
+        <div class="rel-note">每行四个按钮：<b>复制</b>命令 / <b>安装</b> / <b>运行</b> / <b>官网</b>；灰掉的是暂时用不了，鼠标停上去看原因。左边「只读 / 加压」是风险标记，不是按钮。加压类运行要点两次确认。</div>
         <div class="rel-rows">${tools.map(relRowHtml).join("")}</div>
       </div>
     </div>
@@ -1568,46 +1595,10 @@ async function pageScreen(main) {
 async function pageTools(main) {
   let d = null;
 
-  const riskTag = it => {
-    const cls = it.risk_level === "mute" ? "" : it.risk_level;
-    return `<span class="tag ${cls}">${esc(it.risk_label)}</span>`;
-  };
-
-  const actsFor = it => {
-    if (it.installed) {
-      if (it.runnable) {
-        const danger = it.risk === "load" ? "1" : "0";
-        return `<button class="btn xs${danger === "1" ? " danger" : ""}"
-          data-run="${esc(it.name)}" data-danger="${danger}"
-          title="在界面里运行 ${esc(it.name)}，上限 ${it.run_sec} 秒">运行</button>`;
-      }
-      return `<button class="btn xs ghost" data-copy="${esc(it.run)}"
-        title="${esc(it.why_not || "要自己定参数")}">复制命令</button>`;
-    }
-    if (it.pkg_here) {
-      return `<button class="btn xs primary" data-install="${esc(it.name)}"
-        title="装 ${esc(it.pkg_here)}">安装</button>`;
-    }
-    return it.url
-      ? `<button class="btn xs ghost" data-copy="${esc(it.url)}" title="复制官网地址">官网</button>`
-      : "";
-  };
-
-  const rowHtml = it => {
-    const copy = it.installed ? it.run : (it.cmd || it.url || "");
-    const hint = it.installed
-      ? (it.runnable ? "点行空白处复制运行命令" : (it.why_not || "复制运行命令"))
-      : it.cmd ? "复制安装命令：" + it.cmd : "复制下载地址：" + (it.url || "");
-    const gone = it.missing_here && !it.installed
-      ? `<span class="tag gone">本系无包</span>` : "";
-    return `<div class="tool-row ${it.installed ? "on" : "off"}"
-      data-copy="${esc(copy)}" title="${esc(hint)}">
-      <span class="tk"></span>
-      <div class="tn"><b>${esc(it.name)}</b>
-        <i>${esc(it.what)}${it.note ? " · " + esc(it.note) : ""}</i></div>
-      <div class="acts">${gone}${riskTag(it)}${actsFor(it)}</div>
-    </div>`;
-  };
+  // 直接复用共享的按钮/行渲染，外部工具页和检测页保持一致
+  const riskTag = relRiskTag;
+  const actsFor = toolActsFor;
+  const rowHtml = relRowHtml;
 
   const legend = [
     ["只读", "ok", "看一眼就走，随时可跑"],
@@ -1710,7 +1701,7 @@ async function pageTools(main) {
     };
     $$(".tool-row").forEach(el => {
       el.onclick = ev => {
-        if (ev.target.closest("button")) return;
+        if (ev.target.closest("button, a")) return;
         copyText(el.dataset.copy, el);
       };
     });
@@ -1796,7 +1787,7 @@ async function pageTools(main) {
         <button class="btn sm" id="btnBulk">复制</button></div>`,
       { flush: true, style: "margin-bottom:12px" }) : ""}
 
-    ${note("「只读 / 加压 / 改引导 / 写固件」是风险标记，不是按钮；蓝色「安装」才是按钮。装好后「只读」类会出现「运行」按钮，「加压」类要点两次确认才跑。"
+    ${note("每行四个按钮：<b>复制</b>（拿命令自己跑）/ <b>安装</b> / <b>运行</b> / <b>官网</b>。灰掉的是当前用不了，鼠标停上去看原因。左边「只读 / 加压 / 改引导 / 写固件」是风险标记，不是按钮；「加压」类运行要点两次确认。"
       + " 能在界面里跑的都是「参数固定、单次跑完、有硬超时」的；TUI 监控（nvtop / i7z）、要填对端地址的（iperf3）、写固件的（sas3flash）只给命令，不代跑。"
       + (s.missing ? ` 其中 ${s.missing} 个在 ${esc(s.pm_label || "当前发行版")} 的源里没有对应包。` : ""), "")}
 
@@ -1946,9 +1937,29 @@ async function render(force) {
   }
 }
 
+// 主题切换：色点按钮 + localStorage 记住选择
+function initTheme() {
+  const box = $("#themePick");
+  if (!box) return;
+  const saved = (() => { try { return localStorage.getItem("hwbox-theme") || "graphite"; } catch (e) { return "graphite"; } })();
+  const apply = name => {
+    if (name && name !== "graphite") document.documentElement.setAttribute("data-theme", name);
+    else document.documentElement.removeAttribute("data-theme");
+    try { localStorage.setItem("hwbox-theme", name); } catch (e) {}
+    Array.prototype.forEach.call(box.querySelectorAll("button"), b => {
+      b.classList.toggle("on", b.dataset.theme === name);
+    });
+  };
+  Array.prototype.forEach.call(box.querySelectorAll("button"), b => {
+    b.onclick = () => apply(b.dataset.theme);
+  });
+  apply(saved);
+}
+
 function boot() {
   const hash = (location.hash || "").replace("#", "");
   if (PAGES[hash]) S.page = hash;
+  initTheme();
   renderNav();
   refreshTop();
   render();
