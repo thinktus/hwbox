@@ -1200,7 +1200,7 @@ function toolActsFor(it) {
   // 安装：只有「有包名且未装」才可点
   let bInstall;
   if (it.installed) {
-    bInstall = `<button class="btn xs ghost" disabled title="已安装">已装</button>`;
+    bInstall = `<button class="btn xs ghost" disabled title="已安装，无需重复安装">安装</button>`;
   } else if (it.pkg_here) {
     bInstall = `<button class="btn xs primary" data-install="${esc(it.name)}"
       title="装 ${esc(it.pkg_here)}">安装</button>`;
