@@ -14,6 +14,7 @@ import mimetypes
 import os
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import traceback
@@ -311,6 +312,7 @@ def api_cpu():
     c["freq"] = COL.cpu_freq_now()
     c["freq_max"] = COL.cpu_freq_max()
     c["temp"] = COL.cpu_temp()
+    c["temp_each"] = COL.cpu_temp_each()
     c["caches"] = [{"level": l, "type": t, "size": s} for l, t, s in COL.cpu_caches()]
     c["top"] = COL.top_procs(8)
     return c
@@ -336,6 +338,7 @@ def api_memory():
     m["slots_total"] = len(slots)
     m["slots_used"] = len(out)
     m["slots_empty"] = max(0, len(slots) - len(out))
+    m["temp_each"] = COL.mem_temp_each()
     m["bandwidth"] = (_last_bench("mem") or {}).get("mb_s")
     # 普通用户也能读：直读 / sudo -n / 上次授权的缓存，都没有才要求授权
     st = COL.mem_status()
@@ -583,7 +586,23 @@ def api_gpu():
         "driver": nv[0] if nv else {},
         "has_nvidia": U.have("nvidia-smi"),
         "count": len(cards) or len(nv),
+        "temps": COL.gpu_temp_each(),
     }
+
+
+def api_temps():
+    """四类部件逐个温度：CPU 逐核 / 内存条 / 每块显卡 / 每块盘。"""
+    d = COL.temperatures()
+    # 磁盘逐盘温度走 SMART（NVMe 也能从 hwmon 补，这里以 SMART 为准）
+    disks = []
+    for disk in DK.list_disks():
+        s = DK.smart(disk["node"])
+        t = s.get("temp")
+        if t is not None:
+            disks.append({"node": disk["node"], "model": disk.get("model") or "",
+                          "value": float(t), "source": s.get("source") or "SMART"})
+    d["disk"] = {"items": disks}
+    return d
 
 
 def api_net():
@@ -807,6 +826,73 @@ def job_tool_install(names=None, password=None):
         return {"code": 0, "how": how, "have": summ2["have"], "total": summ2["total"],
                 "installed": [x["name"] for x in after if x["installed"]]}
     return JOBS.start("tool-install", "安装外部工具", fn)
+
+
+def job_tool_install_recipe(name, password=None):
+    """没有 apt 包的工具：拉取源码 → 编译 → 装到 /usr/local/bin。
+    命令全来自 tools.RECIPES 的静态白名单，不拼用户输入。
+    """
+    def fn(job):
+        r = TL.recipe_for(name)
+        if not r:
+            raise RuntimeError("没有 %s 的源码安装配方" % name)
+        missing = TL.recipe_need_missing(name)
+        if missing:
+            raise RuntimeError("缺前置工具：%s。先装它们再试%s"
+                               % ("、".join(missing),
+                                  ("（" + r["note"] + "）") if r.get("note") else ""))
+        pre, how = _elevate(password)
+        if pre is None:
+            raise RuntimeError("编译安装要 root：用页面里输一次 sudo 密码，"
+                               "或改用 sudo hwbox --gui 启动")
+        if how == "sudo-pw":
+            job.out("[授权] 用页面里输入的密码提权")
+        elif how == "pkexec":
+            job.auth_required = True
+            job.out("[等待授权] 屏幕中央会弹出系统授权框，请输入登录密码。")
+
+        work = tempfile.mkdtemp(prefix="hwbox-src-")
+        job.out("[源码] 工作目录 %s" % work)
+        # 没进白名单的额外静态命令都不加；step 里 cd 都是相对这个目录
+        step_lines = ["set -e", "cd " + work] + list(r["steps"])
+        script = "\n".join(step_lines) + "\n"
+        sh = os.path.join(work, ".hwbox-build.sh")
+        with open(sh, "w") as f:
+            f.write(script)
+        try:
+            job.set(0.1, "编译安装 %s…" % name)
+            # 用 bash 跑脚本；密码喂给 sudo -S 后即关 stdin（同 apt 安装）
+            code = _run_stream(pre + ["bash", sh], job, cwd=work, limit=900,
+                               auth_timeout=90,
+                               password=password if how == "sudo-pw" else None)
+            if getattr(job, "_auth_timed_out", False):
+                raise RuntimeError("等了 90 秒没拿到系统授权；请确认授权框，"
+                                   "或改用 sudo hwbox --gui 启动后重试")
+            if job.cancelled():
+                return {"cancelled": True}
+            if code != 0:
+                raise RuntimeError("编译/安装失败，退出码 %d。%s"
+                                   % (code, r.get("note") or "看上面的编译输出找原因"))
+            # 校验产物确实装上了
+            missing_bin = [b for b in r["bins"] if not shutil.which(b)
+                           and not os.path.exists("/usr/local/bin/" + b)]
+            if missing_bin:
+                raise RuntimeError("命令跑完了，但没找到装好的程序：%s" % "、".join(missing_bin))
+            TL._PKGSET = None  # 让下一次 detect 重新扫，认出新装的程序
+            TL._probe_cache.pop(name, None)  # 驱动装完要重新探活，别吃旧结果
+            if r.get("reboot"):
+                job.out("[重要] 驱动已装到系统，但要重启后才会真正生效；"
+                        "重启前 nvidia-smi / 烤机可能依旧不可用。")
+            job.set(1, "%s 已装好" % name)
+            return {"code": 0, "how": how, "installed": r["bins"],
+                    "reboot": bool(r.get("reboot"))}
+        finally:
+            try:
+                shutil.rmtree(work, ignore_errors=True)
+            except Exception:
+                pass
+
+    return JOBS.start("tool-install", "一键安装 %s" % name, fn)
 
 
 def job_tool_run(name, password=None):
@@ -1113,6 +1199,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(api_sensors())
             if path == "/api/gpu":
                 return self._json(api_gpu())
+            if path == "/api/temps":
+                return self._json(api_temps())
             if path == "/api/net":
                 return self._json(api_net())
             if path == "/api/tools":
@@ -1193,7 +1281,14 @@ class Handler(BaseHTTPRequestHandler):
                 pw, guard = self._want_password(body)
                 if guard:
                     return self._json(guard)
-                job = job_tool_install(body.get("names") or None, pw)
+                names = body.get("names") or None
+                # 单个工具：看它是不是源码配方（apt 源里没有，但能拉源码编译装）
+                if names and len(names) == 1 and TL.recipe_for(names[0]) \
+                        and not next((x for x in TL.detect()[0]
+                                      if x["name"] == names[0] and x["pkg_here"]), None):
+                    job = job_tool_install_recipe(names[0], pw)
+                else:
+                    job = job_tool_install(names, pw)
                 return self._json({"job": job.snapshot()})
             if u.path == "/api/tools/run":
                 name = (body.get("name") or "").strip()

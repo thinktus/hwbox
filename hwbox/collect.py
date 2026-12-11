@@ -379,6 +379,108 @@ def cpu_temp():
     return None
 
 
+def cpu_temp_each():
+    """逐核 CPU 温度：[{label, value}]，含 Package / Tctl。
+    只认真正的 CPU 传感器芯片，避免把网卡 / NVMe 的温度混进来。
+    """
+    out = []
+    if not IS_LINUX:
+        return out
+    CPU_CHIPS = ("coretemp", "k10temp", "zenpower", "core_temp")
+    for chip in read_glob("/sys/class/hwmon", r"^hwmon\d+$"):
+        name = (read_line(os.path.join(chip, "name")) or "").lower()
+        if name not in CPU_CHIPS:
+            continue
+        for f in read_glob(chip, r"^temp\d+_input$"):
+            v = read_int(f)
+            if v is None or not (0 <= v / 1000.0 < 125):
+                continue
+            base = os.path.basename(f)[:-6]
+            label = read_line(os.path.join(chip, base + "_label")) or base
+            out.append({"label": label, "value": v / 1000.0})
+    out.sort(key=lambda x: U.natkey(x["label"]))
+    return out
+
+
+def mem_temp_each():
+    """内存条温度：[{label, value}]。
+    DDR5 的 SPD 温度经 jc42 / spd5118 驱动暴露；消费级 DDR4 一般没有。
+    只在 hwmon 芯片名或标签确实指向内存时才收，读不到就返回空列表。
+    """
+    out = []
+    if not IS_LINUX:
+        return out
+    MEM_KEYS = ("dimm", "memory", "dram", "spd5118", "spd", "jc42")
+    for chip in read_glob("/sys/class/hwmon", r"^hwmon\d+$"):
+        cname = (read_line(os.path.join(chip, "name")) or "").lower()
+        for f in read_glob(chip, r"^temp\d+_input$"):
+            base = os.path.basename(f)[:-6]
+            label = read_line(os.path.join(chip, base + "_label")) or base
+            hay = (label + " " + cname).lower()
+            if not any(k in hay for k in MEM_KEYS):
+                continue
+            v = read_int(f)
+            if v is None or not (0 <= v / 1000.0 < 125):
+                continue
+            out.append({"label": label or cname or base, "value": v / 1000.0})
+    out.sort(key=lambda x: U.natkey(x["label"]))
+    return out
+
+
+def gpu_temp_each():
+    """每块显卡温度：[{name, value, source}]。
+    NVIDIA 优先 nvidia-smi（每卡），AMD / Intel 读 DRM 下的 hwmon。
+    """
+    out = []
+    covered = set()
+    for nv in gpu_nvidia():
+        t = nv.get("temp")
+        if t in (None, ""):
+            continue
+        try:
+            t = float(t)
+        except (TypeError, ValueError):
+            continue
+        out.append({"name": nv.get("name") or "NVIDIA GPU",
+                    "value": t, "source": "nvidia-smi"})
+        pci = _short_pci(nv.get("pci"))
+        if pci:
+            covered.add(pci)
+    if IS_LINUX:
+        for card in read_glob("/sys/class/drm", r"^card\d+$"):
+            dev = os.path.join(card, "device")
+            pci = _short_pci(os.path.basename(os.path.realpath(dev)))
+            if pci and pci in covered:
+                continue
+            for chip in read_glob(os.path.join(dev, "hwmon"), r"^hwmon\d+$"):
+                got = False
+                for f in read_glob(chip, r"^temp\d+_input$"):
+                    v = read_int(f)
+                    if v is None or not (0 <= v / 1000.0 < 125):
+                        continue
+                    base = os.path.basename(f)[:-6]
+                    label = read_line(os.path.join(chip, base + "_label")) or base
+                    out.append({"name": "%s · %s" % (os.path.basename(card), label),
+                                "value": v / 1000.0, "source": "drm hwmon"})
+                    got = True
+                    break  # 一块卡只取一个代表温度（通常是 edge）
+                if got:
+                    if pci:
+                        covered.add(pci)
+                    break
+    return out
+
+
+def temperatures():
+    """按部件归类的温度总表，供「温度」页一次取全。"""
+    return {
+        "cpu": {"package": cpu_temp(), "items": cpu_temp_each()},
+        "memory": {"items": mem_temp_each()},
+        "gpu": {"items": gpu_temp_each()},
+        "updated": time.time(),
+    }
+
+
 # ============================================================
 #  内存
 # ============================================================

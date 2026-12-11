@@ -448,9 +448,9 @@ function ring(score, color, size) {
       <circle cx="${size / 2}" cy="${size / 2}" r="${r}" fill="none"
         stroke="#1b2431" stroke-width="9"/>
       <circle cx="${size / 2}" cy="${size / 2}" r="${r}" fill="none"
-        stroke="${color}" stroke-width="9" stroke-linecap="round"
+        stroke-width="9" stroke-linecap="round"
         stroke-dasharray="${c}" stroke-dashoffset="${c * (1 - pct / 100)}"
-        style="transition:stroke-dashoffset .6s ease"/>
+        style="stroke:${color};transition:stroke-dashoffset .6s ease"/>
     </svg>
     <div class="mid"><div class="n" style="color:${color}">${score === null ? "—" : score}</div>
       <div class="t">SCORE</div></div>
@@ -464,8 +464,10 @@ function tempKind(t) {
   return t >= 85 ? "bad" : t >= 70 ? "warn" : "ok";
 }
 function tone(kind) {
-  return { ok: "#35d39a", warn: "#f2b23e", bad: "#fb7185", blue: "#5b9dfa",
-           cyan: "#29d3e8", mute: "#6b7789" }[kind] || "#dde5ef";
+  // 走 CSS 变量，切换高对比主题时状态色跟着一起变
+  const m = { ok: "--ok", warn: "--warn", bad: "--bad", blue: "--blue",
+              cyan: "--cyan", mute: "--fg-mute" };
+  return m[kind] ? `var(${m[kind]})` : "var(--fg)";
 }
 
 /* ============================================================
@@ -478,6 +480,7 @@ const ICON = {
   storage: '<ellipse cx="7.5" cy="4" rx="5" ry="2"/><path d="M2.5 4v7c0 1.1 2.2 2 5 2s5-.9 5-2V4"/><path d="M2.5 7.5c0 1.1 2.2 2 5 2s5-.9 5-2"/>',
   gpu: '<rect x="1.5" y="4" width="9" height="7" rx="1"/><path d="M10.5 6.5h2.5v2h-2.5"/><circle cx="5" cy="7.5" r="1.6"/>',
   sensors: '<path d="M9.5 8.6V3a2 2 0 0 0-4 0v5.6a3 3 0 1 0 4 0z"/><circle cx="7.5" cy="10.5" r="1"/>',
+  temps: '<path d="M6 8.5V3a1.5 1.5 0 0 1 3 0v5.5a3 3 0 1 1-3 0z"/><path d="M7.5 6v5"/><path d="M11 3.5h3M11 6h2"/>',
   net: '<circle cx="3" cy="4" r="1.6"/><circle cx="12" cy="4" r="1.6"/><circle cx="7.5" cy="11.5" r="1.6"/><path d="M4.2 5.2 6.6 10M10.8 5.2 8.4 10M4.6 4h5.8"/>',
   bench: '<path d="M2 13V7M6 13V3M10 13V6M14 13V9"/>',
   stress: '<path d="M8 1.5 2 12.5h12L8 1.5z"/><path d="M8 6v3.5"/>',
@@ -493,6 +496,7 @@ const NAV = [
   { id: "memory", name: "内存" },
   { id: "storage", name: "磁盘" },
   { id: "gpu", name: "显卡" },
+  { id: "temps", name: "温度总览" },
   { id: "sensors", name: "传感器" },
   { id: "net", name: "网络" },
   { sec: "测试" },
@@ -760,6 +764,13 @@ async function pageCpu(main, force) {
         <span class="core-pct">${v.toFixed(0)}%</span></div>`).join("")}</div>`
       : empty("未读到每核数据（需要 /proc/stat）"))}
 
+    ${(c.temp_each || []).length ? card("逐核温度", `<div class="temp-grid">
+      ${c.temp_each.map(it => `<div class="temp-cell">
+        <span class="nm">${esc(it.label)}</span>
+        <span class="vl" style="color:${tone(tempKind(it.value))}">${
+          Math.round(it.value * 10) / 10}<small>°C</small></span></div>`).join("")}</div>`, {
+        right: tag(c.temp_each.length + " 路", "cyan"), style: "margin-top:12px" }) : ""}
+
     ${card("指令集与特性", `
       <div class="wrap" style="margin-bottom:10px">
         ${has.length ? has.map(f => tag(f.toUpperCase(), "cyan")).join("") : ""}
@@ -854,6 +865,13 @@ async function pageMemory(main, force) {
       + `换过内存条就重新授权一次。`
       + ` <button class="btn xs ghost" id="btnMemReauth">重新授权</button>`,
       "")}</div>` : ""}
+
+    ${(m.temp_each || []).length ? card("内存条温度", `<div class="temp-grid">
+      ${m.temp_each.map(it => `<div class="temp-cell">
+        <span class="nm">${esc(it.label)}</span>
+        <span class="vl" style="color:${tone(tempKind(it.value))}">${
+          Math.round(it.value * 10) / 10}<small>°C</small></span></div>`).join("")}</div>`, {
+        right: tag(m.temp_each.length + " 条", "cyan"), style: "margin-top:12px" }) : ""}
   `;
   const memAuthBtn = $("#btnMemAuth");
   if (memAuthBtn) {
@@ -1161,8 +1179,136 @@ async function pageGpu(main, force) {
       装好后这里会多出每块卡的显存、温度与利用率。`, "") : ""}
   `;
   $("#btnRefresh").onclick = () => render(true);
+  await renderGpuChain(main, force);
   await renderRelatedTools(main,
-    ["gpu_drv", "gpu_nv", "gpu_amd", "gpu_intel", "gpu_gen"], "显卡 · 相关压测工具", force);
+    ["gpu_nv", "gpu_amd", "gpu_intel", "gpu_gen"], "显卡 · 相关压测工具", force);
+}
+
+/* 显卡页顶部：装驱动 → 重启 → 装 CUDA → 烤机 的一键链。
+   三步用的都是同一套安装/运行按钮，这里只把它们按顺序列出来 + 讲清先后。 */
+async function renderGpuChain(main, force) {
+  let d;
+  try { d = await relGetTools(force); } catch (e) { return; }
+  const want = ["NVIDIA 驱动", "CUDA Toolkit", "gpu-burn"];
+  const tools = want.map(n => (d.tools || []).find(x => x.name === n)).filter(Boolean);
+  if (!tools.length) return;
+  const byName = Object.fromEntries(tools.map(x => [x.name, x]));
+  const drv = byName["NVIDIA 驱动"] || {};
+  const cuda = byName["CUDA Toolkit"] || {};
+  const burn = byName["gpu-burn"] || {};
+  const step = (n, title, desc, it) => `
+    <div class="chain-step">
+      <div class="chain-n">${n}</div>
+      <div class="chain-body">
+        <div class="chain-title">${esc(title)} ${
+          it.installed ? '<span class="tag ok">已就绪</span>'
+            : it.not_ready ? '<span class="tag bad">驱动异常</span>'
+            : '<span class="tag">待安装</span>'}</div>
+        <div class="chain-desc">${desc}</div>
+        <div class="acts">${toolActsFor(it)}</div>
+      </div>
+    </div>`;
+  const box = document.createElement("div");
+  box.innerHTML = `
+    <div class="card gpu-chain">
+      <div class="card-head"><span class="card-title">GPU 一键就绪 · 驱动 → CUDA → 烤机</span></div>
+      <div class="card-body">
+        <div class="chain-note">按顺序来：<b>① 装驱动 → 重启机器</b> → <b>② 装 CUDA</b> → <b>③ 装 gpu-burn 并点「运行」烤机</b>。
+          每台机器的安装/运行都要输一次 sudo 密码（仅本次页面有效）。驱动装完<b>必须重启</b>才会生效；
+          没有 NVIDIA 显卡的机器装驱动会失败，属正常。</div>
+        ${step(1, "安装 NVIDIA 驱动",
+          drv.not_ready
+            ? "检测到显卡，但驱动没在正常工作 —— 点「安装」自动选推荐版本重装，装完重启。"
+            : "ubuntu-drivers 自动挑推荐驱动、编译内核模块；装完重启生效。", drv)}
+        ${step(2, "安装 CUDA Toolkit",
+          "装发行版源里的 CUDA（含 nvcc），是编译 gpu-burn 的前置；要新版本去官网。", cuda)}
+        ${step(3, "一键运行 gpu-burn",
+          "CUDA 满载烤机 30 秒，看掉卡/降频；运行时右下角实时显示 GPU 占用与温度。", burn)}
+      </div>
+    </div>
+    ${relConsoleHtml()}
+  `;
+  while (box.firstChild) main.appendChild(box.firstChild);
+  relBind(main);
+  if (toolLog) relShowLog(toolLogTitle, toolLog, toolLogState);
+}
+
+/* ============================================================
+   页面：温度总览（CPU / 内存 / 显卡 / 硬盘，逐个列出）
+   ============================================================ */
+function tempRows(items) {
+  if (!items || !items.length) return empty("本平台未暴露此类温度传感器");
+  return `<div class="temp-grid">` + items.map(it => {
+    const v = it.value;
+    const col = v == null ? "" : tone(tempKind(v));
+    const src = it.source ? `<span class="ts">${esc(it.source)}</span>` : "";
+    return `<div class="temp-cell">
+      <span class="nm" title="${esc(it.label || it.name || "")}">${esc(it.label || it.name || "—")}</span>
+      <span class="vl" style="${col ? "color:" + col : ""}">${
+        v == null ? "—" : (Math.round(v * 10) / 10)}<small>°C</small></span>${src}
+    </div>`;
+  }).join("") + `</div>`;
+}
+
+async function pageTemps(main, force) {
+  main.innerHTML = loading("正在读取各部件温度…");
+  let d;
+  try { d = await api("/api/temps"); }
+  catch (e) { main.innerHTML = note(esc(e.message), "bad"); return; }
+
+  const cpu = d.cpu || {}, mem = d.memory || {}, gpu = d.gpu || {}, disk = d.disk || {};
+  const cpuItems = (cpu.items || []).slice();
+  const gpuItems = gpu.items || [];
+  const diskItems = disk.items || [];
+  const memItems = mem.items || [];
+
+  const hot = arr => {
+    const vals = (arr || []).map(x => x.value).filter(v => v != null);
+    return vals.length ? Math.max(...vals) : null;
+  };
+  const hottest = hot(cpuItems.concat(gpuItems, diskItems, memItems));
+
+  main.innerHTML = `
+    <div class="page-head">
+      <div><h1 class="page-title">温度总览</h1>
+        <p class="page-desc">CPU 逐核 · 内存条 · 每块显卡 · 每块硬盘，逐个读取实时温度</p></div>
+      <div class="actions"><button class="btn" id="btnRefresh">刷新</button></div>
+    </div>
+
+    <div class="grid g4 mb12">
+      ${stat("CPU 封装", cpu.package != null ? Math.round(cpu.package) : "—", "°C",
+             cpuItems.length ? cpuItems.length + " 路传感器" : "未暴露",
+             cpu.package != null ? tone(tempKind(cpu.package)) : "")}
+      ${stat("内存条", memItems.length || "—", memItems.length ? "条有温度" : "",
+             memItems.length ? "最高 " + Math.round(hot(memItems)) + "°C" : "消费级内存通常不带传感器",
+             memItems.length ? tone(tempKind(hot(memItems))) : "")}
+      ${stat("显卡", gpuItems.length || "—", gpuItems.length ? "块有温度" : "",
+             gpuItems.length ? "最高 " + Math.round(hot(gpuItems)) + "°C" : "未检测到",
+             gpuItems.length ? tone(tempKind(hot(gpuItems))) : "")}
+      ${stat("硬盘", diskItems.length || "—", diskItems.length ? "块有温度" : "",
+             diskItems.length ? "最高 " + Math.round(hot(diskItems)) + "°C" : "SMART 未暴露",
+             diskItems.length ? tone(tempKind(hot(diskItems))) : "")}
+    </div>
+
+    ${card("处理器 · 逐核温度", tempRows(cpuItems), {
+      right: cpuItems.length ? tag(cpuItems.length + " 路", "cyan") : tag("无传感器") })}
+    ${card("内存 · 逐条温度", tempRows(memItems), {
+      right: memItems.length ? tag(memItems.length + " 条", "cyan") : tag("本平台无", "warn"),
+      style: "margin-top:12px" })}
+    ${!memItems.length ? note(`消费级 DDR4 内存条普遍没有温度传感器；部分 DDR5 主板经
+      <code>jc42</code> / <code>spd5118</code> 驱动暴露 SPD 温度，装上后这里会自动显示。`, "") : ""}
+    ${card("显卡 · 逐块温度", tempRows(gpuItems), {
+      right: gpuItems.length ? tag(gpuItems.length + " 块", "cyan") : tag("无传感器"),
+      style: "margin-top:12px" })}
+    ${card("硬盘 · 逐块温度", tempRows(diskItems), {
+      right: diskItems.length ? tag(diskItems.length + " 块", "cyan") : tag("SMART 未暴露", "warn"),
+      style: "margin-top:12px" })}
+
+    ${note(`颜色：${tag("正常 <70°C", "ok")} ${tag("偏高 70–84°C", "warn")} ${
+      tag("过高 ≥85°C", "bad")} · 压测时盯着这里看，配合「压力测试」页观察升温曲线。`, "")}
+  `;
+  $("#btnRefresh").onclick = () => render(true);
+  await renderRelatedTools(main, ["sys"], "温度 · 相关监控工具", force);
 }
 
 /* ============================================================
@@ -1540,13 +1686,19 @@ function toolActsFor(it) {
   const bCopy = `<button class="btn xs ghost" data-copy="${esc(copy)}"
     title="${esc(copyHint)}"${copy ? "" : " disabled"}>复制</button>`;
 
-  // 安装：只有「有包名且未装」才可点
+  // 安装：apt 包或源码配方，未装就可一键装
   let bInstall;
   if (it.installed) {
     bInstall = `<button class="btn xs ghost" disabled title="已安装，无需重复安装">安装</button>`;
   } else if (it.pkg_here) {
     bInstall = `<button class="btn xs primary" data-install="${esc(it.name)}"
       title="装 ${esc(it.pkg_here)}">安装</button>`;
+  } else if (it.recipe) {
+    const miss = (it.recipe_missing || []).length
+      ? "（缺前置：" + it.recipe_missing.join("、") + "）" : "";
+    const label = it.not_ready ? "重装" : "安装";
+    bInstall = `<button class="btn xs primary" data-install="${esc(it.name)}"
+      title="一键安装 / 重装${miss}${it.recipe_note ? "；" + esc(it.recipe_note) : ""}">${label}</button>`;
   } else {
     bInstall = `<button class="btn xs ghost" disabled
       title="源里没有对应包，请用「官网」或自行下载">安装</button>`;
@@ -2337,6 +2489,7 @@ const PAGES = {
   memory: pageMemory,
   storage: pageStorage,
   gpu: pageGpu,
+  temps: pageTemps,
   sensors: pageSensors,
   net: pageNet,
   bench: pageBench,

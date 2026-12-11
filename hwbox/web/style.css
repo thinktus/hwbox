@@ -1,55 +1,56 @@
 /* hwbox 图形界面样式
-   暗色、低饱和、信息密度优先，向专业硬件检测工具看齐 */
+   高对比优先：纯黑底 + 亮白字，主色鲜明。信息密度向专业硬件检测工具看齐。 */
 
 /* 主题全部走 CSS 变量，<html data-theme="..."> 切换即可。
-   默认（无 data-theme 或 "graphite"）= 原来的深空青。 */
+   5 套主题全部按 WCAG 高对比重做：正文接近纯白/纯黑，次要文字也保证可读。
+   默认（无 data-theme 或 "graphite"）= 高对比深空（纯黑 + 亮青）。 */
 :root {
-  --bg: #0a0d12;
-  --side: #0c1017;
-  --topbar: #0b1017;
-  --panel: #111721;
-  --panel-2: #161d28;
-  --panel-3: #1b2331;
-  --line: #222b39;
-  --line-soft: #1a222e;
-  --sunken: #0e141d;
-  --hover: #131a25;
+  --bg: #000000;
+  --side: #070a0f;
+  --topbar: #05080d;
+  --panel: #0f151f;
+  --panel-2: #161e2b;
+  --panel-3: #1e2838;
+  --line: #334156;
+  --line-soft: #212c3c;
+  --sunken: #04070b;
+  --hover: #1a2433;
 
-  --fg: #dde5ef;
-  --fg-dim: #93a1b5;
-  --fg-mute: #6b7789;
-  --fg-faint: #4d5869;
+  --fg: #ffffff;
+  --fg-dim: #dbe6f5;
+  --fg-mute: #b3c4da;
+  --fg-faint: #8a9cb4;
 
-  --cyan: #29d3e8;
-  --ok: #35d39a;
-  --warn: #f2b23e;
-  --bad: #fb7185;
-  --blue: #5b9dfa;
-  --violet: #a78bfa;
+  --cyan: #4de8ff;
+  --ok: #52e39b;
+  --warn: #ffc441;
+  --bad: #ff7189;
+  --blue: #7cb0ff;
+  --violet: #c4a4ff;
 
   /* 主按钮渐变 */
-  --btnp-1: #2ebbd2;
-  --btnp-2: #1b9cb1;
-  --btnp-h1: #3ccbe2;
-  --btnp-h2: #21a8be;
-  --btnp-fg: #04171b;
+  --btnp-1: #00c2dc;
+  --btnp-2: #0099b3;
+  --btnp-h1: #33d6ee;
+  --btnp-h2: #0aa9c4;
+  --btnp-fg: #00171b;
 
   /* 控件与面板 */
-  --bar-bg: #1c2431;
-  --btn-line: #2b3546;
-  --btn-hover: #212b3b;
-  --btn-hover-line: #3a4659;
-  --console: #0a0f16;
-  --console-head: #101724;
-  --cmd-bg: #0c1119;
-  --scroll: #2a3446;
-  --scroll-h: #37445a;
+  --bar-bg: #1c2736;
+  --btn-line: #3a4a61;
+  --btn-hover: #223047;
+  --btn-hover-line: #51647f;
+  --console: #000000;
+  --console-head: #0b1119;
+  --cmd-bg: #05090f;
+  --scroll: #3a4a61;
+  --scroll-h: #51647f;
 
   /* 提示块文字 */
-  --note-fg: #a8c4ee;
-  --note-warn-fg: #e2c07e;
-  --note-bad-fg: #eda5b0;
-  --cmd-fg: #9fe6f2;
+  --note-fg: #bcd8ff;
+  --note-warn-fg: #ffd98a;
+  --note-bad-fg: #ffb0be;
+  --cmd-fg: #8ff0ff;
 
   --mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Consolas, monospace;
   --sans: "PingFang SC", "Microsoft YaHei", "Source Han Sans SC",
@@ -58,68 +59,68 @@
   --r: 8px;
 }
 
-/* ── 主题：午夜蓝（更冷的深蓝，主色电光蓝）── */
+/* ── 主题：电光蓝（纯黑底 + 亮蓝字）── */
 [data-theme="midnight"] {
-  --bg: #070b14; --side: #090e19; --topbar: #080d17;
-  --panel: #0e1522; --panel-2: #121c2d; --panel-3: #172338;
-  --line: #1e2c44; --line-soft: #16202f; --sunken: #0b111c; --hover: #121c2b;
-  --fg: #dce7f5; --fg-dim: #8fa3bd; --fg-mute: #66788f; --fg-faint: #48586d;
-  --cyan: #4d9fff; --ok: #34d399; --warn: #fbbf24; --bad: #fb7185;
-  --blue: #7cb3ff; --violet: #a78bfa;
-  --btnp-1: #3b82f6; --btnp-2: #2563eb; --btnp-h1: #5b9bff; --btnp-h2: #3576ef;
-  --btnp-fg: #f4f8ff;
-  --bar-bg: #162233; --btn-line: #243651; --btn-hover: #172336; --btn-hover-line: #33507a;
-  --console: #070d16; --console-head: #0d1626; --cmd-bg: #0a111d;
-  --scroll: #243651; --scroll-h: #33507a;
-  --note-fg: #a9c6f2; --note-warn-fg: #e6c987; --note-bad-fg: #f0a8b4; --cmd-fg: #9cc4ff;
-}
-
-/* ── 主题：森林（墨绿背景，主色薄荷绿）── */
-[data-theme="forest"] {
-  --bg: #080f0c; --side: #0a130f; --topbar: #090f0d;
-  --panel: #0d1712; --panel-2: #112019; --panel-3: #152a20;
-  --line: #1d3a2c; --line-soft: #152a20; --sunken: #0a1410; --hover: #12241b;
-  --fg: #d9ebe1; --fg-dim: #8fb3a2; --fg-mute: #658575; --fg-faint: #476354;
-  --cyan: #3ddc97; --ok: #4ade80; --warn: #f5c451; --bad: #fb7185;
-  --blue: #67c8e0; --violet: #a3e4c9;
-  --btnp-1: #2fb87e; --btnp-2: #1f9666; --btnp-h1: #43d692; --btnp-h2: #26a874;
-  --btnp-fg: #04130c;
-  --bar-bg: #15291f; --btn-line: #234633; --btn-hover: #163024; --btn-hover-line: #33694c;
-  --console: #07100b; --console-head: #0b1912; --cmd-bg: #0a140e;
-  --scroll: #234633; --scroll-h: #33694c;
-  --note-fg: #a6d8c4; --note-warn-fg: #e6cf8e; --note-bad-fg: #f0a8b0; --cmd-fg: #8fe6bd;
-}
-
-/* ── 主题：暖砂（暖灰褐，主色琥珀橙）── */
-[data-theme="amber"] {
-  --bg: #12100c; --side: #171310; --topbar: #14100c;
-  --panel: #1a1611; --panel-2: #211c15; --panel-3: #2a2319;
-  --line: #3a2f20; --line-soft: #2a2319; --sunken: #14110c; --hover: #241d14;
-  --fg: #efe6d6; --fg-dim: #b6a68c; --fg-mute: #867862; --fg-faint: #5f5444;
-  --cyan: #f5a742; --ok: #7dd98f; --warn: #f5c451; --bad: #fb7185;
-  --blue: #8fb4e0; --violet: #c9a8f0;
-  --btnp-1: #e8943a; --btnp-2: #cc7a24; --btnp-h1: #f7a851; --btnp-h2: #d98a30;
-  --btnp-fg: #1a1206;
-  --bar-bg: #2a2319; --btn-line: #43351f; --btn-hover: #2e2618; --btn-hover-line: #6a532f;
-  --console: #0e0c08; --console-head: #1a1510; --cmd-bg: #120f0a;
-  --scroll: #43351f; --scroll-h: #6a532f;
-  --note-fg: #dcc9a4; --note-warn-fg: #f0d59a; --note-bad-fg: #f0a8ae; --cmd-fg: #f0c98a;
-}
-
-/* ── 主题：浅色（纸白，主色靛青）── */
-[data-theme="light"] {
-  --bg: #eef1f6; --side: #f6f8fb; --topbar: #ffffff;
-  --panel: #ffffff; --panel-2: #f4f6fa; --panel-3: #e9edf4;
-  --line: #d3dae5; --line-soft: #e4e9f1; --sunken: #f0f3f8; --hover: #eef2f8;
-  --fg: #1c2735; --fg-dim: #4a5a70; --fg-mute: #6b7a90; --fg-faint: #93a1b5;
-  --cyan: #0d8fb0; --ok: #1a9e6e; --warn: #b97a12; --bad: #d3456a;
-  --blue: #2f6fd0; --violet: #7c5cf0;
-  --btnp-1: #1a9fbd; --btnp-2: #0d86a2; --btnp-h1: #22b0cf; --btnp-h2: #1294b2;
+  --bg: #00030c; --side: #040a1a; --topbar: #020713;
+  --panel: #0a1430; --panel-2: #101d40; --panel-3: #172850;
+  --line: #2b4680; --line-soft: #1a2c55; --sunken: #01040e; --hover: #142352;
+  --fg: #ffffff; --fg-dim: #d6e4ff; --fg-mute: #acc4ef; --fg-faint: #86a2d0;
+  --cyan: #6ab0ff; --ok: #4ade80; --warn: #ffc441; --bad: #ff7189;
+  --blue: #8fbcff; --violet: #b9a4ff;
+  --btnp-1: #3b82f6; --btnp-2: #2563eb; --btnp-h1: #6aa5ff; --btnp-h2: #3b7cf0;
   --btnp-fg: #ffffff;
-  --bar-bg: #e2e8f1; --btn-line: #ccd5e2; --btn-hover: #f0f4fa; --btn-hover-line: #b3c0d4;
-  --console: #f4f6fa; --console-head: #e9edf4; --cmd-bg: #f0f3f8;
-  --scroll: #c3cddc; --scroll-h: #aab8cc;
-  --note-fg: #2f5da0; --note-warn-fg: #8a5d0c; --note-bad-fg: #b5304f; --cmd-fg: #0b7d99;
+  --bar-bg: #142552; --btn-line: #2c4680; --btn-hover: #162a58; --btn-hover-line: #4a6cb0;
+  --console: #00030f; --console-head: #071130; --cmd-bg: #030a1c;
+  --scroll: #2c4680; --scroll-h: #4a6cb0;
+  --note-fg: #c2daff; --note-warn-fg: #ffd98a; --note-bad-fg: #ffb0be; --cmd-fg: #a9ccff;
+}
+
+/* ── 主题：翡翠绿（纯黑底 + 亮绿字）── */
+[data-theme="forest"] {
+  --bg: #000704; --side: #04120c; --topbar: #020c07;
+  --panel: #0b1f16; --panel-2: #112c20; --panel-3: #173a2a;
+  --line: #2c6648; --line-soft: #1b422f; --sunken: #010804; --hover: #143624;
+  --fg: #ffffff; --fg-dim: #d6f3e3; --fg-mute: #a7d6bd; --fg-faint: #7cb594;
+  --cyan: #4ade9b; --ok: #4ade80; --warn: #ffd152; --bad: #ff7189;
+  --blue: #6fd3e8; --violet: #a8e6c8;
+  --btnp-1: #22c47a; --btnp-2: #159c60; --btnp-h1: #45dd93; --btnp-h2: #1eb075;
+  --btnp-fg: #001a0e;
+  --bar-bg: #153a28; --btn-line: #2c6648; --btn-hover: #163a28; --btn-hover-line: #3f8a63;
+  --console: #000704; --console-head: #06180f; --cmd-bg: #010c07;
+  --scroll: #2c6648; --scroll-h: #3f8a63;
+  --note-fg: #b6ecd0; --note-warn-fg: #ffe29a; --note-bad-fg: #ffb0bd; --cmd-fg: #93f0c2;
+}
+
+/* ── 主题：琥珀橙（纯黑底 + 亮橙字）── */
+[data-theme="amber"] {
+  --bg: #080500; --side: #120c04; --topbar: #0c0802;
+  --panel: #201708; --panel-2: #2b1f0d; --panel-3: #382814;
+  --line: #6d4f1c; --line-soft: #4a3513; --sunken: #050300; --hover: #2f2210;
+  --fg: #fffaf0; --fg-dim: #f3e6cd; --fg-mute: #dcc59d; --fg-faint: #b8a077;
+  --cyan: #ffb443; --ok: #6fdc86; --warn: #ffd152; --bad: #ff7189;
+  --blue: #9cc4ef; --violet: #d4b0ff;
+  --btnp-1: #f0a032; --btnp-2: #cc7f1c; --btnp-h1: #ffb956; --btnp-h2: #e0932a;
+  --btnp-fg: #1a1002;
+  --bar-bg: #382814; --btn-line: #6d4f1c; --btn-hover: #322410; --btn-hover-line: #9c7330;
+  --console: #080500; --console-head: #181004; --cmd-bg: #0c0802;
+  --scroll: #6d4f1c; --scroll-h: #9c7330;
+  --note-fg: #f0dcb4; --note-warn-fg: #ffe0a0; --note-bad-fg: #ffb0b8; --cmd-fg: #ffd89a;
+}
+
+/* ── 主题：高对比浅色（纯白底 + 近黑字）── */
+[data-theme="light"] {
+  --bg: #ffffff; --side: #f2f5f9; --topbar: #ffffff;
+  --panel: #ffffff; --panel-2: #f2f5f9; --panel-3: #e6ecf4;
+  --line: #aab8cc; --line-soft: #d2dbe7; --sunken: #f5f8fc; --hover: #e8eef6;
+  --fg: #0a0f18; --fg-dim: #223049; --fg-mute: #3a4a63; --fg-faint: #55667e;
+  --cyan: #006b8a; --ok: #0a7a4e; --warn: #8a5600; --bad: #b3213e;
+  --blue: #1a54b8; --violet: #5c35c8;
+  --btnp-1: #007f9e; --btnp-2: #006580; --btnp-h1: #0096b8; --btnp-h2: #00738f;
+  --btnp-fg: #ffffff;
+  --bar-bg: #dde5f0; --btn-line: #b3c0d4; --btn-hover: #eef3fa; --btn-hover-line: #8ea1bd;
+  --console: #f7f9fc; --console-head: #e6ecf4; --cmd-bg: #eef2f8;
+  --scroll: #b3c0d4; --scroll-h: #8ea1bd;
+  --note-fg: #1a4a8a; --note-warn-fg: #7a4a00; --note-bad-fg: #a01a36; --cmd-fg: #006580;
 }
 [data-theme="light"] .toast { box-shadow: 0 8px 24px rgba(28, 39, 53, .18); }
 [data-theme="light"] .modal { box-shadow: 0 18px 48px rgba(28, 39, 53, .22); }
@@ -134,7 +135,7 @@ html, body {
   background: var(--bg);
   color: var(--fg);
   font-family: var(--sans);
-  font-size: 13px;
+  font-size: 14px;
   -webkit-font-smoothing: antialiased;
   overflow: hidden;
 }
@@ -171,13 +172,13 @@ html, body {
   font-size: 14.5px; font-weight: 700; letter-spacing: .02em;
 }
 .brand .ver {
-  font-size: 9.5px; color: var(--fg-faint); font-family: var(--mono);
+  font-size: 11px; color: var(--fg-faint); font-family: var(--mono);
   letter-spacing: .06em; margin-top: 1px;
 }
 
 .nav { flex: 1; overflow-y: auto; padding: 8px 0 16px; }
 .nav-sec {
-  font-size: 9.5px; color: var(--fg-faint); letter-spacing: .14em;
+  font-size: 11px; color: var(--fg-faint); letter-spacing: .14em;
   text-transform: uppercase; padding: 14px 16px 6px;
 }
 .nav-item {
@@ -204,7 +205,7 @@ html, body {
 .side-foot {
   border-top: 1px solid var(--line-soft);
   padding: 9px 14px 11px;
-  font-size: 10.5px; color: var(--fg-faint);
+  font-size: 11.5px; color: var(--fg-faint);
   font-family: var(--mono);
   line-height: 1.6;
 }
@@ -231,7 +232,7 @@ html, body {
   display: inline-flex; align-items: center; gap: 5px;
   padding: 3px 8px; border-radius: 20px;
   background: var(--panel-2); border: 1px solid var(--line);
-  font-size: 10.5px; font-family: var(--mono); color: var(--fg-mute);
+  font-size: 11.5px; font-family: var(--mono); color: var(--fg-mute);
 }
 .chip .d { width: 5px; height: 5px; border-radius: 50%; background: var(--ok); }
 .chip.warn .d { background: var(--warn); }
@@ -308,7 +309,7 @@ html, body {
   min-width: 0;
 }
 .stat .label {
-  font-size: 10.5px; color: var(--fg-mute); letter-spacing: .04em;
+  font-size: 11.5px; color: var(--fg-mute); letter-spacing: .04em;
   margin-bottom: 6px; white-space: nowrap; overflow: hidden;
   text-overflow: ellipsis;
 }
@@ -325,7 +326,7 @@ html, body {
 .stat .value.sm { font-size: 15.5px; letter-spacing: -.01em; }
 .stat .value.xs { font-size: 13px; letter-spacing: 0; }
 .stat .sub {
-  font-size: 10.5px; color: var(--fg-faint); margin-top: 5px;
+  font-size: 11.5px; color: var(--fg-faint); margin-top: 5px;
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 
@@ -353,7 +354,7 @@ html, body {
 .tbl { width: 100%; border-collapse: collapse; font-size: 11.5px; }
 .tbl thead th {
   text-align: left; padding: 8px 12px;
-  font-size: 10px; letter-spacing: .09em; text-transform: uppercase;
+  font-size: 11.5px; letter-spacing: .09em; text-transform: uppercase;
   color: var(--fg-faint); font-weight: 600;
   border-bottom: 1px solid var(--line);
   background: var(--sunken); white-space: nowrap;
@@ -373,7 +374,7 @@ html, body {
 /* ============ 标签 ============ */
 .tag {
   display: inline-block; padding: 1px 7px; border-radius: 4px;
-  font-size: 10px; font-weight: 600; letter-spacing: .03em;
+  font-size: 11.5px; font-weight: 600; letter-spacing: .03em;
   font-family: var(--sans); white-space: nowrap;
   background: var(--panel-3); color: var(--fg-dim);
 }
@@ -464,14 +465,14 @@ html, body {
   color: var(--note-bad-fg);
 }
 .note .ic {
-  flex: 0 0 auto; font-weight: 700; font-size: 9.5px;
+  flex: 0 0 auto; font-weight: 700; font-size: 11px;
   width: 14px; height: 14px; line-height: 12px; text-align: center;
   border: 1px solid currentColor; border-radius: 50%;
   opacity: .75; margin-top: 2px;
 }
 .note code {
   font-family: var(--mono); background: var(--panel-3); padding: 1px 5px;
-  border-radius: 3px; font-size: 10.5px; color: var(--cyan);
+  border-radius: 3px; font-size: 11.5px; color: var(--cyan);
 }
 
 /* ============ 空状态与加载 ============ */
@@ -504,7 +505,7 @@ html, body {
   letter-spacing: -.03em; line-height: 1;
 }
 .ring .mid .t {
-  font-size: 8.5px; color: var(--fg-faint);
+  font-size: 10px; color: var(--fg-faint);
   letter-spacing: .16em; margin-top: 4px;
 }
 
@@ -524,9 +525,30 @@ html, body {
   flex: 0 0 auto;
 }
 .sensor-row .u {
-  color: var(--fg-faint); font-size: 10px; width: 26px;
+  color: var(--fg-faint); font-size: 11.5px; width: 26px;
   flex: 0 0 26px;
 }
+
+/* ============ 温度总览：逐核 / 逐条 / 逐卡 / 逐盘 ============ */
+.temp-grid {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+  gap: 8px;
+}
+.temp-cell {
+  display: flex; flex-direction: column; gap: 3px;
+  padding: 9px 11px; background: var(--panel-2);
+  border: 1px solid var(--line-soft); border-radius: var(--r);
+  min-width: 0;
+}
+.temp-cell .nm {
+  color: var(--fg-mute); font-size: 11.5px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.temp-cell .vl {
+  font-family: var(--mono); font-size: 19px; font-weight: 700; color: var(--fg);
+}
+.temp-cell .vl small { font-size: 12px; font-weight: 500; margin-left: 2px; }
+.temp-cell .ts { color: var(--fg-faint); font-size: 10.5px; }
 
 /* ============ 磁盘列表 ============ */
 .dev-list { display: flex; flex-direction: column; }
@@ -549,13 +571,13 @@ html, body {
   font-family: var(--mono); font-weight: 600; color: var(--fg);
 }
 .dev .r2 {
-  font-size: 10.5px; color: var(--fg-faint);
+  font-size: 11.5px; color: var(--fg-faint);
   font-family: var(--mono);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .dev .r3 { display: flex; align-items: center; gap: 7px; margin-top: 6px; }
 .dev .r3 .cap {
-  font-size: 10px; color: var(--fg-faint); font-family: var(--mono);
+  font-size: 11.5px; color: var(--fg-faint); font-family: var(--mono);
   flex: 0 0 auto;
 }
 
@@ -605,17 +627,17 @@ pre.report {
   background: var(--panel-2, rgba(255,255,255,.03));
 }
 .core-cell .core-id {
-  font-family: var(--mono); font-size: 10.5px; color: var(--fg-faint);
+  font-family: var(--mono); font-size: 11.5px; color: var(--fg-faint);
   flex: 0 0 28px;
 }
 .core-cell .core-pct {
-  font-family: var(--mono); font-size: 10.5px; color: var(--fg-dim);
+  font-family: var(--mono); font-size: 11.5px; color: var(--fg-dim);
   flex: 0 0 30px; text-align: right;
 }
 
 /* ============ 外部工具页 ============ */
 .btn.sm { padding: 3.5px 10px; font-size: 11px; }
-.btn.xs { padding: 2px 8px; font-size: 10.5px; border-radius: 5px; font-weight: 550; }
+.btn.xs { padding: 2px 8px; font-size: 11.5px; border-radius: 5px; font-weight: 550; }
 
 /* 工具执行窗口：安装 / 运行的输出实时滚在这里 */
 .job-console {
@@ -633,7 +655,7 @@ pre.report {
   box-shadow: 0 0 0 3px rgba(41,211,232,.13);
 }
 .jc-grow { flex: 1; }
-.jc-state { font-family: var(--mono); font-size: 10.5px; color: var(--fg-faint); }
+.jc-state { font-family: var(--mono); font-size: 11.5px; color: var(--fg-faint); }
 .job-console pre {
   margin: 0; padding: 10px 12px; max-height: 264px; overflow: auto;
   font-family: var(--mono); font-size: 11px; line-height: 1.6;
@@ -653,6 +675,31 @@ pre.report {
   border-bottom: 1px solid var(--line-soft);
 }
 .rel-tools .rel-rows .tool-row { padding: 7px 13px; }
+
+/* GPU 一键就绪链：装驱动 → 重启 → 装 CUDA → 烤机 */
+.gpu-chain { margin-bottom: 14px; }
+.gpu-chain .chain-note {
+  padding: 10px 14px; font-size: 11.5px; line-height: 1.7;
+  color: var(--fg-dim); background: rgba(41,211,232,.06);
+  border-bottom: 1px solid var(--line-soft);
+}
+.gpu-chain .chain-note b { color: var(--fg); font-weight: 600; }
+.chain-step {
+  display: flex; align-items: flex-start; gap: 12px;
+  padding: 12px 14px; border-bottom: 1px solid var(--line-soft);
+}
+.chain-step:last-child { border-bottom: none; }
+.chain-n {
+  flex: 0 0 28px; height: 28px; border-radius: 50%;
+  display: flex; align-items: center; justify-content: center;
+  font: 600 14px var(--mono); color: var(--cyan);
+  background: rgba(41,211,232,.12); border: 1px solid rgba(41,211,232,.35);
+}
+.chain-body { flex: 1; min-width: 0; }
+.chain-title { font-size: 13px; font-weight: 600; color: var(--fg); }
+.chain-title .tag { margin-left: 6px; }
+.chain-desc { font-size: 11.5px; color: var(--fg-mute); margin: 3px 0 8px; line-height: 1.55; }
+.chain-body .acts .btn { font-size: 12px; }
 
 .tool-row {
   display: flex; align-items: center; gap: 10px;
@@ -765,7 +812,7 @@ pre.report {
   color: var(--fg); font-family: var(--mono); font-size: 12.5px; outline: none;
 }
 .modal-input:focus { border-color: var(--cyan); box-shadow: 0 0 0 2px rgba(91, 157, 250, .14); }
-.modal-hint { font-size: 10.5px; color: var(--fg-faint); line-height: 1.6; margin-bottom: 14px; }
+.modal-hint { font-size: 11.5px; color: var(--fg-faint); line-height: 1.6; margin-bottom: 14px; }
 
 /* ============ 需要一次授权的占位（内存条 / SMART） ============ */
 .auth-panel { padding: 22px 20px; text-align: center; }
@@ -776,7 +823,7 @@ pre.report {
 }
 .auth-panel .ap-hint {
   margin: 10px auto 0; max-width: 560px;
-  font-size: 10.5px; line-height: 1.65; color: var(--fg-faint);
+  font-size: 11.5px; line-height: 1.65; color: var(--fg-faint);
 }
 .auth-panel code { font-family: var(--mono); color: var(--cyan); }
 
@@ -851,7 +898,7 @@ pre.report {
 }
 .jc-live:empty { display: none; }
 .jc-live .lc { display: inline-flex; align-items: baseline; gap: 4px; white-space: nowrap;
-  font-size: 10.5px; letter-spacing: .2px; }
+  font-size: 11.5px; letter-spacing: .2px; }
 .jc-live .lc b { color: var(--fg); font-weight: 600; font-variant-numeric: tabular-nums; }
 .jc-live canvas { margin-left: auto; flex: 0 0 auto; align-self: center; opacity: .85; }
 

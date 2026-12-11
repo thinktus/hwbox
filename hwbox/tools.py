@@ -13,9 +13,41 @@ hwbox 自己只做「开箱即用」的那部分：信息采集、健康评估�
 import os
 import shutil
 import subprocess
+import time
+
+# nvcc 常见安装位置：官方 CUDA runfile / deb 把它放 /usr/local/cuda/bin，不在 PATH 里。
+# 只看 shutil.which 会把「已经装了 CUDA」误判成缺前置，gpu-burn 就永远装不了。
+_NVCC_CANDIDATES = ("/usr/local/cuda/bin/nvcc", "/usr/bin/nvcc")
 
 # 已装包清单缓存：detect() 一个页面会被调用多次，包管理器只查一次
 _PKGSET = None
+
+# 「二进制在」不等于「能用」：驱动坏掉时 nvidia-smi 还在，但 nvidia-smi -L 会失败。
+# 这类工具额外探活，测出来是坏的 → 界面显示未就绪、安装按钮重新点亮。
+_READY_PROBE = {
+    "NVIDIA 驱动": (["nvidia-smi", "-L"], 8),
+}
+_probe_cache = {}   # name -> (timestamp, ok)，短时缓存免得每次 detect 都跑一次 nvidia-smi
+
+
+def ready_ok(name):
+    """返回 None=没有探针（按二进制在不在算）；True/False=探活结果。"""
+    probe = _READY_PROBE.get(name)
+    if not probe:
+        return None
+    cmd, ttl = probe[0], probe[1]
+    now = time.time()
+    hit = _probe_cache.get(name)
+    if hit and now - hit[0] < ttl:
+        return hit[1]
+    ok = False
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=ttl)
+        ok = r.returncode == 0 and "GPU" in (r.stdout or "")
+    except Exception:
+        ok = False
+    _probe_cache[name] = (now, ok)
+    return ok
 
 
 def _installed_pkgs():
@@ -486,6 +518,141 @@ TOOLS = [
 
 
 # ============================================================
+#  一键安装配方（源码 / 二进制工具）
+# ============================================================
+#  apt 源里没有的工具，用这些配方「拉取源码 → 编译 → 安装到 /usr/local/bin」。
+#  每条 recipe 的命令都是静态可信字符串，不拼用户输入，避免注入。
+#    need  —— 前置命令，缺了就先报清楚（如 CUDA 工具的 nvcc）
+#    steps —— 依次执行的 shell 命令（在临时目录里跑）
+#    bins  —— 装完后应在 /usr/local/bin 出现的名字，用于成功后校验
+#  全部经 sudo 提权执行，复用页面里输一次的密码。
+import tempfile as _tempfile
+
+RECIPES = {
+    "STREAM": {
+        "need": ["gcc", "make", "git"],
+        "steps": [
+            "git clone --depth 1 https://github.com/jeffhammond/STREAM.git src",
+            "(cd src && gcc -O3 -fopenmp -o stream stream.c)",
+            "install -m 755 src/stream /usr/local/bin/stream",
+        ],
+        "bins": ["stream"],
+    },
+    "UnixBench": {
+        "need": ["make", "gcc", "git", "perl"],
+        "steps": [
+            "git clone --depth 1 https://github.com/kdlucas/byte-unixbench.git src",
+            "(cd src/UnixBench && make -j2)",
+            "rm -rf /usr/local/share/hwbox-UnixBench",
+            "mkdir -p /usr/local/share/hwbox-UnixBench",
+            "cp -a src/UnixBench/Run src/UnixBench/pgms src/UnixBench/results "
+            "src/UnixBench/testdir /usr/local/share/hwbox-UnixBench/",
+            "printf '#!/bin/sh\\nexec perl /usr/local/share/hwbox-UnixBench/Run \"$@\"\\n' "
+            "> /usr/local/bin/Run && chmod 755 /usr/local/bin/Run",
+        ],
+        "bins": ["Run"],
+    },
+    "gpu-burn": {
+        "need": ["nvcc", "make", "git"],
+        "steps": [
+            "git clone --depth 1 https://github.com/wilicc/gpu-burn.git src",
+            "(cd src && make)",
+            "install -m 755 src/gpu_burn /usr/local/bin/gpu_burn",
+        ],
+        "bins": ["gpu_burn"],
+        "note": "需要 CUDA Toolkit（nvcc）；没有 NVIDIA 卡或 CUDA 时装不了属正常",
+    },
+    "cuda_memtest": {
+        "need": ["nvcc", "cmake", "make", "git"],
+        "steps": [
+            "git clone --depth 1 https://github.com/ComputationalRadiationPhysics/cuda_memtest.git src",
+            "(cd src && mkdir -p build && cd build && cmake .. && make -j2)",
+            "install -m 755 src/build/cuda_memtest /usr/local/bin/cuda_memtest",
+        ],
+        "bins": ["cuda_memtest"],
+        "note": "需要 CUDA Toolkit（nvcc）与 CMake",
+    },
+    "nvbandwidth": {
+        "need": ["nvcc", "cmake", "make", "git"],
+        "steps": [
+            "git clone --depth 1 https://github.com/NVIDIA/nvbandwidth.git src",
+            "(cd src && mkdir -p build && cd build && cmake .. && make -j2)",
+            "install -m 755 src/build/nvbandwidth /usr/local/bin/nvbandwidth",
+        ],
+        "bins": ["nvbandwidth"],
+        "note": "需要 CUDA Toolkit（nvcc）与 CMake",
+    },
+    "NCCL Tests": {
+        "need": ["nvcc", "cmake", "make", "git"],
+        "steps": [
+            "git clone --depth 1 https://github.com/NVIDIA/nccl-tests.git src",
+            "(cd src && make -j2 MPI=0 CUDA_HOME=/usr/local/cuda)",
+            "install -m 755 src/build/all_reduce_perf /usr/local/bin/all_reduce_perf",
+        ],
+        "bins": ["all_reduce_perf"],
+        "note": "需要 CUDA Toolkit 与 NCCL",
+    },
+    "cpuburn": {
+        "need": ["gcc", "make", "git"],
+        "steps": [
+            "git clone --depth 1 https://github.com/matonga/cpuburn.git src",
+            "(cd src/c && make)",
+            "install -m 755 src/c/cpuburn /usr/local/bin/burnP6",
+        ],
+        "bins": ["burnP6"],
+        "note": "Debian 官方源已移除，这里从社区镜像编译等价的烧机程序",
+    },
+    # ── 显卡驱动 / CUDA：走系统包管理器，不编译 ──
+    #   ubuntu-drivers 自动挑「推荐」版本并拉黑 nouveau、装 DKMS，比手写版本号可靠。
+    #   need 留空：ubuntu-drivers-common 在 steps 里显式装，装不上会报错说明原因。
+    "NVIDIA 驱动": {
+        "need": [],
+        "steps": [
+            "command -v apt-get >/dev/null || { echo '显卡驱动一键安装目前仅支持 Debian/Ubuntu（apt），其他发行版请照官网手动装'; exit 3; }",
+            "DEBIAN_FRONTEND=noninteractive apt-get install -y ubuntu-drivers-common",
+            "ubuntu-drivers install",
+        ],
+        "bins": ["nvidia-smi"],
+        # 装完必须重启；正在跑的图形会话这次不会切换驱动
+        "note": "自动选推荐驱动并编译内核模块；装完需重启生效",
+        "reboot": True,
+    },
+    "CUDA Toolkit": {
+        "need": [],
+        "steps": [
+            "command -v apt-get >/dev/null || { echo 'CUDA 一键安装目前仅支持 Debian/Ubuntu（apt），其他发行版请照官网手动装'; exit 3; }",
+            "DEBIAN_FRONTEND=noninteractive apt-get install -y nvidia-cuda-toolkit",
+        ],
+        "bins": ["nvcc"],
+        "note": "装发行版源里的 CUDA（含 nvcc）；要 CUDA 13 等新版本请去 NVIDIA 官网",
+    },
+}
+
+
+def recipe_for(name):
+    """该工具有没有一键源码安装配方。"""
+    return RECIPES.get(name)
+
+
+def _need_here(cmd):
+    """前置工具在不在。CUDA 的 nvcc 可能在 /usr/local/cuda/bin，补几个常见位置。"""
+    if shutil.which(cmd):
+        return True
+    if cmd == "nvcc":
+        return any(os.path.exists(p) and os.access(p, os.X_OK)
+                   for p in _NVCC_CANDIDATES)
+    return False
+
+
+def recipe_need_missing(name):
+    """配方前置命令里，本机缺哪些。空列表表示齐了。"""
+    r = RECIPES.get(name)
+    if not r:
+        return []
+    return [c for c in r.get("need", []) if not _need_here(c)]
+
+
+# ============================================================
 #  检测
 # ============================================================
 def _exists(path):
@@ -621,10 +788,22 @@ def detect():
             if run.startswith(t["bin"]):
                 d["run"] = path + run[len(t["bin"]):]
         d["installed"] = bool(path)
+        # 二进制在≠能用：驱动坏掉时 nvidia-smi 还在，但探活失败 → 当「未就绪」，
+        # 这样安装/重装按钮会重新点亮，而不是灰着写「已安装」
+        d["ready_ok"] = ready_ok(d["name"])
+        if d["ready_ok"] is False:
+            d["installed"] = False
+            d["not_ready"] = True
         d["path"] = path
         d["pkg_here"] = pkg_here
+        # 一键源码配方：apt 源里没有时，看看有没有可以「拉取→编译→装」的配方
+        r = RECIPES.get(d["name"])
+        d["recipe"] = bool(r)
+        d["recipe_note"] = (r or {}).get("note", "")
+        d["recipe_missing"] = recipe_need_missing(d["name"]) if r else []
+        d["can_install"] = bool(pkg_here) or bool(r)
         # 有 Debian 包名、但在当前这个系上查不到 —— 那是「这个发行版没有」，不是「本来就得编译」
-        d["missing_here"] = bool(t.get("pkg")) and not d["pkg_here"]
+        d["missing_here"] = bool(t.get("pkg")) and not d["pkg_here"] and not d["recipe"]
         d["cmd"] = install_cmd(t, pm)
         label, level = RISK.get(t["risk"], ("—", "mute"))
         d["risk_label"] = label
