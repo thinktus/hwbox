@@ -274,10 +274,15 @@ html, body {
 
 /* ============ 卡片 ============ */
 .grid { display: grid; gap: 12px; }
+/* 左右两栏高度差很大时（磁盘列表 vs SMART 详情），别把矮的那张卡片拉满整行 */
+.grid.top { align-items: start; }
 .g2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .g3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .g4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 .g23 { grid-template-columns: 1.15fr .85fr; }
+/* 卡片内容比旁边的矮卡片少时，整块内容垂直居中，别让底部空一大片 */
+.card.fill { display: flex; flex-direction: column; }
+.card.fill > .card-body { flex: 1; display: flex; flex-direction: column; justify-content: center; }
 .g32 { grid-template-columns: .85fr 1.15fr; }
 
 .card {
@@ -942,3 +947,146 @@ pre.report {
   width: 2.5px; height: 13px; border-radius: 1px;
   background: var(--accent, #6ea8fe); display: block;
 }
+
+/* ============================================================
+   页面分区：状态监控 → 测试操作 → 日志与结果
+   三段用同一套「编号 + 标题 + 右侧说明」的表头，一眼能看出
+   哪块是只读数据、哪块能点。
+   ============================================================ */
+.sec { margin-bottom: 20px; }
+.sec-h {
+  display: flex; align-items: center; gap: 9px;
+  margin: 0 2px 10px;
+}
+.sec-n {
+  flex: 0 0 auto; width: 19px; height: 19px; border-radius: 50%;
+  display: inline-flex; align-items: center; justify-content: center;
+  font: 700 10.5px var(--mono); color: var(--cyan);
+  border: 1px solid rgba(77, 232, 255, .38); background: rgba(77, 232, 255, .08);
+}
+.sec-t { display: flex; align-items: baseline; gap: 9px; min-width: 0; }
+.sec-t b { font-size: 12.5px; letter-spacing: .04em; color: var(--fg); font-weight: 650; }
+.sec-t i {
+  font-style: normal; font-size: 10.5px; color: var(--fg-faint);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.sec-r { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+.ro-tag {
+  font: 700 9.5px var(--mono); letter-spacing: .1em; color: var(--fg-faint);
+  border: 1px solid var(--line); border-radius: 4px; padding: 1px 6px;
+}
+
+/* ---------- 只读状态条：6 个数字块 ---------- */
+.live-strip { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; }
+.live-tile {
+  background: var(--panel); border: 1px solid var(--line-soft);
+  border-radius: var(--r); padding: 9px 12px 10px; min-width: 0;
+}
+.live-tile .k {
+  font-size: 10px; letter-spacing: .09em; color: var(--fg-faint);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.live-tile .v {
+  font: 700 21px/1.25 var(--mono); margin-top: 3px;
+  font-variant-numeric: tabular-nums; color: var(--fg);
+}
+.live-tile .v small { font: 500 10.5px var(--sans); color: var(--fg-mute); margin-left: 3px; }
+.live-tile .s {
+  font-size: 10px; color: var(--fg-faint); margin-top: 2px;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.live-tile .bar { margin-top: 7px; height: 3px; }
+@media (max-width: 1180px) { .live-strip { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+
+/* ---------- 操作区 ---------- */
+.ops {
+  display: flex; align-items: center; gap: 18px; flex-wrap: wrap;
+  background: var(--panel); border: 1px solid var(--line-soft);
+  border-radius: var(--r); padding: 12px 14px;
+}
+.ops-grp { display: flex; align-items: center; gap: 9px; }
+.ops-k { font-size: 11px; color: var(--fg-faint); letter-spacing: .04em; }
+.ops-act { margin-left: auto; display: flex; align-items: center; gap: 9px; }
+.btn.lg { padding: 8px 20px; font-size: 12.5px; font-weight: 650; }
+.inp {
+  background: var(--sunken); border: 1px solid var(--line); border-radius: 6px;
+  color: var(--fg); font: 12px var(--mono); padding: 5px 8px; width: 78px;
+}
+.inp:focus { outline: none; border-color: var(--cyan); }
+
+/* 高级参数：只在「深度调试」下露出来 */
+.adv { display: none; margin-top: 10px; padding: 10px 14px;
+  border: 1px dashed var(--line); border-radius: var(--r); }
+.deep .adv { display: block; }
+
+/* 分组操作卡（处理器 / 内存 / 磁盘 / 显卡 各一张） */
+.op-grid { display: grid; grid-template-columns: 1.25fr 1fr 1fr 1fr; gap: 12px; }
+@media (max-width: 1240px) { .op-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.op-card {
+  background: var(--panel); border: 1px solid var(--line-soft);
+  border-radius: var(--r); padding: 12px 14px;
+  display: flex; flex-direction: column; gap: 9px; min-width: 0;
+}
+.op-card.main { border-color: rgba(77, 232, 255, .3); }
+.op-card h4 {
+  margin: 0; font-size: 12px; font-weight: 650; color: var(--fg);
+  display: flex; align-items: center; gap: 7px;
+}
+.op-card p { margin: 0; font-size: 11px; line-height: 1.65; color: var(--fg-mute); }
+.op-card .foot { margin-top: auto; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.op-card .big {
+  font: 700 19px var(--mono); color: var(--fg); font-variant-numeric: tabular-nums;
+}
+
+/* ---------- 日志区 ---------- */
+.logbox {
+  font: 11.5px/1.75 var(--mono); background: var(--console);
+  padding: 10px 13px; max-height: 210px; overflow: auto;
+  border-top: 1px solid var(--line-soft);
+}
+.deep .logbox { max-height: 420px; }
+.logbox:empty::before { content: attr(data-empty); color: var(--fg-faint); font-family: var(--sans); }
+.logbox .ln { display: flex; gap: 10px; white-space: pre-wrap; word-break: break-word; }
+.logbox .ln .ts { flex: 0 0 auto; color: var(--fg-faint); }
+.logbox .ln.warn .tx { color: var(--warn); }
+.logbox .ln.err .tx { color: var(--bad); }
+
+/* ---------- 折叠块（评分口径、等级对照、高级说明） ---------- */
+.fold {
+  border: 1px solid var(--line-soft); border-radius: var(--r);
+  background: var(--panel); margin-bottom: 16px;
+}
+.fold > summary {
+  cursor: pointer; list-style: none; user-select: none;
+  padding: 10px 14px; font-size: 11.5px; color: var(--fg-dim);
+  display: flex; align-items: center; gap: 8px;
+}
+.fold > summary::-webkit-details-marker { display: none; }
+.fold > summary::before {
+  content: "›"; color: var(--fg-faint); font: 700 13px var(--mono);
+  transform: rotate(0deg); transition: transform .15s;
+}
+.fold[open] > summary::before { transform: rotate(90deg); }
+.fold > .fold-body { padding: 0 14px 14px; }
+
+/* ---------- 结果报告卡：和日志区分开 ---------- */
+.report { border-left: 2px solid var(--cyan); }
+.report .rt { font-size: 15px; font-weight: 700; }
+.report .rs { font-size: 11.5px; color: var(--fg-mute); line-height: 1.7; margin-top: 4px; }
+/* ---------- 折线图：左边刻度、底部时间 ---------- */
+.chart { display: flex; gap: 9px; }
+.chart-y {
+  flex: 0 0 auto; display: flex; flex-direction: column; justify-content: space-between;
+  font: 9.5px var(--mono); color: var(--fg-faint); text-align: right;
+  padding: 3px 0 17px;
+}
+.chart-main { flex: 1; min-width: 0; }
+.chart-main svg { display: block; width: 100%; height: 128px; }
+.chart-main line { stroke: var(--line-soft); stroke-width: 1; }
+.chart-x {
+  display: flex; justify-content: space-between; margin-top: 4px;
+  font: 9.5px var(--mono); color: var(--fg-faint);
+}
+.deep .chart-main svg { height: 210px; }
+/* 分区标题右侧的行数统计 */
+.sec-r .cnt { font: 10.5px var(--mono); color: var(--fg-faint); }

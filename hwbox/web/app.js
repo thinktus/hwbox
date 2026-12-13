@@ -358,7 +358,7 @@ async function api(path, opt) {
    ============================================================ */
 function card(title, body, opt) {
   opt = opt || {};
-  return `<div class="card"${opt.style ? ` style="${opt.style}"` : ""}>
+  return `<div class="card${opt.cls ? " " + opt.cls : ""}"${opt.style ? ` style="${opt.style}"` : ""}>
     ${title ? `<div class="card-head"><span class="card-title">${esc(title)}</span>
       ${opt.right ? `<span class="right">${opt.right}</span>` : ""}</div>` : ""}
     <div class="card-body${opt.flush ? " flush" : ""}${opt.tight ? " tight" : ""}">${body}</div>
@@ -442,7 +442,11 @@ function note(html, kind) {
 function ring(score, color, size) {
   size = size || 112;
   const r = size / 2 - 9, c = 2 * Math.PI * r;
-  const pct = Math.max(0, Math.min(100, score / 26));
+  // 分数可能是 5/6 这种除不尽的值（健康分按通过项占比算），不取整会渲染成
+  // 一长串 83.33333333333333，把环里的数字撑爆
+  const ok = typeof score === "number" && isFinite(score);
+  const num = ok ? Math.round(score) : null;
+  const pct = Math.max(0, Math.min(100, (ok ? score : 0) / 26));
   return `<div class="ring" style="width:${size}px;height:${size}px">
     <svg width="${size}" height="${size}">
       <circle cx="${size / 2}" cy="${size / 2}" r="${r}" fill="none"
@@ -452,7 +456,7 @@ function ring(score, color, size) {
         stroke-dasharray="${c}" stroke-dashoffset="${c * (1 - pct / 100)}"
         style="stroke:${color};transition:stroke-dashoffset .6s ease"/>
     </svg>
-    <div class="mid"><div class="n" style="color:${color}">${score === null ? "—" : score}</div>
+    <div class="mid"><div class="n" style="color:${color}">${num === null ? "—" : num}</div>
       <div class="t">SCORE</div></div>
   </div>`;
 }
@@ -744,7 +748,7 @@ async function pageCpu(main, force) {
           ? `${sockets} 路${c.cores_per_socket ? " · 每路 " + c.cores_per_socket + " 核" : ""}`
           : "单路"],
         ["架构", esc(c.arch || "—")],
-        ["标称频率", c.mhz ? Math.round(c.mhz) + " MHz" : "—"],
+        ["标称频率", fmtHz(c.freq_base || (c.mhz ? c.mhz * 1e6 : 0))],
         ["缓存", esc(c.cache || "—")],
       ]))}
       ${card("缓存层级", (c.caches || []).length ? table(
@@ -840,15 +844,17 @@ async function pageMemory(main, force) {
           ])}
         </div>`)}
       ${card("带宽实测", `
-        <div style="padding:6px 0 10px;text-align:center">
+        <div style="padding:2px 0 12px;text-align:center">
           <div class="mono" style="font-size:26px;font-weight:700;color:var(--cyan)">
             ${m.bandwidth || "—"}</div>
           <div style="font-size:10.5px;color:var(--fg-faint);letter-spacing:.1em;margin-top:4px">
             MB/s 顺序读写</div>
         </div>
-        <button class="btn primary" id="btnMemBench" style="width:100%">运行内存带宽测试</button>
+        <div style="text-align:center">
+          <button class="btn primary" id="btnMemBench">运行内存带宽测试</button>
+        </div>
         <div id="memBenchMsg" style="font-size:11px;color:var(--fg-mute);margin-top:9px;text-align:center">
-          约 1 秒，只读遍历内存，不影响系统</div>`)}
+          约 1 秒，只读遍历内存，不影响系统</div>`, { cls: "fill" })}
     </div>
 
     ${card(slotTotal ? `内存条明细（${slotUsed}/${slotTotal} 槽）` : "内存条明细",
@@ -935,10 +941,13 @@ async function pageStorage(main, force) {
       + `硬盘换过或状态有变化时，重新授权一次即可刷新。`
       + ` <button class="btn xs ghost" id="btnSmartReauth">重新授权</button>`, "") : ""}
 
-    <div class="grid g32">
-      <div class="card">
-        <div class="card-head"><span class="card-title">设备列表</span></div>
-        <div class="card-body flush"><div class="dev-list" id="devList"></div></div>
+    <div class="grid g32 top">
+      <div>
+        <div class="card">
+          <div class="card-head"><span class="card-title">设备列表</span></div>
+          <div class="card-body flush"><div class="dev-list" id="devList"></div></div>
+        </div>
+        <div id="partBox"></div>
       </div>
       <div id="diskDetail"></div>
     </div>
@@ -980,9 +989,11 @@ async function pageStorage(main, force) {
 
 async function showDisk(node) {
   const box = $("#diskDetail");
+  const partBox = $("#partBox");
   if (!box) return;
   box.innerHTML = card("SMART 健康", loading("正在读取 SMART…"),
                        { right: tag("读取中…") }) + loading("");
+  if (partBox) partBox.innerHTML = "";
 
   let s;
   try {
@@ -1032,12 +1043,6 @@ async function showDisk(node) {
       </div>
     </div>
 
-    ${card("分区结构", parts.length ? table(
-      [{ t: "分区", name: true }, { t: "文件系统" }, { t: "卷标" }, { t: "挂载点" }, { t: "容量", num: true }],
-      parts.map(p => [p.name, p.fstype, p.label || "—",
-        p.mount || tag("未挂载", ""), fmtBytes(p.size)])
-    ) : empty("该设备没有分区表，可能整盘使用或未初始化"), { flush: true, style: "margin-top:12px" })}
-
     <div class="card" style="margin-top:12px">
       <div class="card-head"><span class="card-title">读写测速</span>
         <span class="right"><span style="font-size:10.5px;color:var(--fg-faint)">
@@ -1062,6 +1067,15 @@ async function showDisk(node) {
       </div>
     </div>
   `;
+
+  // 分区表挂在左栏（设备列表下面），右栏只留 SMART 与测速，两栏高度就不会一高一矮
+  if (partBox) {
+    partBox.innerHTML = card("分区结构", parts.length ? table(
+      [{ t: "分区", name: true }, { t: "文件系统" }, { t: "卷标" }, { t: "挂载点" }, { t: "容量", num: true }],
+      parts.map(p => [p.name, p.fstype, p.label || "—",
+        p.mount || tag("未挂载", ""), fmtBytes(p.size)])
+    ) : empty("该设备没有分区表，可能整盘使用或未初始化"), { flush: true, style: "margin-top:12px" });
+  }
 
   let size = 200;
   $$("#sizeSeg button").forEach(b => {
@@ -1173,7 +1187,10 @@ async function pageGpu(main, force) {
           ["温度", nv.temp ? nv.temp + " °C" : "—"],
           ["利用率", nv.util !== undefined && nv.util !== "" ? nv.util + " %" : "—"],
         ]), { right: tag(nv.mem ? "NVIDIA" : (i === 0 ? "主显示" : "副"),
-                         nv.mem ? "cyan" : "") }
+                         nv.mem ? "cyan" : ""),
+              // 单卡（或奇数张）时最后一张横跨两栏，右边不留半格空白
+              style: (cards.length % 2 && i === cards.length - 1)
+                     ? "grid-column: 1 / -1" : "" }
       );
     }).join("")}</div>` : empty("未检测到显卡（lspci 不可用或为纯核显服务器）")}
 
@@ -1204,8 +1221,9 @@ async function renderGpuChain(main, force) {
       <div class="chain-n">${n}</div>
       <div class="chain-body">
         <div class="chain-title">${esc(title)} ${
-          it.installed ? '<span class="tag ok">已就绪</span>'
-            : it.not_ready ? '<span class="tag bad">驱动异常</span>'
+          it.not_ready ? '<span class="tag bad">驱动异常</span>'
+            : it.blocked_by ? `<span class="tag warn" title="${esc(it.why_not || "")}">等驱动</span>`
+            : it.installed ? '<span class="tag ok">已就绪</span>'
             : '<span class="tag">待安装</span>'}</div>
         <div class="chain-desc">${desc}</div>
         <div class="acts">${toolActsFor(it)}</div>
@@ -1358,7 +1376,7 @@ async function pageSensors(main) {
       ${stat("电压 / 功耗", `${volts.length} / ${pows.length}`, "路", "hwmon 采集")}
     </div>
 
-    <div class="grid g2">
+    <div class="grid g2 top">
       ${card("温度", rowsHtml(temps, num1, "°C"))}
       ${card("风扇转速", rowsHtml(fans, num0, "RPM"))}
       ${card("电压", rowsHtml(volts, num3, "V"))}
@@ -1380,6 +1398,13 @@ async function pageNet(main, force) {
   const n = await api("/api/net");
   const list = n.ifaces || [];
   const up = list.filter(i => i.state === "up");
+  const speedCell = i => {
+    if (i.speed) return i.speed + " Mb/s";
+    const why = i.state === "up"
+      ? "无线 / 虚拟网卡一般不报协商速率，实际速率随频段、信道、客户端变"
+      : "接口是 down，没有协商速率";
+    return `<span style="color:var(--fg-faint);cursor:help" title="${esc(why)}">—</span>`;
+  };
 
   main.innerHTML = `
     <div class="page-head">
@@ -1401,12 +1426,15 @@ async function pageNet(main, force) {
       list.map(i => [
         i.name,
         i.state === "up" ? tag("UP", "ok") : tag((i.state || "down").toUpperCase(), "warn"),
-        i.speed ? i.speed + " Mb/s" : "—",
+        speedCell(i),
         i.driver || "—",
         i.mac || "—",
         (i.ipv4 || []).join(", ") || "—",
         fmtBytes(i.rx), fmtBytes(i.tx),
       ])) , { flush: true })}
+
+    ${note(`「速率」是 ethtool 的链路协商速率：有线口 up 才有（100 / 1000 / 2500 Mb/s），
+      无线口一般不上报 —— 看实际吞吐更准的是接收 / 发送两列的增量。`, "")}
 
     ${(n.users || []).length ? card("登录用户", table(
       [{ t: "会话", name: true }], (n.users || []).map(u => [esc(u)])
@@ -1417,233 +1445,688 @@ async function pageNet(main, force) {
 }
 
 /* ============================================================
+   页面骨架：状态监控（只读）→ 测试操作（可编辑）→ 日志与结果
+   测试类页面统一套这三段：上面只放看的数据，中间只放能点的东西，
+   下面才是过程日志和跑完的报告，三块互不混。
+   ============================================================ */
+const MODE_KEY = "hwbox-mode";
+
+function uiMode() {
+  try { return localStorage.getItem(MODE_KEY) === "deep" ? "deep" : "fast"; }
+  catch (e) { return "fast"; }
+}
+
+function modeSeg() {
+  const m = uiMode();
+  return `<div class="seg" id="modeSeg" title="快速验收：只看结论与是否告警；深度调试：开放全部参数、原始数值与完整日志">
+    <button data-m="fast"${m === "fast" ? ' class="on"' : ""}>快速验收</button>
+    <button data-m="deep"${m === "deep" ? ' class="on"' : ""}>深度调试</button></div>`;
+}
+
+function bindMode(main) {
+  main.classList.toggle("deep", uiMode() === "deep");
+  const box = $("#modeSeg");
+  if (!box) return;
+  $$("button", box).forEach(b => {
+    b.onclick = () => {
+      try { localStorage.setItem(MODE_KEY, b.dataset.m); } catch (e) {}
+      render();
+    };
+  });
+}
+
+function secHead(no, title, sub, right) {
+  return `<div class="sec-h"><span class="sec-n">${no}</span>
+    <div class="sec-t"><b>${esc(title)}</b>${sub ? `<i>${esc(sub)}</i>` : ""}</div>
+    ${right ? `<div class="sec-r">${right}</div>` : ""}</div>`;
+}
+
+/* ---------- 只读状态条 ---------- */
+let _liveTimer = 0;
+function stopLive() {
+  if (_liveTimer) { clearInterval(_liveTimer); _liveTimer = 0; }
+}
+
+function liveTile(k, v, unit, sub, kind, pct) {
+  const col = kind ? tone(kind) : "var(--fg)";
+  return `<div class="live-tile">
+    <div class="k">${esc(k)}</div>
+    <div class="v" style="color:${col}">${v}<small>${esc(unit || "")}</small></div>
+    <div class="s">${esc(sub || "")}</div>
+    ${pct === null || pct === undefined ? "" : bar(pct, kind === "ok" ? "" : kind)}
+  </div>`;
+}
+
+function liveTiles(d) {
+  const g = (d.gpu && d.gpu[0]) || null;
+  const cpu = d.cpu, t = d.temp, mem = d.mem, ld = d.load;
+  const cores = (d.cores || []).length;
+  return [
+    liveTile("CPU 占用", cpu == null ? "—" : cpu.toFixed(0), "%",
+             cores ? cores + " 线程" : "", cpu == null ? "" : usageKind(cpu), cpu),
+    liveTile("封装温度", t == null ? "—" : t.toFixed(0), "°C",
+             t == null ? "未暴露" : (t >= 85 ? "偏热" : "正常"),
+             t == null ? "" : tempKind(t), t == null ? null : Math.min(100, t)),
+    liveTile("实时频率", d.freq_mhz ? (d.freq_mhz / 1000).toFixed(2) : "—", "GHz",
+             "当前运行频率"),
+    liveTile("内存占用", mem == null ? "—" : mem.toFixed(0), "%",
+             "已用 / 总量", mem == null ? "" : usageKind(mem), mem),
+    liveTile("系统负载", ld == null ? "—" : ld.toFixed(2), "",
+             "1 分钟均值"),
+    liveTile("显卡温度", g && g.temp != null ? String(Math.round(g.temp)) : "—", "°C",
+             g ? (g.util != null ? "占用 " + g.util + "%" : "nvidia-smi") : "无 NVIDIA 驱动",
+             g && g.temp != null ? tempKind(g.temp) : ""),
+  ].join("");
+}
+
+async function mountLive(id) {
+  const host = $("#" + id);
+  if (!host) return;
+  stopLive();
+  let busy = false;
+  const tick = async () => {
+    if (busy) return;
+    busy = true;
+    try { host.innerHTML = liveTiles(await api("/api/live")); }
+    catch (e) { /* 一次拉不到就留着上一秒的数，不闪 */ }
+    busy = false;
+  };
+  await tick();
+  _liveTimer = setInterval(tick, 1000);
+}
+
+/* ---------- 日志：自动滚动 / 清空 / 导出 / 错误标红 ---------- */
+const LOGS = {};
+
+function logLineHtml(l) {
+  const hh = l.t.toLocaleTimeString("zh-CN", { hour12: false });
+  return `<div class="ln${l.level ? " " + l.level : ""}"><span class="ts">${hh}</span>`
+    + `<span class="tx">${esc(l.text)}</span></div>`;
+}
+
+/* bare = 只要日志框（外面已经有分区标题时用，免得两个标题叠一起） */
+function logCard(id, title, hint, opt) {
+  opt = opt || {};
+  const st = LOGS[id] || (LOGS[id] = { lines: [] });
+  const body = `<div class="logbox" id="${id}" data-empty="${esc(hint || "暂无日志")}">${
+    st.lines.map(logLineHtml).join("")}</div>`;
+  if (opt.bare) return `<div class="card log-card">${body}</div>`;
+  return `<div class="card log-card">
+    <div class="card-head"><span class="card-title">${esc(title)}</span>
+      <span class="right">${logTools(id)}</span></div>
+    ${body}</div>`;
+}
+
+/* 行数 + 导出 + 清空：放进分区标题右侧 */
+function logTools(id) {
+  const st = LOGS[id] || (LOGS[id] = { lines: [] });
+  return `<span class="cnt" id="${id}-n">${st.lines.length} 行</span>
+    <button class="btn xs ghost" data-log="export" data-id="${id}" title="导出为 txt 文本">导出</button>
+    <button class="btn xs ghost" data-log="clear" data-id="${id}" title="清空当前日志">清空</button>`;
+}
+
+function logAdd(id, text, level) {
+  const st = LOGS[id];
+  if (!st || !text) return;
+  const lv = level
+    || (/错误|失败|异常|拒绝|超时|\berror\b|\bfail|denied|not permitted|cannot|timeout/i.test(text) ? "err" : "");
+  const line = { t: new Date(), text: text, level: lv };
+  st.lines.push(line);
+  const box = $("#" + id);
+  if (box) {
+    box.insertAdjacentHTML("beforeend", logLineHtml(line));
+    box.scrollTop = box.scrollHeight;
+  }
+  const n = $("#" + id + "-n");
+  if (n) n.textContent = st.lines.length + " 行";
+}
+
+function downloadText(name, text) {
+  try {
+    const blob = new Blob([text], { type: "text/plain;charset=utf-8" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 0);
+    return true;
+  } catch (e) { return false; }
+}
+
+/* 日志按钮走事件委托：页面重绘后按钮是新 DOM，绑一次就够 */
+document.addEventListener("click", ev => {
+  const b = ev.target.closest && ev.target.closest("[data-log]");
+  if (!b) return;
+  const id = b.dataset.id, st = LOGS[id];
+  if (!st) return;
+  if (b.dataset.log === "clear") {
+    st.lines = [];
+    const box = $("#" + id);
+    if (box) box.innerHTML = "";
+    const n = $("#" + id + "-n");
+    if (n) n.textContent = "0 行";
+    return;
+  }
+  const stamp = new Date().toISOString().replace(/[:T]/g, "-").slice(0, 19);
+  const text = st.lines.map(l =>
+    l.t.toLocaleTimeString("zh-CN", { hour12: false }) + "  " + l.text).join("\n");
+  if (downloadText("hwbox-" + id + "-" + stamp + ".txt", text || "（没有日志）"))
+    toast("日志已导出", "ok");
+  else
+    copyToClipboard(text).then(ok => toast(ok ? "下载失败，已复制到剪贴板" : "导出失败", "warn"));
+});
+
+/* 图表跳转按钮 */
+document.addEventListener("click", ev => {
+  const el = ev.target.closest && ev.target.closest("[data-gopage]");
+  if (el) go(el.dataset.gopage);
+});
+
+/* 后台还有测试在跑就说一声：两个一起跑，分数会互相拖累 */
+async function runningBanner(hostId, mine) {
+  const host = $("#" + hostId);
+  if (!host) return;
+  try {
+    const d = await api("/api/jobs");
+    const jobs = (d.jobs || []).filter(j => j.state === "running" && j.kind !== mine);
+    if (!jobs.length) { host.innerHTML = ""; return; }
+    const j = jobs[0];
+    host.innerHTML = note("已经有一个测试在后台跑：<b>" + esc(j.title) + "</b> · "
+      + Math.round((j.progress || 0) * 100) + "% · " + esc(j.message || "")
+      + "。同时跑两个会互相拖累成绩，等它结束再开。", "warn");
+  } catch (e) { /* 拉不到就当没有 */ }
+}
+
+/* ---------- 折线图：左侧刻度 + 底部时间，线只用两条 ---------- */
+function sparkChart(series, opt) {
+  opt = opt || {};
+  const W = 1000, H = 150, padT = 6, padB = 6;
+  const innerH = H - padT - padB;
+  const yMax = opt.yMax || 100;
+  const yMin = opt.yMin || 0;
+  const span = Math.max(1, yMax - yMin);
+  const yOf = v => padT + innerH * (1 - Math.min(1, Math.max(0, ((v || 0) - yMin) / span)));
+  const grid = [0, 0.5, 1].map(f => {
+    const y = (padT + innerH * (1 - f)).toFixed(1);
+    return `<line x1="0" y1="${y}" x2="${W}" y2="${y}"/>`;
+  }).join("");
+  const polys = series.map(sr => {
+    const n = sr.data.length;
+    const pts = sr.data.map((v, i) => {
+      const x = (n <= 1 ? W / 2 : W * i / (n - 1)).toFixed(1);
+      const y = yOf(v).toFixed(1);
+      return x + "," + y;
+    });
+    const area = sr.fill
+      ? `<polygon points="0,${H - padB} ${pts.join(" ")} ${W},${H - padB}"
+           fill="${sr.color}" opacity=".09"/>` : "";
+    const line = `<polyline points="${pts.join(" ")}" fill="none" stroke="${sr.color}"
+      stroke-width="1.8" stroke-linejoin="round" stroke-linecap="round"/>`;
+    return area + line;
+  }).join("");
+  return `<div class="chart">
+    <div class="chart-y"><span>${yMax}</span><span>${Math.round((yMax + yMin) / 2)}</span><span>${yMin}</span></div>
+    <div class="chart-main">
+      <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${grid}${polys}</svg>
+      <div class="chart-x"><span>${esc(opt.x0 || "0s")}</span>
+        <span>${esc(opt.xm || "")}</span><span>现在</span></div>
+    </div>
+  </div>`;
+}
+
+/* ============================================================
    页面：综合跑分
    ============================================================ */
+function benchIdle() {
+  return `<div class="card report"><div class="card-body">
+    <div class="row" style="gap:18px">
+      ${ring(0, "#2a3446", 108)}
+      <div style="min-width:0">
+        <div class="rt" style="color:var(--fg-mute)">尚未测试</div>
+        <div class="rs">点上面「开始跑分」，约 40 秒后这里给出总分、等级和三个分项；
+          其余时间它不会占地方。</div>
+      </div>
+    </div></div></div>`;
+}
+
+function benchVerdict(d) {
+  if (d.total >= 1400) return "这台机器算力充足，重负载业务、编译、容器集群都撑得住。";
+  if (d.total >= 1000) return "主流水平，常规服务、数据库、虚拟化都没问题。";
+  if (d.total >= 650) return "够用，适合轻量 Web、文件服务、定时任务，别指望跑重活。";
+  return "偏弱，建议只做代理、下载、备份这类轻负载。";
+}
+
 async function pageBench(main) {
   main.innerHTML = `
     <div class="page-head">
       <div><h1 class="page-title">综合跑分</h1>
-        <p class="page-desc">处理器、内存、磁盘三项加权，分数以同一基准归一化</p></div>
-      <div class="actions">
-        <div class="seg" id="durSeg">
-          <button data-s="1" class="on">快速</button>
-          <button data-s="3">标准</button>
-        </div>
-        <button class="btn primary" id="btnRun">开始跑分</button>
-      </div>
+        <p class="page-desc">处理器 · 内存 · 磁盘三项加权，同一基准归一化</p></div>
+      <div class="actions">${modeSeg()}</div>
     </div>
 
-    <div class="grid g23">
-      <div class="card">
-        <div class="card-head"><span class="card-title">总评</span></div>
-        <div class="card-body" id="benchTop">
-          <div class="row" style="gap:18px">
-            ${ring(0, "#2a3446", 118)}
-            <div style="min-width:0">
-              <div style="font-size:15px;font-weight:650;color:var(--fg-mute)" id="gradeText">尚未测试</div>
-              <div style="font-size:11.5px;color:var(--fg-mute);margin-top:5px;line-height:1.6"
-                id="gradeDesc">点击右上角开始，约 40 秒</div>
-            </div>
+    <div id="benchBusy"></div>
+
+    <section class="sec">
+      ${secHead(1, "实时状态", "只读 · 每秒刷新", `<span class="ro-tag">只读</span>`)}
+      <div class="live-strip" id="benchLive"></div>
+    </section>
+
+    <section class="sec">
+      ${secHead(2, "测试操作", "参数与启动都在这一段")}
+      <div class="ops">
+        <div class="ops-grp">
+          <span class="ops-k">测试时长</span>
+          <div class="seg" id="durSeg">
+            <button data-s="1" class="on">快速 · 约 40 秒</button>
+            <button data-s="3">标准 · 约 2 分钟</button>
           </div>
         </div>
-      </div>
-      <div class="card">
-        <div class="card-head"><span class="card-title">分项</span>
-          <span class="right" id="benchState"></span></div>
-        <div class="card-body" id="benchBody">
-          ${barRow("处理器", 0, "—")}
-          ${barRow("内存", 0, "—", "blue")}
-          ${barRow("磁盘", 0, "—", "ok")}
+        <div class="ops-act">
+          <button class="btn primary lg" id="btnRun">开始跑分</button>
+          <button class="btn danger lg" id="btnStop" style="display:none">停止</button>
         </div>
       </div>
-    </div>
+      <div class="adv">
+        <div class="ops-grp">
+          <span class="ops-k">自定义时长</span>
+          <input class="inp" id="secInp" type="number" min="1" max="20" step="1" value="1">
+          <span class="dim" style="font-size:11px">
+            秒 · 越大越稳也越慢；磁盘项固定写 64 MB 临时文件，测完删除</span>
+        </div>
+      </div>
+    </section>
 
-    <div class="card" id="rawCard" style="margin-top:12px;display:none">
-      <div class="card-head"><span class="card-title">原始数值</span></div>
-      <div class="card-body flush" id="rawBox"></div>
-    </div>
+    <section class="sec">
+      ${secHead(3, "结果与报告", "跑完才生成，和运行日志分开",
+                `<span id="benchState"></span>`)}
+      <div id="benchReport">${benchIdle()}</div>
+    </section>
 
-    <div class="grid g2 mt12">
-      ${card("评分口径", `
-        <div class="kv-rows">
+    <section class="sec" id="benchLogSec" style="display:none">
+      ${secHead(4, "运行日志", "自动滚动 · 出错标红", logTools("benchLog"))}
+      ${logCard("benchLog", "", "点「开始跑分」后这里逐条记录", { bare: true })}
+    </section>
+
+    <details class="fold">
+      <summary>评分口径与等级对照</summary>
+      <div class="fold-body"><div class="grid g2">
+        ${card("评分口径", `<div class="kv-rows">
           ${[["处理器", "单核 60% + 多核 40%，再按基准归一"],
              ["总评", "处理器 50% + 内存 25% + 磁盘 25%"],
              ["归一基准", "单核 16M 次/秒、多核 240M 次/秒、内存 12 GB/s、磁盘 2 GB/s"],
              ["磁盘项", "顺序读写平均，测的是目标目录所在的文件系统"]].map(([k, v]) =>
             `<div class="kv-row"><span class="k">${k}</span><span class="v">${esc(v)}</span></div>`).join("")}
         </div>`)}
-      ${card("等级对照", table(
-        [{ t: "总分" }, { t: "等级" }, { t: "典型场景", name: true }],
-        [["≥ 1800", tag("旗舰", "ok"), "高并发服务、编译、批处理"],
-         ["1400 – 1799", tag("高性能", "ok"), "重负载业务、容器集群"],
-         ["1000 – 1399", tag("主流", "blue"), "常见服务、数据库、虚拟化"],
-         ["650 – 999", tag("够用", "warn"), "轻量 Web、文件服务、定时任务"],
-         ["300 – 649", tag("入门", "warn"), "代理、下载、备份节点"]]), { flush: true })}
-    </div>
-
-    <div id="benchNote">${note(`跑分会在临时目录写入 64 MB 测试文件并删除；多核成绩靠多进程并行测得。
-      同一台机器两次结果差异超过 5% 时，多半是有其他负载在跑。`, "")}</div>
+        ${card("等级对照", table(
+          [{ t: "总分" }, { t: "等级" }, { t: "典型场景", name: true }],
+          [["≥ 1800", tag("旗舰", "ok"), "高并发服务、编译、批处理"],
+           ["1400 – 1799", tag("高性能", "ok"), "重负载业务、容器集群"],
+           ["1000 – 1399", tag("主流", "blue"), "常见服务、数据库、虚拟化"],
+           ["650 – 999", tag("够用", "warn"), "轻量 Web、文件服务、定时任务"],
+           ["300 – 649", tag("入门", "warn"), "代理、下载、备份节点"]]), { flush: true })}
+      </div></div>
+    </details>
   `;
 
+  bindMode(main);
+  mountLive("benchLive");
+  runningBanner("benchBusy", "bench");
+
   let dur = 1;
+  const setState = html => { const el = $("#benchState"); if (el) el.innerHTML = html; };
+
   $$("#durSeg button").forEach(b => {
     b.onclick = () => {
       dur = Number(b.dataset.s);
       $$("#durSeg button").forEach(x => x.classList.toggle("on", x === b));
+      const inp = $("#secInp"); if (inp) inp.value = String(dur);
     };
   });
+  const inp = $("#secInp");
+  if (inp) inp.onchange = () => {
+    const v = Math.max(1, Math.min(20, Math.round(Number(inp.value) || 1)));
+    inp.value = String(v); dur = v;
+    $$("#durSeg button").forEach(x => x.classList.toggle("on", Number(x.dataset.s) === v));
+  };
 
-  $("#btnRun").onclick = async (e) => {
-    const btn = e.target;
+  $("#btnRun").onclick = async () => {
+    const btn = $("#btnRun"), stop = $("#btnStop"), rep = $("#benchReport");
     btn.disabled = true;
-    btn.textContent = "测试中…";
-    const st = $("#benchState"), body = $("#benchBody");
-    st.innerHTML = tag("运行中", "cyan");
+    btn.textContent = "跑分中…";
+    stop.style.display = "";
+    $("#benchLogSec").style.display = "";
+    setState(tag("运行中", "cyan"));
+    logAdd("benchLog", "开始跑分 · 时长参数 " + dur + " · 磁盘项写 64 MB 临时文件");
+    rep.innerHTML = `<div class="card"><div class="card-body">
+      <div class="row"><span class="spin"></span>
+        <span class="dim" style="font-size:12px" id="benchStep">准备中…</span>
+        <span class="mono" id="benchPct" style="margin-left:auto;font-size:11px;color:var(--fg-mute)">0%</span></div>
+      <div id="benchProg" style="margin-top:10px">${bar(0, "")}</div>
+      <div class="rs">跑完这里会换成报告卡；过程逐条进下面的日志。</div>
+    </div></div>`;
+
+    let lastMsg = "";
     try {
       const r = await fetch("/api/job/bench", { method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ seconds: dur }) });
       const j = (await r.json()).job;
+      S.jobId = j.id;
+      stop.onclick = () => {
+        fetch("/api/job/cancel", { method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id: j.id }) });
+        logAdd("benchLog", "已请求停止，等当前子项跑完就退出", "warn");
+        stop.disabled = true;
+      };
       const snap = await pollJob(j.id, s => {
-        body.innerHTML = `${barRow("处理器", 0, "…")}
-          <div style="font-size:11px;color:var(--cyan);margin-top:10px">${esc(s.message || "")}</div>
-          <div style="margin-top:9px">${bar(s.progress * 100, "")}</div>`;
+        const step = $("#benchStep"), pct = $("#benchPct"), prog = $("#benchProg");
+        if (step && s.message) step.textContent = s.message;
+        if (pct) pct.textContent = Math.round((s.progress || 0) * 100) + "%";
+        if (prog) prog.innerHTML = bar((s.progress || 0) * 100, "");
+        if (s.message && s.message !== lastMsg) { lastMsg = s.message; logAdd("benchLog", s.message); }
       });
+
       if (snap.state !== "done") {
-        st.innerHTML = tag("已中断", "warn");
-        body.innerHTML = note(esc(snap.error || "已取消"), "warn");
+        setState(tag("已中断", "warn"));
+        logAdd("benchLog", "跑分中断：" + (snap.error || "已取消"), "warn");
+        rep.innerHTML = `<div class="card"><div class="card-body">
+          ${note("这次没有跑完：" + esc(snap.error || "已取消") + "。重跑一次即可。", "warn")}</div></div>`;
       } else {
         const d = snap.result;
-        $("#benchTop").innerHTML = `<div class="row" style="gap:18px">
-          ${ring(d.total, tone(d.level), 118)}
-          <div style="min-width:0">
-            <div style="font-size:16px;font-weight:700;color:${tone(d.level)}">${esc(d.grade)}</div>
-            <div style="font-size:11.5px;color:var(--fg-mute);margin-top:5px;line-height:1.6">
-              ${esc(d.desc)}</div>
-            <div class="mono" style="font-size:10.5px;color:var(--fg-faint);margin-top:8px">
-              用时 ${snap.elapsed}s · ${esc(d.raw.mode || "")}</div>
-          </div></div>`;
-
+        setState(tag("完成 · 用时 " + snap.elapsed + " 秒", "ok"));
+        logAdd("benchLog", "完成：总分 " + d.total + "（" + d.grade + "），用时 " + snap.elapsed + " 秒");
         const max = Math.max(...d.parts.map(p => p.score), 1);
-        body.innerHTML = d.parts.map(p =>
-          barRow(p.name, p.score / max * 100, p.score + " 分",
-                 p.score >= 1200 ? "warn" : p.key === "mem" ? "blue" : p.key === "disk" ? "ok" : "")
-        ).join("") + `<div style="margin-top:10px;border-top:1px solid var(--line-soft);padding-top:8px">
-          ${d.sub.map(s => barRow("　" + s.name, s.score / Math.max(max, 1) * 100, s.score + " 分", "")).join("")}
-        </div>`;
-        st.innerHTML = tag("完成", "ok");
-
-        $("#rawCard").style.display = "";
-        $("#rawBox").innerHTML = table(
-          [{ t: "项目", name: true }, { t: "实测值", num: true }, { t: "得分", num: true }],
-          [["处理器 单核", fmtNum(d.raw.cpu_single) + " ops/s", d.sub[0].score],
-           ["处理器 多核", fmtNum(d.raw.cpu_multi) + " ops/s", d.sub[1].score],
-           ["内存带宽", fmtNum(d.raw.mem) + " MB/s", d.parts[1].score],
-           ["磁盘顺序写", fmtNum(d.raw.disk_write) + " MB/s", "—"],
-           ["磁盘顺序读", fmtNum(d.raw.disk_read) + " MB/s", d.parts[2].score],
-           ["合计", "", d.total]]
-        );
+        rep.innerHTML = `<div class="card report"><div class="card-body">
+          <div class="row" style="gap:20px;align-items:flex-start">
+            ${ring(d.total, tone(d.level), 112)}
+            <div style="min-width:0;flex:1">
+              <div class="rt" style="color:${tone(d.level)}">${esc(d.grade)} · ${d.total} 分</div>
+              <div class="rs">${esc(d.desc || benchVerdict(d))}</div>
+              <div class="mono" style="font-size:10.5px;color:var(--fg-faint);margin-top:6px">
+                用时 ${snap.elapsed}s · 单核 ${fmtNum(d.raw.cpu_single)} / 多核 ${fmtNum(d.raw.cpu_multi)} ops/s</div>
+            </div>
+          </div>
+          <div class="grid g4" style="gap:10px;margin-top:14px">
+            ${stat("单核", fmtNum(d.raw.cpu_single), "ops/s", "单线程整数")}
+            ${stat("多核", fmtNum(d.raw.cpu_multi), "ops/s", "全核并行")}
+            ${stat("内存带宽", fmtNum(d.raw.mem), "MB/s", "顺序遍历")}
+            ${stat("磁盘顺序", fmtNum(Math.round((d.raw.disk_write + d.raw.disk_read) / 2)),
+                   "MB/s", "读 + 写平均")}
+          </div>
+          <div style="margin-top:14px;padding-top:12px;border-top:1px solid var(--line-soft)">
+            ${d.parts.map(p => barRow(p.name, p.score / max * 100, p.score + " 分",
+                p.score >= 1200 ? "ok" : p.score >= 800 ? "" : "warn")).join("")}
+          </div>
+          <div class="adv" style="margin-top:12px">
+            <div class="card-title" style="margin-bottom:6px">原始数值</div>
+            ${table([{ t: "项目", name: true }, { t: "实测值", num: true }, { t: "得分", num: true }],
+              [["处理器 单核", fmtNum(d.raw.cpu_single) + " ops/s", d.sub[0].score],
+               ["处理器 多核", fmtNum(d.raw.cpu_multi) + " ops/s", d.sub[1].score],
+               ["内存带宽", fmtNum(d.raw.mem) + " MB/s", d.parts[1].score],
+               ["磁盘顺序写", fmtNum(d.raw.disk_write) + " MB/s", "—"],
+               ["磁盘顺序读", fmtNum(d.raw.disk_read) + " MB/s", d.parts[2].score],
+               ["合计", "", d.total]])}
+          </div>
+        </div></div>`;
       }
     } catch (err) {
-      body.innerHTML = note("跑分失败：" + esc(err.message), "bad");
+      setState(tag("失败", "bad"));
+      logAdd("benchLog", "跑分失败：" + err.message, "err");
+      rep.innerHTML = `<div class="card"><div class="card-body">${note("跑分失败：" + esc(err.message), "bad")}</div></div>`;
     }
     btn.disabled = false;
     btn.textContent = "重新跑分";
+    stop.style.display = "none";
+    stop.disabled = false;
   };
 }
 
 /* ============================================================
    页面：压力测试
+   操作区按 处理器 / 内存 / 磁盘 / 显卡 分开，各自一个按钮
    ============================================================ */
+let stressTimer = 0;
+
 async function pageStress(main) {
   const cpu = await api("/api/cpu");
   const threads = cpu.threads || 1;
+  const workers = Math.min(32, threads);
+
   main.innerHTML = `
     <div class="page-head">
       <div><h1 class="page-title">压力测试</h1>
-        <p class="page-desc">让全部 ${threads} 个线程满载，同时记录温度与使用率，用于验证散热与供电</p></div>
-      <div class="actions">
-        <div class="seg" id="durSeg">
-          <button data-s="15">15 秒</button>
-          <button data-s="30" class="on">30 秒</button>
-          <button data-s="60">60 秒</button>
-          <button data-s="180">3 分钟</button>
-        </div>
-        <button class="btn primary" id="btnRun">开始</button>
-      </div>
+        <p class="page-desc">让处理器满载并逐秒记录温度与占用，用来看散热和供电余量</p></div>
+      <div class="actions">${modeSeg()}</div>
     </div>
 
-    <div id="stressArea">
-      ${card("就绪", `<div style="font-size:12px;color:var(--fg-dim);line-height:1.9">
-        将启动 ${Math.min(32, threads)} 个满载进程，每秒钟采样一次处理器温度。
-        测试期间整机响应会变慢，服务器上请在业务低峰执行。</div>`, { tight: true })}
-    </div>
+    <div id="stressBusy"></div>
+
+    <section class="sec">
+      ${secHead(1, "实时状态", "只读 · 每秒刷新", `<span class="ro-tag">只读</span>`)}
+      <div class="live-strip" id="stressLive"></div>
+    </section>
+
+    <section class="sec">
+      ${secHead(2, "测试操作", "按部件分开，各自一个按钮")}
+      <div class="op-grid">
+        <div class="op-card main">
+          <h4>处理器 <span class="tag cyan">加压</span></h4>
+          <p>启动 ${workers} 个满载进程，期间整机响应会变慢；服务器请在业务低峰跑。</p>
+          <div class="ops-grp">
+            <span class="ops-k">时长</span>
+            <div class="seg" id="durSeg">
+              <button data-s="15">15s</button>
+              <button data-s="30" class="on">30s</button>
+              <button data-s="60">60s</button>
+              <button data-s="180">3min</button>
+            </div>
+          </div>
+          <div class="foot">
+            <button class="btn primary" id="btnRun">开始满载</button>
+            <button class="btn danger" id="btnStop" style="display:none">停止</button>
+            <span class="dim" style="font-size:10.5px">${workers} 进程 · 每秒采样</span>
+          </div>
+          <div class="adv">
+            <div class="ops-grp">
+              <span class="ops-k">自定义时长</span>
+              <input class="inp" id="secInp" type="number" min="5" max="600" step="5" value="30">
+              <span class="dim" style="font-size:10.5px">秒</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="op-card">
+          <h4>内存</h4>
+          <p>顺序带宽实测，看这块内存实际能跑多少。</p>
+          <div class="big" id="memVal">—</div>
+          <div class="foot"><button class="btn" id="btnMem">测内存带宽</button></div>
+        </div>
+
+        <div class="op-card">
+          <h4>磁盘</h4>
+          <p>顺序读写 + 4K 随机要选盘选大小，在磁盘页逐块测。</p>
+          <div class="foot"><button class="btn" data-gopage="storage">去磁盘页</button></div>
+        </div>
+
+        <div class="op-card">
+          <h4>显卡</h4>
+          <p>gpu-burn 要驱动就绪，按显卡页的「一键就绪」三步走。</p>
+          <div class="foot"><button class="btn" data-gopage="gpu">去显卡页</button></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="sec" id="stressChartSec" style="display:none">
+      ${secHead(3, "实时曲线", "只留温度和占用两条",
+                `<label class="dim" style="font-size:10.5px;cursor:pointer">
+                  <input type="checkbox" id="chartAuto" checked> 跟随</label>`)}
+      <div class="card">
+        <div class="card-head"><span class="card-title">满载过程</span>
+          <span class="right" style="font-size:10.5px;color:var(--fg-mute)" id="chartLegend"></span></div>
+        <div class="card-body" id="stressChart"></div>
+      </div>
+    </section>
+
+    <section class="sec" id="stressResultSec" style="display:none">
+      ${secHead(4, "结果报告", "跑完才出现，和日志分开")}
+      <div id="stressResult"></div>
+    </section>
+
+    <section class="sec" id="stressLogSec" style="display:none">
+      ${secHead(5, "运行日志", "自动滚动 · 出错标红", logTools("stressLog"))}
+      ${logCard("stressLog", "", "开始后逐条记录采样与状态", { bare: true })}
+    </section>
   `;
+
+  bindMode(main);
+  mountLive("stressLive");
+  runningBanner("stressBusy", "stress");
 
   let dur = 30;
   $$("#durSeg button").forEach(b => {
     b.onclick = () => {
       dur = Number(b.dataset.s);
       $$("#durSeg button").forEach(x => x.classList.toggle("on", x === b));
+      const i2 = $("#secInp"); if (i2) i2.value = String(dur);
     };
   });
+  const inp = $("#secInp");
+  if (inp) inp.onchange = () => {
+    const v = Math.max(5, Math.min(600, Math.round(Number(inp.value) || 30)));
+    inp.value = String(v); dur = v;
+    $$("#durSeg button").forEach(x => x.classList.toggle("on", Number(x.dataset.s) === v));
+  };
 
-  $("#btnRun").onclick = async (e) => {
-    const btn = e.target;
+  /* ---- 曲线：每 30 秒一格，主面板只放数字，曲线单独一段 ---- */
+  const curve = [];
+  function drawCurve() {
+    const host = $("#stressChart");
+    if (!host) return;
+    if (!curve.length) { host.innerHTML = empty("还没有采样"); return; }
+    // 纵轴跟着数据走：温度 82→87 这种变化，固定 0–100 的轴会压成一条直线
+    const vals = [];
+    curve.forEach(p => { vals.push(p.temp || 0, p.cpu || 0); });
+    const lo = Math.min.apply(null, vals), hi = Math.max.apply(null, vals);
+    const yMin = Math.max(0, Math.floor((lo - 6) / 10) * 10);
+    let yMax = Math.min(100, Math.ceil((hi + 6) / 10) * 10);
+    if (yMax - yMin < 20) yMax = Math.min(100, yMin + 20);
+    host.innerHTML = sparkChart([
+      { data: curve.map(p => p.temp || 0), color: tone("warn"), fill: true },
+      { data: curve.map(p => p.cpu || 0), color: tone("cyan") },
+    ], { yMin: yMin, yMax: yMax, x0: "0s", xm: Math.round(curve.length / 2) + "s" });
+    const lg = $("#chartLegend");
+    if (lg) lg.innerHTML = `<span style="color:${tone("warn")}">■ 温度 °C</span>
+      &nbsp;&nbsp;<span style="color:${tone("cyan")}">■ 占用 %</span>
+      &nbsp;&nbsp;最近 ${curve.length}s`;
+  }
+  function startCurve() {
+    stopCurve();
+    stressTimer = setInterval(async () => {
+      try {
+        const d = await api("/api/live");
+        curve.push({ temp: d.temp == null ? 0 : d.temp, cpu: d.cpu == null ? 0 : d.cpu });
+        if (curve.length > 60) curve.shift();
+        if (!$("#chartAuto") || $("#chartAuto").checked) { drawCurve(); }
+      } catch (e) { /* 忽略抖动 */ }
+    }, 1000);
+  }
+  function stopCurve() { if (stressTimer) { clearInterval(stressTimer); stressTimer = 0; } }
+
+  $("#btnRun").onclick = async () => {
+    const btn = $("#btnRun"), stop = $("#btnStop");
     btn.disabled = true;
-    btn.textContent = "进行中…";
-    const area = $("#stressArea");
-    area.innerHTML = card("满载中", loading("正在启动…"));
+    btn.textContent = "满载中…";
+    stop.style.display = "";
+    stop.disabled = false;
+    $("#stressChartSec").style.display = "";
+    $("#stressResultSec").style.display = "none";
+    $("#stressLogSec").style.display = "";
+    curve.length = 0;
+    drawCurve();
+    startCurve();
+    logAdd("stressLog", "开始满载：时长 " + dur + " 秒，" + workers + " 个进程");
+
     try {
       const r = await fetch("/api/job/stress", { method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ seconds: dur }) });
       const j = (await r.json()).job;
-      const snap = await pollJob(j.id, s => {
-        area.innerHTML = card("满载中", `
-          <div class="row" style="margin-bottom:10px">${bar(s.progress * 100, "warn")}
-            <span class="mono" style="font-size:11px;color:var(--fg-mute);flex:0 0 210px">
-            ${esc(s.message || "")}</span></div>
-          <div style="font-size:11px;color:var(--fg-faint)">持续 ${dur} 秒，温度每秒采样</div>`,
-          { right: `<button class="btn danger" id="btnStop">停止</button>` });
-        const st = $("#btnStop");
-        if (st) st.onclick = () => fetch("/api/job/cancel", { method: "POST",
+      stop.onclick = () => {
+        fetch("/api/job/cancel", { method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ id: j.id }) });
+        logAdd("stressLog", "已请求停止", "warn");
+        stop.disabled = true;
+      };
+      let lastMsg = "";
+      const snap = await pollJob(j.id, s => {
+        if (s.message && s.message !== lastMsg) {
+          lastMsg = s.message;
+          logAdd("stressLog", s.message);
+        }
       });
+      stopCurve();
 
       if (snap.state !== "done") {
-        area.innerHTML = card("已中断", note("测试被取消。", "warn"));
+        logAdd("stressLog", "压测中断：" + (snap.error || "已取消"), "warn");
+        $("#stressResultSec").style.display = "";
+        $("#stressResult").innerHTML = `<div class="card"><div class="card-body">
+          ${note("这次没有跑完：" + esc(snap.error || "已取消") + "。", "warn")}</div></div>`;
       } else {
         const d = snap.result;
-        const samples = d.samples || [];
-        const mx = Math.max(...samples.map(s => s.temp || 0), 1);
-        area.innerHTML = `
-          <div class="grid g4 mb12">
-            ${stat("满载时长", d.seconds, "秒", `${d.workers} 进程`)}
+        logAdd("stressLog", "完成：峰值 " + (d.temp_max ? d.temp_max.toFixed(0) : "—") + "°C，"
+          + "均值 " + (d.temp_avg || "—") + "°C，占用均值 " + (d.usage_avg || "—") + "%");
+        $("#stressResultSec").style.display = "";
+        const tmax = d.temp_max || 0;
+        const hot = tmax >= 85;
+        $("#stressResult").innerHTML = `<div class="card report"><div class="card-body">
+          <div class="grid g4" style="gap:10px">
+            ${stat("满载时长", d.seconds, "秒", d.workers + " 进程")}
             ${stat("最高温度", d.temp_max ? d.temp_max.toFixed(0) : "—", d.temp_max ? "°C" : "",
                    "峰值", d.temp_max ? tone(tempKind(d.temp_max)) : "")}
             ${stat("平均温度", d.temp_avg || "—", d.temp_avg ? "°C" : "", "全程均值")}
             ${stat("平均使用率", d.usage_avg || "—", "%", "全部线程")}
           </div>
-          ${card("温度曲线", `<div class="row" style="align-items:flex-end;gap:3px;height:120px">
-            ${samples.map(s => `<div title="${s.t}s · ${s.temp || "—"}°C" style="flex:1;
-              height:${s.temp ? Math.max(4, s.temp / mx * 100) : 2}%;
-              background:linear-gradient(180deg,${tone(tempKind(s.temp || 0))},#1b2431);
-              border-radius:2px 2px 0 0"></div>`).join("")}</div>
-            <div class="row" style="justify-content:space-between;margin-top:6px;
-              font-size:10px;color:var(--fg-faint);font-family:var(--mono)">
-              <span>0s</span><span>峰值 ${mx.toFixed(0)}°C</span><span>${d.seconds}s</span></div>`)}
-          ${d.temp_max && d.temp_max >= 90
-            ? note(`满载温度达到 ${d.temp_max.toFixed(0)}°C，散热余量不足，长期高负载可能降频。`, "bad")
-            : note("满载温度在安全范围内。", "")}
-        `;
+          <div style="margin-top:12px">${hot
+            ? note(`满载温度到 ${tmax.toFixed(0)}°C，已经踩到 85°C 这条过热线上，散热余量不足，长期高负载会降频。`, "bad")
+            : note(`满载温度 ${tmax ? tmax.toFixed(0) + "°C" : "—"}，离 85°C 过热线还有 ${tmax ? (85 - tmax).toFixed(0) + "°C" : "—"}。`, "")}</div>
+        </div></div>`;
       }
     } catch (err) {
-      area.innerHTML = card("失败", note(esc(err.message), "bad"));
+      stopCurve();
+      logAdd("stressLog", "压测失败：" + err.message, "err");
+      $("#stressResultSec").style.display = "";
+      $("#stressResult").innerHTML = `<div class="card"><div class="card-body">
+        ${note("压测失败：" + esc(err.message), "bad")}</div></div>`;
     }
     btn.disabled = false;
-    btn.textContent = "重新测试";
+    btn.textContent = "再跑一次";
+    stop.style.display = "none";
+  };
+
+  $("#btnMem").onclick = async () => {
+    const b = $("#btnMem"), v = $("#memVal");
+    b.disabled = true; b.textContent = "测试中…";
+    v.textContent = "…";
+    try {
+      const r = await fetch("/api/job/mem", { method: "POST",
+        headers: { "Content-Type": "application/json" }, body: "{}" });
+      const j = (await r.json()).job;
+      const snap = await pollJob(j.id);
+      if (snap.state === "done") {
+        v.innerHTML = `${fmtNum(snap.result.mb_s)} <small style="font-size:11px;color:var(--fg-mute)">MB/s</small>`;
+        logAdd("stressLog", "内存带宽 " + fmtNum(snap.result.mb_s) + " MB/s");
+      } else {
+        v.textContent = "—";
+        logAdd("stressLog", "内存带宽测试中断：" + (snap.error || "已取消"), "warn");
+      }
+    } catch (e) {
+      v.textContent = "—";
+      logAdd("stressLog", "内存带宽测试失败：" + e.message, "err");
+    }
+    b.disabled = false; b.textContent = "重测内存带宽";
   };
 }
 
@@ -2570,12 +3053,20 @@ const PAGES = {
 async function render(force) {
   const main = $("#content");
   const fn = PAGES[S.page] || PAGES.overview;
+  // 换页先掐掉上一页的实时轮询，免得越积越多；深度模式由页面自己重新标
+  stopPageTimers();
+  main.classList.remove("deep");
   try {
     await fn(main, force);
   } catch (e) {
     main.innerHTML = `<div class="page-head"><div><h1>出错了</h1></div></div>
       ${note(esc(e.message || String(e)), "bad")}`;
   }
+}
+
+function stopPageTimers() {
+  stopLive();
+  if (stressTimer) { clearInterval(stressTimer); stressTimer = 0; }
 }
 
 // 主题切换：色点按钮 + localStorage 记住选择
