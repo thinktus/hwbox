@@ -601,13 +601,27 @@ async function pageOverview(main, force) {
   const diskTotal = disks.reduce((a, d) => a + (d.size || 0), 0);
   const hs = o.health.items || [];
   const hl = o.health.level;
+  // 品牌：整机厂 + 整机型号。组装机的 DMI 常是占位符，collect 那边已经用
+  // 主板型号顶上了，这里只负责别渲染出空壳
+  const bd = sys.board || {};
+  const brandVendor = String(bd.vendor || "").trim();
+  const brandModel = String(bd.product || "").trim();
+  const brand = brandModel || brandVendor || "机型未知";
 
   main.innerHTML = `
     <div class="page-head">
-      <div><h1 class="page-title">系统概览</h1>
+      <div><h1 class="page-title">系统概览<span class="brand" title="${
+          esc(brandVendor ? "厂商 " + brandVendor : "未读到厂商信息")}">${
+          brandVendor ? `<i>${esc(brandVendor)}</i>` : ""}${esc(brand)}</span></h1>
         <p class="page-desc">${esc(sys.hostname)} · ${esc(sys.os)} · 内核 ${esc(sys.kernel)}</p></div>
       <div class="actions"><button class="btn" id="btnRefresh">重新检测</button></div>
     </div>
+
+    <section class="sec">
+      ${secHead(1, "实时状态", "只读 · 每秒刷新",
+                `<span class="ro-tag"><i class="live-dot"></i>1 s</span>`)}
+      <div class="live-strip" id="ovLive"></div>
+    </section>
 
     <div class="grid g4 mb12">
       ${stat("处理器", esc(cpuTitle.length > 34 ? cpuTitle.slice(0, 34) + "…" : cpuTitle), "",
@@ -704,6 +718,7 @@ async function pageOverview(main, force) {
       <a href="#suite">综合测试</a>页。`, "")}
   `;
   $("#btnRefresh").onclick = () => render(true);
+  mountLive("ovLive");
 }
 
 /* ============================================================

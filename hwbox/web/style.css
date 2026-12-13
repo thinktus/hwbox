@@ -272,6 +272,18 @@ html, body {
 }
 .page-head .actions { margin-left: auto; display: flex; gap: 8px; }
 
+/* 概览页头里的整机品牌：厂商用小字母打头，型号用正文色，别抢标题 */
+.brand {
+  display: inline-flex; align-items: center; gap: 6px; vertical-align: 4px;
+  margin-left: 10px; padding: 3px 8px;
+  border: 1px solid var(--line); border-radius: 5px; background: var(--panel-2);
+  font: 600 11px/1.35 var(--sans); color: var(--fg-dim); letter-spacing: .02em;
+}
+.brand i {
+  font-style: normal; font: 700 9px/1 var(--mono);
+  letter-spacing: .12em; text-transform: uppercase; color: var(--fg-faint);
+}
+
 /* ============ 卡片 ============ */
 .grid { display: grid; gap: 12px; }
 /* 左右两栏高度差很大时（磁盘列表 vs SMART 详情），别把矮的那张卡片拉满整行 */
@@ -975,6 +987,13 @@ pre.report {
   font: 700 9.5px var(--mono); letter-spacing: .1em; color: var(--fg-faint);
   border: 1px solid var(--line); border-radius: 4px; padding: 1px 6px;
 }
+/* 每秒刷新：呼吸圆点，比写「实时」更直观 */
+.live-dot {
+  display: inline-block; width: 5px; height: 5px; border-radius: 50%;
+  background: var(--ok); margin-right: 4px; vertical-align: 1px;
+  animation: livepulse 1s ease-in-out infinite;
+}
+@keyframes livepulse { 0%, 100% { opacity: 1; } 50% { opacity: .2; } }
 
 /* ---------- 只读状态条：6 个数字块 ---------- */
 .live-strip { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 10px; }
