@@ -848,13 +848,13 @@ async function pageMemory(main, force) {
           <div class="mono" style="font-size:26px;font-weight:700;color:var(--cyan)">
             ${m.bandwidth || "—"}</div>
           <div style="font-size:10.5px;color:var(--fg-faint);letter-spacing:.1em;margin-top:4px">
-            MB/s 顺序读写</div>
+            MB/s 拷贝带宽（读 + 写）</div>
         </div>
         <div style="text-align:center">
           <button class="btn primary" id="btnMemBench">运行内存带宽测试</button>
         </div>
         <div id="memBenchMsg" style="font-size:11px;color:var(--fg-mute);margin-top:9px;text-align:center">
-          约 1 秒，只读遍历内存，不影响系统</div>`, { cls: "fill" })}
+          约 1 秒，只搬两块临时内存，不碰系统数据</div>`, { cls: "fill" })}
     </div>
 
     ${card(slotTotal ? `内存条明细（${slotUsed}/${slotTotal} 槽）` : "内存条明细",
@@ -1754,7 +1754,7 @@ async function pageBench(main) {
         ${card("评分口径", `<div class="kv-rows">
           ${[["处理器", "单核 60% + 多核 40%，再按基准归一"],
              ["总评", "处理器 50% + 内存 25% + 磁盘 25%"],
-             ["归一基准", "单核 16M 次/秒、多核 240M 次/秒、内存 12 GB/s、磁盘 2 GB/s"],
+             ["归一基准", "单核 16M 次/秒、多核 240M 次/秒、内存 48 GB/s（拷贝，读写合计）、磁盘 2 GB/s"],
              ["磁盘项", "顺序读写平均，测的是目标目录所在的文件系统"]].map(([k, v]) =>
             `<div class="kv-row"><span class="k">${k}</span><span class="v">${esc(v)}</span></div>`).join("")}
         </div>`)}
@@ -1851,7 +1851,7 @@ async function pageBench(main) {
           <div class="grid g4" style="gap:10px;margin-top:14px">
             ${stat("单核", fmtNum(d.raw.cpu_single), "ops/s", "单线程整数")}
             ${stat("多核", fmtNum(d.raw.cpu_multi), "ops/s", "全核并行")}
-            ${stat("内存带宽", fmtNum(d.raw.mem), "MB/s", "顺序遍历")}
+            ${stat("内存带宽", fmtNum(d.raw.mem), "MB/s", "64MB 拷贝 · 读+写")}
             ${stat("磁盘顺序", fmtNum(Math.round((d.raw.disk_write + d.raw.disk_read) / 2)),
                    "MB/s", "读 + 写平均")}
           </div>

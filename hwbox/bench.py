@@ -10,10 +10,14 @@ import time
 from . import util as U
 from .util import IS_LINUX
 
-# 归一化基准（服务器级硬件约为 1000 分）
+# 归一化基准（高性能桌面 / 入门服务器约为 1000 分）
 REF_CPU_SINGLE = 16_000_000.0    # 次/秒
 REF_CPU_MULTI = 240_000_000.0    # 次/秒（16 核量级）
-REF_MEM = 12_000.0               # MB/s
+# 内存口径是「整块拷贝的读+写合计」。旧值 12 GB/s 是按错误的测量方式
+# 定的（只搬 1/64 字节却按全量记账），换算过来实际要求 36 GB/s 才算
+# 1000 分。48 GB/s 对应 DDR5-5600 双通道（理论 89.6 GB/s，memcpy
+# 实测约 45~50 GB/s），DDR4-3200 双通道落在 400~500 分。
+REF_MEM = 48_000.0               # MB/s
 REF_DISK_SEQ = 2_000.0           # MB/s（NVMe 量级）
 REF_DISK_RND = 120_000.0         # IOPS（4K 随机）
 
@@ -104,35 +108,74 @@ def cpu_multi(seconds=1.5, workers=None, cancel=None):
 # ============================================================
 #  内存带宽
 # ============================================================
-def mem_bandwidth(seconds=0.8):
-    """顺序读写带宽（MB/s）。"""
-    size = 48 * 1024 * 1024
+def _block_copy():
+    """返回 (copy, 说明)。copy(dst, src, n) 按字节整块搬；ctypes 不可用时给 None。"""
     try:
-        buf = bytearray(size)
-    except MemoryError:
-        size = 8 * 1024 * 1024
-        buf = bytearray(size)
-    stride = 64  # 缓存行
-    mv = memoryview(buf)
-    best = 0.0
-    rounds = 0
+        import ctypes
+        # 先确认能用：拿一块小内存试搬一次
+        a = bytearray(b"\x01" * 16)
+        b = bytearray(16)
+        pa = ctypes.addressof((ctypes.c_char * 16).from_buffer(a))
+        pb = ctypes.addressof((ctypes.c_char * 16).from_buffer(b))
+        ctypes.memmove(pb, pa, 16)
+        if bytes(b) != bytes(a):
+            return None, "memoryview 切片"
+        return ctypes.memmove, "ctypes.memmove"
+    except Exception:
+        return None, "memoryview 切片"
+
+
+def mem_bandwidth(seconds=0.8):
+    """顺序拷贝带宽（MB/s，读 + 写合计）。
+
+    早先的实现是沿 64 字节步长一个字节一个字节地赋值，再抽样回读：
+    那测的是 Python 循环开销（每次 20~30 ns），而且实际只写了 1/64
+    的字节却按全量记账，结果必然虚低（同一台机器测出 5.6 GB/s，
+    而真实 memmove 是 23 GB/s）。改成整块 memcpy 两个 64MB 缓冲区，
+    缓冲区远大于 L3，跳过缓存直接压内存，读、写都按全量计。
+    """
+    copy, how = _block_copy()
+    size = 0
+    src = dst = None
+    for mb in (64, 32, 16, 8, 4):
+        try:
+            size = mb * 1024 * 1024
+            src = bytearray(size)
+            dst = bytearray(size)
+            break
+        except MemoryError:
+            size = 0
+            src = dst = None
+            continue
+    if not size:
+        return 0.0, {"size_mb": 0, "rounds": 0, "mode": "内存不足"}
+    # 先把页全部落地，免得头几轮把缺页开销算成带宽
+    for i in range(0, size, 4096):
+        src[i] = i & 0xFF
+    if copy is not None:
+        import ctypes
+        pa = ctypes.addressof((ctypes.c_char * size).from_buffer(src))
+        pb = ctypes.addressof((ctypes.c_char * size).from_buffer(dst))
+        call = lambda: copy(pb, pa, size)
+    else:
+        mv_src, mv_dst = memoryview(src), memoryview(dst)
+        call = lambda: mv_dst.__setitem__(slice(None), mv_src)
+    rates = []
     t_end = time.perf_counter() + seconds
     while time.perf_counter() < t_end:
         t0 = time.perf_counter()
-        for i in range(0, size, stride):
-            mv[i] = (i & 0xFF)
-        # 回读
-        total = 0
-        for i in range(0, size, stride * 8):
-            total += mv[i]
+        call()
         dt = time.perf_counter() - t0
-        rounds += 1
-        if dt > 0:
-            rate = (size * 2) / (1024.0 * 1024.0) / dt
-            best = max(best, rate)
-    del mv
-    del buf
-    return best, {"size_mb": size // (1024 * 1024), "rounds": rounds}
+        if dt > 1e-6:
+            rates.append((size * 2) / (1024.0 * 1024.0) / dt)
+    if not rates:
+        return 0.0, {"size_mb": size // (1024 * 1024), "rounds": 0, "mode": how}
+    rates.sort()
+    n = len(rates)
+    # 取中位数：单轮会被调度抖动抬高，取最大等于挑运气最好的一次
+    med = rates[n // 2] if n % 2 else (rates[n // 2 - 1] + rates[n // 2]) / 2.0
+    return med, {"size_mb": size // (1024 * 1024), "rounds": n,
+                 "mode": how, "peak": round(rates[-1])}
 
 
 # ============================================================

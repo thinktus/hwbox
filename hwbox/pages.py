@@ -649,7 +649,7 @@ def bench_page(w, task=None):
         L.append(paint(" 按 Enter 开始测试", T.head))
         L.append("")
         L += _para("参考：本工具以服务器级硬件为 1000 分基准", w, T.dim)
-        for _l in U.wrap(" 　　　Xeon Silver 4314 / DDR4-3200 / NVMe 大致落在 900～1200",
+        for _l in U.wrap(" 　　　Xeon Silver 4314 / DDR4-3200 / NVMe 大致落在 800～1000",
                          w - 1):
             L.append(paint(_l, T.dim))
         return L

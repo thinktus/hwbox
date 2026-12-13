@@ -1034,7 +1034,7 @@ def job_speed(node, size_mb=200):
 def job_mem(seconds=1.0):
     """只测内存带宽，供内存页单独调用。"""
     def fn(job):
-        job.set(0.15, "遍历内存…")
+        job.set(0.15, "整块拷贝…")
         mb, info = B.mem_bandwidth(seconds)
         job.set(1.0, "完成")
         return {"mb_s": round(mb), "score": B.score_mem(mb), "info": info}

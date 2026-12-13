@@ -690,7 +690,7 @@ class App(object):
                 cs = B.score_cpu(single, multi)
                 ms = B.score_mem(mb)
                 ds = B.score_disk(dres.get("write", 0), dres.get("read", 0))
-                total = round(cs["cpu"] * 0.55 + ms * 0.25 + ds * 0.20)
+                total = round(cs["cpu"] * 0.5 + ms * 0.25 + ds * 0.25)
                 grade, desc, color = B.grade(total)
                 self.task["result"] = {
                     "single": single, "multi": multi, "multi_info": info,
