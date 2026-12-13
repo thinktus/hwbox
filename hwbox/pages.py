@@ -142,7 +142,8 @@ def overview(w):
 
     L += _gap()
     L.append(paint(" 提示：按 ↑↓ 切换条目，r 刷新，q 退出", T.dim))
-    L += related_tools("overview", w)
+    L += _para("外部工具跟着部件走：处理器 / 内存 / 磁盘 / 显卡 / 网络各页末尾就是该部件的工具，"
+               "整套基准与系统级剖析在「综合测试」页。", w, T.dim)
     return L
 
 
@@ -619,6 +620,8 @@ def sensor(w):
         L.append(paint("  …另有 %d 项未显示" % (len(lst) - 26), T.dim))
     L += _gap()
     L += _para("温度 ≥65°C 标黄，≥80°C 标红；风扇为 0 视为停转", w, T.dim)
+    L += _para("温度 / 占用监控工具（sensors、btop、nvtop、i7z）在「综合测试」页，"
+               "显卡侧的在「显卡」页。", w, T.dim)
     return L
 
 
@@ -770,17 +773,10 @@ def report_page(w):
 
 
 # ============================================================
-#  硬件各页内嵌的「相关压测工具」
+#  硬件各页内嵌的「专业工具」
 # ============================================================
-# 分类 → 检测页的映射，前端 app.js 里也有一份对应的
-RELATED_CATS = {
-    "overview": ["sys"],
-    "cpu": ["cpu"],
-    "memory": ["mem"],
-    "disk": ["disk"],
-    "gpu": ["gpu_drv", "gpu_nv", "gpu_amd", "gpu_intel", "gpu_gen"],
-    "net": ["net"],
-}
+#  分类 → 检测页的映射在 tools.PAGE_CATS 里（唯一真源），
+#  网页版前端拿 /api/tools 返回的 page 字段分组，跟这里同源。
 
 _RELATED_CACHE = {"ts": 0.0, "lst": None}
 
@@ -806,10 +802,10 @@ def invalidate_related_cache():
 def related_tools(page_key, w):
     """把某检测页对应的外部工具列成一段，追加到该页正文末尾。
 
-    图形界面里这些条目能直接装/跑；终端里给出状态 + 风险 + 运行命令，
-    提示用户去图形版点按钮，或用「外部工具」页的操作模式。
+    「外部工具」不再是一页大索引：处理器工具跟着处理器页、显卡工具跟着显卡页，
+    看硬件的时候顺手就能装、能跑。图形界面里每行有按钮；终端里按 t 在本页操作。
     """
-    cats = RELATED_CATS.get(page_key)
+    cats = TL.cats_of_page(page_key)
     if not cats:
         return []
     lst = _related_detect()
@@ -817,7 +813,7 @@ def related_tools(page_key, w):
     if not items:
         return []
     have = sum(1 for x in items if x["installed"])
-    L = ["", section("相关压测工具（%d/%d 已装）" % (have, len(items)), w)]
+    L = ["", section("外部工具（%d/%d 已装）" % (have, len(items)), w)]
     rows = []
     for it in items:
         mk, mc = ("√", T.ok) if it["installed"] else ("·", T.mute)
@@ -829,60 +825,82 @@ def related_tools(page_key, w):
         ])
     L += table([Col("", "c", 1), Col("工具", "l", 18),
                 Col("用途", "l", 12, flex=True), Col("风险", "r", 6)], rows, w)
-    L += _para("装/跑：图形版在同页点按钮（加压类点两次确认）；终端按 → 到「外部工具」页 Enter 操作。",
+    cmd, pkgs = TL.bulk_cmd(items)
+    if cmd:
+        L += _para("一次装完本页源里可得的 %d 个包：" % len(pkgs), w, T.dim)
+        for ln in U.wrap_mixed(cmd, max(10, w - 3)):
+            L.append(paint("   " + ln, T.head))
+    L += _para("按 t 在本页装 / 跑（↑↓ 选条目，Enter 执行）；综合类工具见「综合测试」页。",
                w, T.dim)
     return L
 
 
 # ============================================================
-#  外部工具
+#  综合测试（分不到具体部件的工具）
 # ============================================================
-def tools_page(w):
-    """专业工具索引：已装什么、缺的怎么装、跑之前要知道什么。"""
+def suite_page(w):
+    """综合测试：整套基准、综合压测、系统级剖析。
+
+    处理器 / 内存 / 磁盘 / 显卡 / 网络各自的专业工具已经跟着部件分到那些页了，
+    这里只留「一台机器整体跑一遍」的那批，以及系统级观察 / 剖析工具。
+    """
     lst, s = TL.detect()
+    cats = TL.cats_of_page("suite")
+    items = [x for x in lst if x["cat"] in cats]
+    have = sum(1 for x in items if x["installed"])
     L = []
-    L += [section("外部工具", w, T.title)]
-    L += _para("hwbox 自己做采集与自测，专业工具在这里只做索引、不代跑——"
-               "加压类请避开业务高峰。其中可一键运行的，用 hwbox-gui 打开图形版点「运行」。",
-               w, T.dim)
+    L += [section("综合测试", w, T.title)]
+    L += _para("整套基准（UnixBench / Phoronix）与系统级压测、剖析放这里；"
+               "CPU、内存、磁盘、显卡、网络各自的专业工具已经跟着部件分到对应页，"
+               "在那一页就能装、能跑。", w, T.dim)
     L.append("")
 
-    head = " 已装 %d" % s["have"]
-    mid = " / %d 个" % s["total"]
-    tail = "    源里可装 %d 个    需自行下载 %d 个" % (s["apt_cover"], s["manual"])
+    head = " 已装 %d" % have
+    mid = " / %d 个" % len(items)
+    # 口径按本页算：全站数字放在这一页会让人以为这页还有三十个包没装
+    pkgable = [x for x in items if not x["installed"] and x["pkg_here"] and x["bulk"]]
+    manual_n = len([x for x in items
+                    if not x["installed"] and (not x["pkg_here"] or not x["bulk"])])
+    tail = "    源里可装 %d 个    需自行下载 %d 个" % (len(pkgable), manual_n)
     if U.dwidth(head + mid + tail) <= w:
-        L.append(paint(head, T.ok if s["have"] else T.mute) + paint(mid + tail, T.mute))
+        L.append(paint(head, T.ok if have else T.mute) + paint(mid + tail, T.mute))
     else:
-        L.append(paint(head, T.ok if s["have"] else T.mute) + paint(mid, T.mute))
-        L.append(paint("    源里可装 %d 个  需下载 %d 个" % (s["apt_cover"], s["manual"]),
-                       T.mute))
+        L.append(paint(head, T.ok if have else T.mute) + paint(mid, T.mute))
+        L.append(paint(mid + tail, T.mute))
     L += _para("包名按本机的包管理器给：%s" % s.get("pm_label", "未识别"), w, T.dim)
     L += _gap()
 
-    # 一条命令装完源里能装的（放在明细前面，这是最可操作的产出）
-    if s["bulk"]:
-        L += [section("一条命令装完源里可得的 %d 个包" % len(s["aptable"]), w)]
-        # 按空格折行：包装名不能被劈成两半（stress-ng 断成 stre / ss-ng 就没法粘了）
+    # 工具去哪了：一张小表，省得用户以为工具被删了
+    L += [section("工具按部件分到了各页", w)]
+    rows = []
+    for key, title, _c in TL.PAGE_CATS:
+        sub = [x for x in lst if x["cat"] in TL.cats_of_page(key)]
+        rows.append([title, "%d 个" % len(sub),
+                     "%d 已装" % sum(1 for x in sub if x["installed"])])
+    L += table([Col("页面"), Col("工具", "r", minw=8), Col("状态", "r", minw=9)],
+               rows, w)
+    L += _gap()
+
+    # 一条命令装完本页源里能装的
+    cmd, pkgs = TL.bulk_cmd(items)
+    if cmd:
+        L += [section("一条命令装完本页源里可得的 %d 个包" % len(pkgs), w)]
+        # 按空格折行：包名不能被劈成两半（stress-ng 断成 stre / ss-ng 就没法粘了）
         L += [paint(" " + ln, T.head)
-              for ln in U.wrap_mixed(s["bulk"], max(10, w - 1))]
-        if s["manual"]:
-            L.append("")
-            L += _para("另外 %d 个没进这条命令（源里没有、或得先配第三方源），地址见页面末尾"
-                       % s["manual"], w, T.dim)
+              for ln in U.wrap_mixed(cmd, max(10, w - 1))]
         L += _gap()
 
     for cat in TL.CATS:
-        items = [x for x in lst if x["cat"] == cat[0]]
-        if not items:
+        if cat[0] not in cats:
             continue
-        have = sum(1 for x in items if x["installed"])
-        L += [section("%s  %d/%d" % (cat[1], have, len(items)), w)]
+        sub = [x for x in items if x["cat"] == cat[0]]
+        if not sub:
+            continue
+        h = sum(1 for x in sub if x["installed"])
+        L += [section("%s  %d/%d" % (cat[1], h, len(sub)), w)]
         rows = []
-        for it in items:
-            if it["installed"]:
-                mk, mc = "√", T.ok
-            else:
-                mk, mc = "·", T.mute
+        for it in sub:
+            mk, mc = ("√", T.ok) if it["installed"] else ("·", T.mute)
             rows.append([
                 (mk, mc),
                 (U.dtrunc(it["name"], 18), T.val if it["installed"] else T.mute),
@@ -895,7 +913,7 @@ def tools_page(w):
         L += _gap()
 
     # 需自行下载的（含「这个系源里没有」的）
-    manual = [x for x in lst
+    manual = [x for x in items
               if not x["installed"] and (not x["pkg_here"] or not x["bulk"]) and x["url"]]
     if manual:
         L += [section("需自行下载 / 随 SDK 安装（%d）" % len(manual), w)]
@@ -923,13 +941,16 @@ def tools_page(w):
             L.append(paint(head, LEVEL_COLOR.get(lvl, T.mute)))
             L += _para(desc, w, T.mute, indent="          ")
     L += _gap()
+    L += _para("Enter 进入操作模式（↑↓ 选条目，Enter 执行）；各检测页按 t 直接操作本页工具。",
+               w, T.dim)
     L += _para("部件 → 工具对照：hwbox --map（Markdown 版 --map-md）", w, T.dim)
     return L
 
 
-def tools_action_page(w, acts, sel, task):
+def tools_action_page(w, acts, sel, task, scope=""):
     """外部工具的操作模式：↑↓ 选条目，Enter 执行，Esc/q 返回，输出实时滚在这里。"""
-    L = [section("外部工具 · 操作", w, T.title)]
+    title = ("%s · 外部工具" % scope) if scope else "综合测试 · 外部工具"
+    L = [section(title, w, T.title)]
     L += _para("↑↓ 选条目  Enter 执行  x 终止  Esc/q 返回。要 root 的会先问一次 "
                "sudo 密码；输出实时显示在下面，同时留一份 /tmp/hwbox-tool.log。", w, T.dim)
     L.append("")
@@ -941,7 +962,7 @@ def tools_action_page(w, acts, sel, task):
         L.append(paint(" " + (task.get("result") or "已结束"), T.ok))
         L.append("")
     if not acts:
-        L.append(paint(" 当前没有可操作的条目（都已装好，或只能手动下载）", T.mute))
+        L.append(paint(" 当前没有可操作的条目（都已装好，或本机缺编译前置 / 只能手动下载）", T.mute))
         return L
     rows = []
     for i, a in enumerate(acts):

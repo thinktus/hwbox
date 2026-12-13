@@ -503,8 +503,7 @@ const NAV = [
   { id: "bench", name: "综合跑分" },
   { id: "stress", name: "压力测试" },
   { id: "screen", name: "屏幕测试" },
-  { sec: "工具" },
-  { id: "tools", name: "外部工具" },
+  { id: "suite", name: "综合测试" },
   { sec: "输出" },
   { id: "report", name: "检测报告" },
 ];
@@ -695,9 +694,12 @@ async function pageOverview(main, force) {
         return [esc(nm), c.slot || nv.pci || "—",
                 nv.driver || "—", nv.mem ? nv.mem + " MB" : "—"];
       })) : empty("未检测到显示适配器"), { flush: true, style: "margin-top:12px" })}
+
+    ${note(`外部工具已经跟着部件走：<b>处理器 / 内存 / 磁盘 / 显卡 / 网络</b>各页的末尾就是
+      该部件的专业工具，看硬件的同时就能装、能跑；整套基准与系统级剖析在
+      <a href="#suite">综合测试</a>页。`, "")}
   `;
   $("#btnRefresh").onclick = () => render(true);
-  await renderRelatedTools(main, ["sys"], "系统与追踪 · 相关压测工具", force);
 }
 
 /* ============================================================
@@ -786,7 +788,7 @@ async function pageCpu(main, force) {
     ), { flush: true }) : ""}
   `;
   $("#btnRefresh").onclick = () => render(true);
-  await renderRelatedTools(main, ["cpu"], "处理器 · 相关压测工具", force);
+  await renderRelatedTools(main, "cpu", "处理器 · 外部工具", force);
 }
 
 /* ============================================================
@@ -898,7 +900,7 @@ async function pageMemory(main, force) {
       btn.disabled = false;
     }
   };
-  await renderRelatedTools(main, ["mem"], "内存 · 相关压测工具", force);
+  await renderRelatedTools(main, "memory", "内存 · 外部工具", force);
 }
 
 /* ============================================================
@@ -973,7 +975,7 @@ async function pageStorage(main, force) {
 
   $("#btnRefresh").onclick = () => render(true);
   showDisk(S.disk);
-  await renderRelatedTools(main, ["disk"], "磁盘 · 相关压测工具", force);
+  await renderRelatedTools(main, "disk", "磁盘 · 外部工具", force);
 }
 
 async function showDisk(node) {
@@ -1180,8 +1182,9 @@ async function pageGpu(main, force) {
   `;
   $("#btnRefresh").onclick = () => render(true);
   await renderGpuChain(main, force);
-  await renderRelatedTools(main,
-    ["gpu_nv", "gpu_amd", "gpu_intel", "gpu_gen"], "显卡 · 相关压测工具", force);
+  // 驱动 / CUDA / gpu-burn 在上面的「一键就绪」链里已经有了，这里不重复列
+  await renderRelatedTools(main, "gpu", "显卡 · 外部工具", force,
+    ["NVIDIA 驱动", "CUDA Toolkit", "gpu-burn"]);
 }
 
 /* 显卡页顶部：装驱动 → 重启 → 装 CUDA → 烤机 的一键链。
@@ -1306,9 +1309,11 @@ async function pageTemps(main, force) {
 
     ${note(`颜色：${tag("正常 <70°C", "ok")} ${tag("偏高 70–84°C", "warn")} ${
       tag("过高 ≥85°C", "bad")} · 压测时盯着这里看，配合「压力测试」页观察升温曲线。`, "")}
+
+    ${note(`温度 / 占用监控工具（sensors、btop、i7z）在<a href="#suite">综合测试</a>页，
+      显卡侧的（nvtop、amdgpu_top、intel_gpu_top）在<a href="#gpu">显卡</a>页。`, "")}
   `;
   $("#btnRefresh").onclick = () => render(true);
-  await renderRelatedTools(main, ["sys"], "温度 · 相关监控工具", force);
 }
 
 /* ============================================================
@@ -1408,7 +1413,7 @@ async function pageNet(main, force) {
     ), { flush: true, style: "margin-top:12px" }) : ""}
   `;
   $("#btnRefresh").onclick = () => render(true);
-  await renderRelatedTools(main, ["net"], "网络 · 相关压测工具", force);
+  await renderRelatedTools(main, "net", "网络 · 外部工具", force);
 }
 
 /* ============================================================
@@ -1643,10 +1648,9 @@ async function pageStress(main) {
 }
 
 /* ============================================================
-   页面：外部工具
-   ============================================================ */
-/* ============================================================
-   页面：外部工具（能装、能跑）
+   页面：综合测试（能装、能跑）
+   外部工具不再单开一页：处理器 / 内存 / 磁盘 / 显卡 / 网络的工具跟着部件走，
+   这一页只留整套基准与系统级压测、剖析。
    ============================================================ */
 let toolLog = "";             // 上一次任务的输出：重绘后还能接上，不会一装完就没日志
 let toolLogTitle = "";
@@ -1654,10 +1658,9 @@ let toolLogState = "";
 let jobId = "";
 
 /* ============================================================
-   硬件检测页里内嵌的「相关压测工具」
-   与外部工具页共用 /api/tools 和 /api/tools/{install,run}，
-   把某一类工具直接放到对应的 CPU / 内存 / 磁盘 / 显卡 / 网络页，
-   看硬件的同时就能装、能跑，不必再跳到外部工具页翻。
+   硬件检测页里内嵌的外部工具
+   与综合测试页共用 /api/tools 和 /api/tools/{install,run}；
+   按后端 api_tools 标的 page 字段分组，看硬件的同时就能装、能跑。
    ============================================================ */
 let relToolsCache = null;
 
@@ -1740,6 +1743,15 @@ function relRowHtml(it) {
       <i>${esc(it.what)}${it.note ? " · " + esc(it.note) : ""}</i></div>
     <div class="acts">${gone}${relRiskTag(it)}${toolActsFor(it)}</div>
   </div>`;
+}
+
+/* 一组工具 → 一条安装命令。借任一工具的 cmd 当模板（"sudo apt install -y fio"），
+   把包名换成整组的。这样不必知道本机是 apt 还是 dnf —— 后端已经算好了。 */
+function bulkCmdFor(list) {
+  const first = (list || [])[0];
+  if (!first || !first.cmd || !first.pkg_here) return "";
+  const pkgs = list.map(x => x.pkg_here).sort();
+  return first.cmd.replace(first.pkg_here, pkgs.join(" "));
 }
 
 function relConsoleHtml() {
@@ -1842,6 +1854,15 @@ function relBind(root) {
     const b = $("#jobCon");
     if (b) b.hidden = true;
   };
+  const bc = $("#relBulkCopy");
+  if (bc) bc.onclick = ev => { ev.stopPropagation(); relCopyText(bc.dataset.cmd, null); };
+  const br = $("#relBulkRun");
+  if (br) br.onclick = ev => {
+    ev.stopPropagation();
+    const names = (br.dataset.names || "").split(",").filter(Boolean);
+    if (!names.length) return;
+    relStartJob("/api/tools/install", { names: names }, "安装本页 " + names.length + " 个工具");
+  };
   $$(".tool-row", root).forEach(el => {
     el.onclick = ev => { if (ev.target.closest("button, a")) return; relCopyText(el.dataset.copy, el); };
   });
@@ -1871,14 +1892,26 @@ function relBind(root) {
   });
 }
 
-/* 把某几类工具做成一张卡片，追加到检测页 main 末尾。
-   cats 是 tools.py 里的分类 key，title 是卡片标题。 */
-async function renderRelatedTools(main, cats, title, force) {
+/* 把某个检测页的工具做成一张卡片，追加到该页 main 末尾。
+   pageKey 是 tools.py PAGE_CATS 里的页面 key（cpu / memory / disk / gpu / net），
+   分组由后端 api_tools 标的 page 字段决定，前端不另存一份映射。 */
+async function renderRelatedTools(main, pageKey, title, force, exclude) {
   let d;
   try { d = await relGetTools(force); } catch (e) { return; }
-  const tools = (d.tools || []).filter(x => cats.indexOf(x.cat) >= 0);
+  const tools = (d.tools || []).filter(x => x.page === pageKey
+    && !(exclude && exclude.indexOf(x.name) >= 0));
   if (!tools.length) return;
   const have = tools.filter(x => x.installed).length;
+  const installable = tools.filter(x => !x.installed && x.pkg_here && x.bulk);
+  const bulk = bulkCmdFor(installable);
+  const bulkBar = (installable.length > 1 && bulk) ? `
+        <div class="rel-bulk">
+          <span>本页 ${installable.length} 个包，一条命令装完</span>
+          <code>${esc(bulk)}</code>
+          <button class="btn xs ghost" id="relBulkCopy" data-cmd="${esc(bulk)}">复制</button>
+          <button class="btn xs primary" id="relBulkRun"
+                  data-names="${esc(installable.map(x => x.name).join(","))}">一键安装</button>
+        </div>` : "";
   const box = document.createElement("div");
   box.innerHTML = `
     <div class="card rel-tools">
@@ -1886,6 +1919,7 @@ async function renderRelatedTools(main, cats, title, force) {
         <span class="right"><span class="cnt${have ? " on" : ""}">${have}/${tools.length} 已装</span></span></div>
       <div class="card-body flush">
         <div class="rel-note">每行四个按钮：<b>复制</b>命令 / <b>安装</b> / <b>运行</b> / <b>官网</b>；灰掉的是暂时用不了，鼠标停上去看原因。左边「只读 / 加压」是风险标记，不是按钮。加压类运行要点两次确认。</div>
+        ${bulkBar}
         <div class="rel-rows">${tools.map(relRowHtml).join("")}</div>
       </div>
     </div>
@@ -2096,7 +2130,12 @@ async function pageScreen(main) {
   $$(".scr-mode").forEach(el => el.onclick = () => scrEnter(el.dataset.mode));
 }
 
-async function pageTools(main) {
+/* 工具归属的页面 key（后端口径：cpu / memory / disk / gpu / net / suite）
+   与前端路由 id 不完全同名 —— 磁盘页在网页里叫 storage。 */
+const PAGE_ROUTE = { cpu: "cpu", memory: "memory", disk: "storage",
+                     gpu: "gpu", net: "net", suite: "suite" };
+
+async function pageSuite(main) {
   let d = null;
 
   // 直接复用共享的按钮/行渲染，外部工具页和检测页保持一致
@@ -2180,19 +2219,19 @@ async function pageTools(main) {
     }
   }
 
-  function bind(s) {
+  function bind(s, names) {
     // 重绘后把键盘选中行找回来，不然后续按键没有落点
     const rows = toolsRows();
     if (rows.length) toolsSelect(toolSel, false);
     $("#btnRefresh").onclick = () => { toolLog = ""; draw(); };
     $("#btnInstallAll") && ($("#btnInstallAll").onclick = async () => {
-      const n = (s.aptable || []).length;
+      const n = names.length;
       if (!n) return;
       const ok = await ask("一键安装",
-        `会执行 ${s.pm} 安装 ${n} 个包，需要 root 权限（普通用户会弹一次授权框）。继续？`,
+        `会用 ${s.pm || "本机包管理器"} 装这 ${n} 个工具，需要 root 权限（普通用户会弹一次授权框）。继续？`,
         "开始安装");
       if (!ok) return;
-      startJob("/api/tools/install", {}, "安装源里可得的 " + n + " 个包");
+      startJob("/api/tools/install", { names: names }, "安装本页 " + n + " 个工具");
     });
     $("#jcHide").onclick = () => { liveStop(); toolLog = ""; $("#jobCon").hidden = true; };
     $("#jcStop").onclick = () => {
@@ -2238,28 +2277,41 @@ async function pageTools(main) {
 
   async function draw() {
     d = await api("/api/tools");
-    const s = d.summary || {}, cats = d.cats || [];
-    const tools = d.tools || [];
+    const s = d.summary || {};
+    const pages = d.pages || [];
+    const page = pages.find(p => p.key === "suite") || { cats: [] };
+    const tools = (d.tools || []).filter(x => x.page === "suite");
+    const cats = (d.cats || [])
+      .filter(c => (page.cats || []).indexOf(c.key) >= 0)
+      .map(c => Object.assign({}, c, { items: c.items.filter(x => x.page === "suite") }))
+      .filter(c => c.items.length);
+    const have = tools.filter(x => x.installed).length;
+    const total = tools.length;
+    const installable = tools.filter(x => !x.installed && x.pkg_here && x.bulk);
+    const manual = tools.filter(x => !x.installed && (!x.pkg_here || !x.bulk)).length;
     const canRun = tools.filter(x => x.installed && x.runnable).length;
+    const others = pages.filter(p => p.key !== "suite");
+
     main.innerHTML = `
     <div class="page-head">
-      <div><h1 class="page-title">外部工具</h1>
-        <p class="page-desc">${s.total || 0} 个工具，已装 ${s.have || 0} 个；能在界面里直接跑 ${canRun} 个，
-          其余给命令。部件 → 工具对照表：终端里 <code>hwbox --map</code></p></div>
+      <div><h1 class="page-title">综合测试</h1>
+        <p class="page-desc">整套基准（UnixBench / Phoronix）与系统级压测、剖析都在这页。
+          处理器、内存、磁盘、显卡、网络各自的专业工具已经跟着部件分到对应页 ——
+          在哪一页看硬件，就在哪一页装、跑。部件 → 工具对照：终端 <code>hwbox --map</code></p></div>
       <div class="actions">
         <button class="btn" id="btnRefresh">重新扫描</button>
-        ${(s.apt_cover && s.bulk) ? `<button class="btn primary" id="btnInstallAll">
-          一键装完可装的 ${s.apt_cover} 个</button>` : ""}
+        ${installable.length ? `<button class="btn primary" id="btnInstallAll">
+          一键装完本页 ${installable.length} 个</button>` : ""}
       </div>
     </div>
 
     ${!s.root ? note(
       s.can_install
         ? (s.elevate === "pkexec"
-          ? `当前是<b>普通用户</b>：装包和少数要 root 的工具（perf、i7z、storcli 等）会在点击时
+          ? `当前是<b>普通用户</b>：装包和少数要 root 的工具（perf、trace-cmd、ipmitool 等）会在点击时
              弹一次<b>系统授权框</b>，输密码即可，其余都能直接用。没看到弹窗就改用
              <code>sudo hwbox --gui</code> 启动。`
-          : `当前是<b>普通用户</b>：装包和少数要 root 的工具（perf、i7z、storcli 等）第一次点击时
+          : `当前是<b>普通用户</b>：装包和少数要 root 的工具（perf、trace-cmd、ipmitool 等）第一次点击时
              会弹一个<b>密码框</b>，输一次 sudo 密码，本次打开页面内都有效（不保存、刷新即失效）。
              其余工具不用 root，点了直接跑。`)
         : `当前是<b>普通用户</b>，且这台机器上没有 pkexec / sudo 可用 —— 装包和要 root 的工具跑不了。
@@ -2287,21 +2339,32 @@ async function pageTools(main) {
     </div>
 
     <div class="grid g4 mb12">
-      ${stat("已安装", s.have || 0, "/ " + (s.total || 0),
-             (s.have || 0) ? "可直接调用" : "都在等你装", (s.have || 0) ? "var(--ok)" : "")}
-      ${stat("源里可装", s.apt_cover || 0, "个",
-             (s.pm_label || "本机") + " 口径")}
-      ${stat("需自行下载", s.manual || 0, "个", "官方渠道或源码")}
+      ${stat("已安装", have, "/ " + total,
+             have ? "可直接调用" : "都在等你装", have ? "var(--ok)" : "")}
+      ${stat("源里可装", installable.length, "个", (s.pm_label || "本机") + " 口径")}
+      ${stat("需自行下载", manual, "个", "官方渠道或源码")}
       ${stat("能在界面跑", canRun, "个", canRun ? "点「运行」直接执行" : "先装再跑")}
     </div>
 
-    ${s.bulk ? card("一条命令装完源里可得的 " + (s.aptable || []).length + " 个包",
-      `<div class="cmdbox"><code>${esc(s.bulk)}</code>
+    ${page.bulk ? card("一条命令装完本页源里可得的 " + installable.length + " 个包",
+      `<div class="cmdbox"><code>${esc(page.bulk)}</code>
         <button class="btn sm" id="btnBulk">复制</button></div>`,
       { flush: true, style: "margin-bottom:12px" }) : ""}
 
+    ${others.length ? card("工具按部件分到了各页",
+      `<div class="rel-rows">${others.map(p => `
+        <div class="tool-row jump ${p.have ? "on" : "off"}" data-gopage="${esc(PAGE_ROUTE[p.key] || p.key)}"
+             title="去「${esc(p.title)}」页看看">
+          <span class="tk"></span>
+          <div class="tn"><b>${esc(p.title)}</b>
+            <i>${p.total} 个工具 · 该页末尾就能装、能跑</i></div>
+          <div class="acts"><span class="cnt${p.have ? " on" : ""}">${p.have}/${p.total} 已装</span>
+            <button class="btn xs ghost">去这页</button></div>
+        </div>`).join("")}</div>`,
+      { flush: true, style: "margin-bottom:12px" }) : ""}
+
     ${note("每行四个按钮：<b>复制</b>（拿命令自己跑）/ <b>安装</b> / <b>运行</b> / <b>官网</b>。灰掉的是当前用不了，鼠标停上去看原因。左边「只读 / 加压 / 改引导 / 写固件」是风险标记，不是按钮；「加压」类运行要点两次确认。"
-      + " 能在界面里跑的都是「参数固定、单次跑完、有硬超时」的；TUI 监控（nvtop / i7z）、要填对端地址的（iperf3）、写固件的（sas3flash）只给命令，不代跑。"
+      + " 能在界面里跑的都是「参数固定、单次跑完、有硬超时」的；TUI 监控（htop / btop / sensors）、要填对端地址的、写固件的只给命令，不代跑。"
       + (s.missing ? ` 其中 ${s.missing} 个在 ${esc(s.pm_label || "当前发行版")} 的源里没有对应包。` : ""), "")}
 
     <div class="tool-cats">
@@ -2313,13 +2376,17 @@ async function pageTools(main) {
 
     <div class="legend-box">${legend}</div>
     `;
-    bind(s);
+    bind(s, installable.map(x => x.name));
     if (toolLog) showLog(toolLogTitle, toolLog, toolLogState);
+
+    $$("[data-gopage]").forEach(el => {
+      el.onclick = ev => { if (!ev.target.closest("button")) go(el.dataset.gopage); };
+    });
 
     const bulkBtn = $("#btnBulk");
     if (bulkBtn) {
       bulkBtn.onclick = async () => {
-        const ok = await copyToClipboard(s.bulk);
+        const ok = await copyToClipboard(page.bulk);
         bulkBtn.textContent = ok ? "已复制" : "复制失败";
         if (!ok) toast("复制失败：请手动选中命令框里的文字", "bad");
         setTimeout(() => { bulkBtn.textContent = "复制"; }, 1600);
@@ -2428,7 +2495,7 @@ function pollJob(id, onTick, every) {
 let toolSel = 0;
 
 function toolsRows() {
-  return Array.prototype.slice.call(document.querySelectorAll(".tool-row"));
+  return Array.prototype.slice.call(document.querySelectorAll(".tool-row:not(.jump)"));
 }
 
 function toolsSelect(i, scroll) {
@@ -2467,7 +2534,7 @@ function toolsAct(kind) {
 }
 
 document.addEventListener("keydown", ev => {
-  if (S.page !== "tools") return;
+  if (S.page !== "suite") return;
   const t = ev.target;
   if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
   if (document.querySelector(".modal-mask")) return;
@@ -2495,7 +2562,8 @@ const PAGES = {
   bench: pageBench,
   stress: pageStress,
   screen: pageScreen,
-  tools: pageTools,
+  suite: pageSuite,
+  tools: pageSuite,     // 老链接 #tools 仍然可用：外部工具已拆到各部件页
   report: pageReport,
 };
 

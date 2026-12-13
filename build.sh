@@ -13,7 +13,7 @@ cd "$(dirname "$0")"
 VER=$(sed -n 's/^VERSION = "\(.*\)"/\1/p' packaging/build_deb.py | head -1)
 [ -n "$VER" ] || { echo "读不到版本号" >&2; exit 1; }
 
-DEB="dist/hwbox_${VER}_all.deb"
+DEB="dist/hwbox_${VER}_amd64.deb"
 TGZ="dist/hwbox-${VER}.tar.gz"
 
 echo "== 1/3 语法检查 =="

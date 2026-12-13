@@ -4,6 +4,7 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -30,11 +31,10 @@ NAV = [
     ("gpu", "显卡", False),
     ("net", "网络", True),
     ("sensor", "传感器", True),
-    ("section", "性能"),
+    ("section", "测试"),
     ("bench", "跑分", False),
     ("stress", "压力测试", False),
-    ("section", "工具"),
-    ("tools", "外部工具", False),
+    ("suite", "综合测试", False),
     ("section", "输出"),
     ("report", "导出报告", False),
 ]
@@ -181,7 +181,8 @@ class App(object):
         self.nav_idx = 0            # 指向 PAGE_KEYS 的下标
         self.scroll = 0
         self.disk_sel = 0
-        self.tool_mode = False         # 外部工具操作模式
+        self.tool_mode = False         # 外部工具操作模式（浮层，跟着当前页走）
+        self.tool_scope = "suite"      # 操作模式作用于哪个页面工具
         self.tool_acts = []
         self.tool_idx = 0
         self.running = True
@@ -211,6 +212,10 @@ class App(object):
 
     def render_page(self, w):
         key = self.page_key()
+        # 工具操作模式是浮层：在哪一页按 t 就操作哪一页的工具
+        if self.tool_mode:
+            return P.tools_action_page(w, self.tool_acts, self.tool_idx,
+                                       self.task, self.tool_scope_title())
         if key == "overview":
             return P.overview(w)
         if key == "cpu":
@@ -229,9 +234,8 @@ class App(object):
             return P.bench_page(w, self.task)
         if key == "stress":
             return P.stress_page(w, self.task)
-        if key == "tools":
-            return (P.tools_action_page(w, self.tool_acts, self.tool_idx, self.task)
-                    if self.tool_mode else P.tools_page(w))
+        if key == "suite":
+            return P.suite_page(w)
         if key == "report":
             return P.report_page(w)
         return [paint("未知页面", T.mute)]
@@ -257,10 +261,12 @@ class App(object):
 
         footer = self._footer()
         hint = " ↑↓ 切换  ←→ 选项  Enter 执行  r 刷新  q 退出 "
-        if self.page_key() == "tools":
-            hint = (" ↑↓ 选条目  Enter 执行  Esc/q 返回列表 "
-                    if self.tool_mode else
-                    " ↑↓ 切换页  PgUp/PgDn 滚动  Enter 进入操作  q 退出 ")
+        if self.tool_mode:
+            hint = " ↑↓ 选条目  Enter 执行  x 终止  Esc/q 返回 "
+        elif TL.cats_of_page(self.page_key()):
+            hint = " ↑↓ 切换页  PgUp/PgDn 滚动  t 工具装/跑  q 退出 "
+        elif self.page_key() == "suite":
+            hint = " ↑↓ 切换页  PgUp/PgDn 滚动  Enter 进入操作  q 退出 "
         self.screen.render(self.page_title(), "", NAV, self.nav_idx,
                            content, footer, scroll=self.scroll, hint=hint)
 
@@ -293,11 +299,9 @@ class App(object):
     # ── 按键 ──
     def handle(self, k):
         if self.tool_mode:
-            if self.page_key() != "tools":
+            if k in ("\x1b", "q", "Q", "t", "T"):
                 self.tool_mode = False
-            elif k in ("\x1b", "q", "Q"):
-                self.tool_mode = False
-                self.notify("已返回外部工具列表")
+                self.notify("已退出工具操作")
                 return
             elif k in ("up", "k"):
                 self.tool_idx = (self.tool_idx - 1) % max(1, len(self.tool_acts))
@@ -319,6 +323,10 @@ class App(object):
                 return
             elif k in ("\r", "\n", " "):
                 self.run_tool_action()
+                return
+            elif k in ("left", "right", "pgup", "pgdn") or k.isdigit():
+                # 方向键 / 数字键：收起浮层，交回页面导航
+                self.tool_mode = False
                 return
             else:
                 return
@@ -350,6 +358,13 @@ class App(object):
         if k in ("r", "R"):
             self.notify("已刷新")
             return
+        if k in ("t", "T"):
+            # t = 在当前页装 / 跑这一页的外部工具（不必再切页找）
+            if TL.cats_of_page(self.page_key()):
+                self.open_tools_actions(self.page_key())
+            else:
+                self.notify("这一页没有专属工具，去「综合测试」页看看")
+            return
         if k in ("\r", "\n", " "):
             self.activate()
             return
@@ -368,17 +383,27 @@ class App(object):
             self.start_stress()
         elif key == "report":
             self.export_report()
-        elif key == "tools":
-            self.open_tools_actions()
+        elif key == "suite":
+            self.open_tools_actions("suite")
 
-    def open_tools_actions(self):
-        """Enter 进入工具操作模式：列出能装 / 能跑的条目。"""
-        lst, s = TL.detect()
+    def tool_scope_title(self):
+        if self.tool_scope == "suite":
+            return "综合测试"
+        return TL.page_title(self.tool_scope) or "外部工具"
+
+    def open_tools_actions(self, scope="suite"):
+        """Enter / t 进入工具操作模式：只列这一页负责的那几类工具。"""
+        self.tool_scope = scope
+        cats = TL.cats_of_page(scope)
+        lst = [t for t in TL.detect()[0] if t["cat"] in cats]
         acts = []
-        if s.get("aptable"):
-            acts.append({"name": "（全部可装包）", "kind": "install_all",
-                         "pkgs": list(s["aptable"]),
-                         "label": "安装全部 %d 个包" % len(s["aptable"])})
+        # 「全部安装」也按页来：在处理器页就不该把显卡驱动一起装上
+        pkgs = sorted({t["pkg_here"] for t in lst
+                       if not t["installed"] and t["pkg_here"] and t["bulk"]})
+        if pkgs:
+            acts.append({"name": "（本页可装包）", "kind": "install_all",
+                         "pkgs": pkgs,
+                         "label": "安装本页 %d 个包" % len(pkgs)})
         for t in lst:
             if t.get("installed") and t.get("runnable"):
                 argv, sec = TL.gui_argv(t["name"])
@@ -390,11 +415,18 @@ class App(object):
                 acts.append({"name": t["name"], "kind": "install",
                              "pkgs": [t["pkg_here"]],
                              "label": "安装 %s" % t["pkg_here"]})
+            elif not t.get("installed") and TL.recipe_for(t["name"]):
+                # 源里没有、但能拉源码编译的（gpu-burn / STREAM / UnixBench…）：
+                # SSH 场景下没有网页界面，这里不给入口就只能自己去 clone + make
+                miss = TL.recipe_need_missing(t["name"])
+                acts.append({"name": t["name"], "kind": "recipe",
+                             "label": "源码编译安装" if not miss
+                                      else "源码编译安装（缺 %s）" % "、".join(miss)})
         self.tool_acts = acts
         self.tool_idx = 0
         self.tool_mode = True
         if not acts:
-            self.notify("没有可操作的条目：装好的都能跑，没包的只能手动下载", 4)
+            self.notify("没有可操作的条目：装好的都能跑，剩下的缺编译前置或只能手动下载", 4)
 
     def run_tool_action(self):
         """在工具操作模式里执行当前选中的条目。
@@ -410,7 +442,7 @@ class App(object):
             self.notify("已有任务在跑，等它结束")
             return
 
-        need_root = (a["kind"] in ("install", "install_all")) or a.get("root")
+        need_root = (a["kind"] in ("install", "install_all", "recipe")) or a.get("root")
         pre, feed, pw = [], False, ""
         if need_root:
             if U.is_root():
@@ -430,7 +462,23 @@ class App(object):
                 self.notify("需要 root，但这台机器上没有 sudo / pkexec", 5)
                 return
 
-        if a["kind"] in ("install", "install_all"):
+        srcdir = None
+        if a["kind"] == "recipe":
+            r = TL.recipe_for(a["name"]) or {}
+            miss = TL.recipe_need_missing(a["name"])
+            if miss:
+                self.notify("缺前置工具：%s，先装它们再编译%s"
+                            % ("、".join(miss),
+                               ("（" + r["note"] + "）") if r.get("note") else ""), 8)
+                return
+            # 配方里的步骤都写成脚本，跟网页端同一套（全部来自 tools.RECIPES 白名单）
+            srcdir = tempfile.mkdtemp(prefix="hwbox-src-")
+            sh = os.path.join(srcdir, ".hwbox-build.sh")
+            with open(sh, "w") as f:
+                f.write("\n".join(["set -e", "cd " + srcdir] + list(r["steps"])) + "\n")
+            argv = pre + ["bash", sh]
+            title = "编译安装 " + a["name"]
+        elif a["kind"] in ("install", "install_all"):
             from .server import _INSTALL_ARGV
             pm = TL.pkg_manager()
             base = _INSTALL_ARGV.get("dnf" if pm == "yum" else pm)
@@ -446,6 +494,14 @@ class App(object):
         logpath = "/tmp/hwbox-tool.log"
         limit = a.get("sec") if a["kind"] == "run" else 900
 
+        # 要显卡的工具先探一下：驱动不通就别让它跑起来只吐一堆 CUDA 报错
+        if a["kind"] == "run":
+            need = TL.needs_ready(a["name"])
+            if need and TL.ready_ok(need) is False:
+                self.notify("%s 现在跑不了：%s 没就绪（nvidia-smi 连不上显卡）"
+                            % (a["name"], need), 8)
+                return
+
         def work():
             t0 = time.time()
             self.task["log"] = []
@@ -455,15 +511,20 @@ class App(object):
                     f.write(head + "\n")
                     f.flush()
                     self._task_log(head)
+                    # 装包/编译时 dpkg 有时会想开 stdin 问问题，stdin 是管道等不到输入就死住
+                    env = dict(os.environ)
+                    if a["kind"] in ("install", "install_all", "recipe"):
+                        env["DEBIAN_FRONTEND"] = "noninteractive"
                     p = subprocess.Popen(
                         argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                         stdin=subprocess.PIPE if feed else subprocess.DEVNULL,
-                        text=True, errors="replace", bufsize=1)
+                        text=True, errors="replace", bufsize=1, env=env)
                     self.task["proc"] = p
                     if feed:
                         try:
                             p.stdin.write(pw + "\n")
                             p.stdin.flush()
+                            p.stdin.close()   # 密码喂完就关，别让子进程挂在空管道上
                         except Exception:
                             pass
 
@@ -489,9 +550,34 @@ class App(object):
                     th.join(timeout=1.5)
                 self.task["progress"] = "结束（退出码 %d）" % code
                 self.task["result"] = "退出码 %d · 完整日志 %s" % (code, logpath)
+                # 退出码非 0 且是认识的那种报错（没显卡 / 驱动没起来）→ 直接说人话
+                if code and a["kind"] == "run":
+                    reason = TL.run_fail_reason(
+                        a["name"], "\n".join(self.task["log"][-40:]))
+                    if reason:
+                        self.task["progress"] = "失败（退出码 %d）" % code
+                        self.task["result"] = "失败：%s · 完整日志 %s" % (reason, logpath)
+                        self._task_log("[失败] %s" % reason)
+                        self.notify("失败：%s" % reason, 8)
+                        return
                 if a["kind"] in ("install", "install_all"):
                     P.invalidate_related_cache()
                     self.notify("装完了：%s" % title, 6)
+                elif a["kind"] == "recipe":
+                    # 编译装完要重新扫：包清单和探活缓存都得作废，不然工具页还显示「未安装」
+                    TL._PKGSET = None
+                    TL._probe_cache.pop(a["name"], None)
+                    P.invalidate_related_cache()
+                    bins = (TL.recipe_for(a["name"]) or {}).get("bins") or []
+                    miss = [b for b in bins if not shutil.which(b)
+                            and not os.path.exists("/usr/local/bin/" + b)]
+                    if miss:
+                        self.task["result"] = ("装完了但找不到 %s · 日志 %s"
+                                               % ("、".join(miss), logpath))
+                        self.task["progress"] = "失败（没找到 %s）" % "、".join(miss)
+                        self.notify("没装成功：找不到 %s（看日志）" % "、".join(miss), 8)
+                    else:
+                        self.notify("装好了：%s（回车回工具页即可运行）" % a["name"], 6)
                 else:
                     self.notify("结束：%s（退出码 %d）" % (title, code), 6)
             except Exception as e:
@@ -500,6 +586,8 @@ class App(object):
                 self.notify("失败：%s" % e, 6)
             finally:
                 self.task["running"] = False
+                if srcdir:
+                    shutil.rmtree(srcdir, ignore_errors=True)
 
         self._run_task(title, work)
 

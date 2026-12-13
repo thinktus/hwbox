@@ -2,7 +2,7 @@
 
 > 由 `python3 -m hwbox.toolsmap --write docs/tools-map.md` 从 `hwbox/tools.py` 生成，**别手改**；改工具清单请改 `tools.py`，表会跟着变。
 >
-> 版本 0.1.0 · 生成于 2026-12-11 · 95 个外部工具 / 11 个分类
+> 版本 0.1.0 · 生成于 2026-12-13 · 95 个外部工具 / 12 个分类
 
 怎么读：
 
@@ -15,21 +15,22 @@
 
 | 部件 | 页面（Web / TUI） | 自带检测 | 外部工具 | 可一键 | 需 root |
 |---|---|---|---|---|---|
-| **整机、系统与平台** | 概览 / 传感器 | 3 项 | 16 个 | 11 | 4 |
-| **处理器** | 处理器 | 4 项 | 19 个 | 9 | 2 |
+| **整机、系统与平台** | 综合测试 | 3 项 | 15 个 | 10 | 4 |
+| **综合测试（整套基准与老化）** | 综合测试 | 2 项 | 4 个 | 1 | 0 |
+| **处理器** | 处理器 | 4 项 | 17 个 | 10 | 2 |
 | **内存** | 内存 | 3 项 | 8 个 | 5 | 2 |
-| **磁盘与文件系统** | 磁盘 | 3 项 | 14 个 | 8 | 4 |
+| **磁盘与文件系统** | 磁盘 | 3 项 | 13 个 | 8 | 4 |
 | **RAID 卡与 HBA** | 磁盘（只能到块设备层） | 1 项 | 3 个 | 2 | 3 |
 | **显卡** | 显卡 | 3 项 | 31 个 | 11 | 6 |
 | **网络** | 网络 | 1 项 | 4 个 | 2 | 0 |
 
-合计 **95 个工具**，其中 48 个能一键运行、21 个需要 root、7 个要先编译、28 个没有发行版包（只能源码或官网）。
+合计 **95 个工具**，其中 49 个能一键运行、21 个需要 root、7 个要先编译、28 个没有发行版包（只能源码或官网）。
 
 ## 二、分部件详表
 
 ### 2.1 整机、系统与平台
 
-页面：**概览 / 传感器**
+页面：**综合测试**
 
 hwbox 自带：
 
@@ -41,15 +42,14 @@ hwbox 自带：
 
 | 工具 | 干什么 | 风险 | 安装 | 一键 | 运行 |
 |---|---|---|---|---|---|
-| vmstat | 内存换页、IO 等待、运行队列一屏看完，压测时最省事的观察窗 | 只读 | `procps` | 可 | `vmstat 1 5` |
 | hardinfo | 图形化系统信息汇总，能顺带跑几个小基准 | 只读 | `hardinfo`（dnf: hardinfo2 · pacman: hardinfo2） | — | `hardinfo` |
 | sar | 历史性能回看，需 sysstat 服务预先采集 | 只读 | `sysstat` | 可 | `sar -u 1 5` |
+| vmstat | 内存换页、IO 等待、运行队列一屏看完，压测时最省事的观察窗 | 只读 | `procps` | 可 | `vmstat 1 5` |
 | mpstat | 逐核 CPU 使用率与中断分布 | 只读 | `sysstat` | 可 | `mpstat -P ALL 1 3` |
 | pidstat | 逐进程 CPU / IO / 内存 / 上下文切换 | 只读 | `sysstat` | 可 | `pidstat -d 1 3` |
 | perf | 内核性能计数器剖析，CPU 侧定位热点的首选 | 加压 · root | `linux-tools-common`（dnf: kernel-tools · pacman: perf · zypper: perf） | 可 | `perf top` |
 | PAPI | 硬件性能计数器统一接口，被大量剖析工具依赖 | 只读 | `papi-tools`（pacman: papi · zypper: papi） | 可 | `papi_avail` |
 | trace-cmd | ftrace 的命令行前端，抓内核态延迟 | 加压 · root | `trace-cmd` | — | `trace-cmd record -p function sleep 5` |
-| stress-ng | 全维度压力：CPU / 内存 / IO / 调度器 | 加压 | `stress-ng` | 可 | `stress-ng --cpu 8 --timeout 60s` |
 | inxi | 一条命令汇总整机硬件与系统，输出紧凑，贴工单最方便 | 只读 | `inxi` | 可 | `inxi -Fxz` |
 | lshw | PCI / USB / 内存 / 磁盘的设备树清单，验证“这块卡到底认没认”最快 | 只读 · root | `lshw` | 可 | `lshw -short` |
 | htop | 最经典的进程 / CPU / 内存监视器，几乎每台机器都有 | 只读 | `htop` | — | `htop` |
@@ -61,7 +61,29 @@ hwbox 自带：
 - `perf`：实际还要装 linux-tools-$(uname -r)
 - `peak-mem`：cargo install peak-mem；只看内存不压测
 
-### 2.2 处理器
+### 2.2 综合测试（整套基准与老化）
+
+页面：**综合测试**
+
+hwbox 自带：
+
+- 自带跑分：处理器单核 / 多核、内存带宽、磁盘顺序读写各出一份分
+- 压力测试：CPU 满载 + 温度 / 频率曲线，跑完给结论
+
+自带的缺口：没有成套的行业基准（UnixBench / Phoronix / Geekbench），也没有长时间老化（stress-ng / stressant）
+
+| 工具 | 干什么 | 风险 | 安装 | 一键 | 运行 |
+|---|---|---|---|---|---|
+| UnixBench | 老牌综合 Unix 基准：CPU / 内存 / 进程 / 图形一次过一遍，单核多核各出一分 | 需编译 | 源码编译 | — | `./Run` |
+| Phoronix Test Suite | 测试套件编排框架，内置 600+ 个基准，能出可比对的分数 | 加压 | `phoronix-test-suite` | — | `phoronix-test-suite benchmark pts/cpu` |
+| stress-ng | 全维度压力：CPU / 内存 / IO / 调度器，一个工具覆盖所有部件 | 加压 | `stress-ng` | 可 | `stress-ng --cpu 8 --timeout 60s` |
+| stressant | 老化测试：磁盘 / CPU / 网络一起压 | 加压 | `stressant` | — | `stressant --log-file stressant.log` |
+
+- `UnixBench`：源码编译；已多年停更，结果只适合同机对比
+- `Phoronix Test Suite`：Debian 只打包到 wheezy，新版要自己下
+- `stressant`：Debian 源里时有时无，装不上属正常
+
+### 2.3 处理器
 
 页面：**处理器**
 
@@ -79,9 +101,7 @@ hwbox 自带：
 | CPU-X | 图形化 CPU / 主板 / 内存信息面板，桌面版 AIDA64 | 只读 | `cpu-x` | — | `cpu-x` |
 | lmbench | 微基准套件：系统调用开销、内存延迟与带宽、进程切换 | 加压 | `lmbench` | — | `lat_mem_rd 64m 128` |
 | sysbench | CPU / 内存 / 线程 / 文件 IO 一把抓，最通用的压测工具 | 加压 | `sysbench` | 可 | `sysbench cpu --threads=8 run` |
-| cpuburn | 汇编手写的纯烤机（burnP6 / burnK7 / burnMMX / burnBX 一套），专烧供电与散热 | 加压 | 官网 / 随驱动装 | — | `for i in $(seq $(nproc)); do burnP6 & done` |
-| UnixBench | 老牌综合 Unix 基准，单核多核各出一分 | 需编译 | 源码编译 | — | `./Run` |
-| Phoronix Test Suite | 测试套件编排框架，内置 600+ 个基准，能出可比对的分数 | 加压 | `phoronix-test-suite` | — | `phoronix-test-suite benchmark pts/cpu` |
+| cpuburn | 汇编手写的纯烤机（burnP6 / burnK7 / burnMMX / burnBX 一套），专烧供电与散热 | 加压 | 官网 / 随驱动装 | 可 | `cpuburn -u 1` |
 | cyclictest | 实时延迟抖动测量，看最坏情况延迟（实时业务必测） | 加压 · root | `rt-tests` | 可 | `cyclictest -m -Sp90 -i200 -h400 -D10m` |
 | nbench | BYTEmark 整数 / 浮点 / 内存综合基准 | 加压 | `nbench` | 可 | `nbench` |
 | i7z | 逐核频率、温度、C-state 实时查看 | 只读 · root | `i7z` | — | `i7z` |
@@ -97,9 +117,7 @@ hwbox 自带：
 | y-cruncher | 算 π 与大数运算的烤机 + 跑分，超频圈常用（wPrime 的替代） | 加压 | 官网 / 随驱动装 | — | `./y-cruncher bench 100m` |
 
 - `sysbench`：三种常用模式：cpu（质数）/ memory（带宽）/ fileio（磁盘），界面里跑的是 cpu，其余把命令复制出去改一下
-- `cpuburn`：Debian 2016 年已移除，需取源码编译；散热不良会真烧硬件
-- `UnixBench`：源码编译；已多年停更，结果只适合同机对比
-- `Phoronix Test Suite`：Debian 只打包到 wheezy，新版要自己下
+- `cpuburn`：已随 hwbox 内置，开箱即用（默认烧满所有核，-u 1 每秒刷新）；Debian 源已移除，散热不良会真烧硬件
 - `nbench`：近几版 Debian 已不带这个包，要用得找源码
 - `i7z`：只认 Nehalem～Haswell 的老 Intel，新 CPU 上读数不准
 - `x86info`：2008 年后基本停更，新平台会误报
@@ -108,7 +126,7 @@ hwbox 自带：
 - `Geekbench`：官网下 tar.gz 解压即用；结果要传到官网才看得到详细分项
 - `y-cruncher`：官网下载解压即用；长时间跑发热很大，先看传感器页
 
-### 2.3 内存
+### 2.4 内存
 
 页面：**内存**
 
@@ -133,7 +151,7 @@ hwbox 自带：
 
 - `mprime`：官方下载解压即用
 
-### 2.4 磁盘与文件系统
+### 2.5 磁盘与文件系统
 
 页面：**磁盘**
 
@@ -151,7 +169,6 @@ hwbox 自带：
 | iozone | 文件系统综合基准，覆盖读写 / 重写 / 随机 / 跨文件 | 加压 | `iozone3`（pacman: iozone · zypper: iozone） | 可 | `iozone -a -s 1g -r 4k` |
 | bonnie++ | 吞吐与元数据操作（创建 / 删除 / stat）压力 | 加压 | `bonnie++` | 可 | `bonnie++ -d /tmp -s 2g` |
 | tiobench | 多线程 IO 测试 | 加压 | `tiobench` | 可 | `tiotest -t 8 -f 8 -r 1000` |
-| stressant | 老化测试：磁盘 / CPU / 网络一起压 | 加压 | `stressant` | — | `stressant --log-file stressant.log` |
 | nvme-cli | NVMe 专用：控制器 / 命名空间清单、SMART 日志、固件版本 | 只读 | `nvme-cli` | 可 | `nvme list` |
 | hdparm | SATA 盘的缓存与直读测速、APM / 待机设置 | 只读 · root | `hdparm` | — | `hdparm -tT /dev/sda` |
 | ioping | 像 ping 一样测 IO 延迟，比吞吐更容易暴露卡顿 | 只读 | `ioping` | 可 | `ioping -c 10 .` |
@@ -164,14 +181,13 @@ hwbox 自带：
 
 - `bonnie++`：普通用户直接跑；root 身份下要加 -u root
 - `tiobench`：2003 年后停更，Debian 只到 wheezy，测 IO 用 fio 更靠谱
-- `stressant`：Debian 源里时有时无，装不上属正常
 - `hdparm`：把 /dev/sda 换成实际盘；-tT 只读，不动数据
 - `f3`：f3probe 非破坏性；f3write/f3read 要写满整盘，别对着有数据的盘跑
 - `badblocks`：-n 是非破坏性读写测试；不加 -n 会清数据，务必换成空闲盘
 - `dd`：不加 oflag=direct 测的是页缓存，数字会虚高；dd 只测顺序，4K 随机看 fio / ioping
 - `iotop`：要 root 才能看到所有进程；-b 是批处理模式，界面里能直接滚动
 
-### 2.5 RAID 卡与 HBA
+### 2.6 RAID 卡与 HBA
 
 页面：**磁盘（只能到块设备层）**
 
@@ -190,7 +206,7 @@ hwbox 自带：
 - `sas3flash`：刷固件不可逆，务必先备份 NVDATA
 - `MegaCLI`：已停止公开分发，功能被 storcli 完全覆盖
 
-### 2.6 显卡
+### 2.7 显卡
 
 页面：**显卡**
 
@@ -208,11 +224,11 @@ hwbox 自带：
 |---|---|---|---|---|---|
 | NVIDIA 驱动 | 显卡驱动；nvidia-smi 看型号、驱动版本、温度、显存占用与运算进程 | 只读 | 官网 / 随驱动装 | 可 | `nvidia-smi` |
 | CUDA Toolkit | CUDA 编译器与工具链；编译 gpu-burn 等 CUDA 程序的前置条件 | 只读 | 官网 / 随驱动装 | 可 | `nvcc --version` |
-| gpu-burn | CUDA 满载烤机，看是否会掉卡降频 | 加压 | 官网 / 随驱动装 | 可 | `./gpu_burn 600` |
+| gpu-burn | CUDA 满载烤机，看是否会掉卡降频 | 加压 | 官网 / 随驱动装 | 可 | `gpu_burn 30` |
 
 - `NVIDIA 驱动`：装驱动用「软件和更新→附加驱动」或官网 runfile；装完需重启
 - `CUDA Toolkit`：发行版源里的版本较旧，建议按官网选版本；装后把 /usr/local/cuda/bin 加进 PATH
-- `gpu-burn`：源码编译，需 CUDA toolkit
+- `gpu-burn`：已随 hwbox 内置，开箱即用（含 CUDA 内核对比模块）；需 NVIDIA 驱动正常
 
 **显卡 · NVIDIA**
 
@@ -283,7 +299,7 @@ hwbox 自带：
 - `Blender`：要有 .blend 场景才有意义；官方 Blender Benchmark 是另一个独立安装包
 - `xmrig`：--bench 只跑本地基准、不连矿池；公司环境先确认合规再装
 
-### 2.7 网络
+### 2.8 网络
 
 页面：**网络**
 
@@ -320,8 +336,8 @@ hwbox 自带：
 | 指标 | 数值 | 说明 |
 |---|---|---|
 | 外部工具 | 95 | `tools.py` TOOLS 条目数 |
-| 分类 | 11 | 处理器 / 内存 / 显卡（5 类）/ 磁盘 / RAID / 网络 / 系统与追踪 |
-| 可一键运行 | 48 | `gui_argv()` 有固定参数与超时 |
+| 分类 | 12 | 处理器 / 内存 / 显卡（5 类）/ 磁盘 / RAID / 网络 / 综合基准 / 系统与追踪 |
+| 可一键运行 | 49 | `gui_argv()` 有固定参数与超时 |
 | 需 root | 21 | 多数是压测、固件、内核剖析 |
 | 需编译 | 7 | 发行版没包的源码项目 |
 | 无发行版包 | 28 | 只能官网下载或随驱动 / ROCm 装 |

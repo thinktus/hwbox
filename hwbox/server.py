@@ -623,6 +623,10 @@ def api_report():
 
 def api_tools():
     lst, summary = TL.detect()
+    # 工具跟着部件走：每个工具标上它属于哪个页面，前端直接按 page 分组，
+    # 不用在前端再维护一份 cat → 页面的映射
+    for t in lst:
+        t["page"] = TL.page_of(t)
     # 让页面知道「现在能不能装」：普通用户且没有提权手段时，安装按钮点了也白点
     pre, how = _elevate()
     # 页面按这个文案提示：普通用户 + 有 sudo 时其实走「页内输一次密码」，不是 pkexec 弹窗
@@ -643,7 +647,21 @@ def api_tools():
             "have": sum(1 for x in items if x["installed"]),
             "total": len(items),
         })
-    return {"tools": lst, "summary": summary, "cats": cats}
+    # 页面维度：每个部件页各自有多少工具、其中多少能一键装
+    pages = []
+    for key, title, pcats in TL.PAGE_CATS:
+        items = [x for x in lst if x["cat"] in pcats]
+        cmd, pkgs = TL.bulk_cmd(items)
+        pages.append({
+            "key": key,
+            "title": title,
+            "total": len(items),
+            "have": sum(1 for x in items if x["installed"]),
+            "cats": list(pcats),
+            "bulk": cmd,
+            "pkgable": pkgs,
+        })
+    return {"tools": lst, "summary": summary, "cats": cats, "pages": pages}
 
 
 # ============================================================
@@ -768,6 +786,29 @@ _INSTALL_ARGV = {
     "apk": ["apk", "add"],
 }
 
+# 提权失败时子进程只吐一行 pkexec/sudo 自己的话，退出码是 127/1/126 看不出原因：
+# 界面会显示成「编译失败」或者「包管理器退出码」，「需要 CUDA」之类的话全是误导。
+_AUTH_FAIL_PAT = (
+    ("pkexec must be setuid", "提权失败：这台机器上的 pkexec 不是 setuid root"
+                              "（容器 / WSL 里常见），系统授权框根本弹不出来"),
+    ("not authorized", "提权被拒绝：授权框里点了取消，或密码不对"),
+    ("incorrect password", "sudo 密码不对"),
+    ("a password is required", "sudo 要密码，但没拿到"),
+    ("no askpass program", "没有可用的图形口令输入程序"),
+    ("not in the sudoers", "当前用户不在 sudoers 里，没法提权"),
+    ("no new privileges", "sudo 在这个环境里被禁了（no new privileges），"
+                          "容器里常见；得在宿主机上装，或用 root 启动 hwbox"),
+)
+
+
+def _auth_fail_reason(job):
+    """从最近几十行输出里认出「提权那一步就失败了」。"""
+    text = "\n".join(job.log[-40:]).lower()
+    for pat, msg in _AUTH_FAIL_PAT:
+        if pat in text:
+            return msg
+    return ""
+
 
 def job_tool_install(names=None, password=None):
     """names 为空表示「这一系源里能装的全部」。password 走 sudo -S。"""
@@ -819,6 +860,10 @@ def job_tool_install(names=None, password=None):
         if job.cancelled():
             return {"cancelled": True}
         if code != 0:
+            why = _auth_fail_reason(job)
+            if why:
+                raise RuntimeError("%s。改用 sudo hwbox 启动，"
+                                   "或在页面里输一次 sudo 密码再试" % why)
             raise RuntimeError("包管理器退出码 %d（常见原因：源没更新、dpkg 被锁、"
                                "授权框被取消、或某个包名在这个发行版里不存在）" % code)
         job.set(1, "装完了")
@@ -871,6 +916,10 @@ def job_tool_install_recipe(name, password=None):
             if job.cancelled():
                 return {"cancelled": True}
             if code != 0:
+                why = _auth_fail_reason(job)
+                if why:
+                    raise RuntimeError("%s。改用 sudo hwbox 启动，"
+                                       "或在页面里输一次 sudo 密码再试" % why)
                 raise RuntimeError("编译/安装失败，退出码 %d。%s"
                                    % (code, r.get("note") or "看上面的编译输出找原因"))
             # 校验产物确实装上了
@@ -907,6 +956,12 @@ def job_tool_run(name, password=None):
         if not argv:
             raise RuntimeError("%s 不能在界面里代跑：%s"
                                % (name, t.get("why_not") or "要自己定参数"))
+        # 要显卡的工具先探一下：驱动不通就跑，等于让人干等半分钟换一屏 CUDA 报错
+        need = TL.needs_ready(name)
+        if need and TL.ready_ok(need) is False:
+            raise RuntimeError("%s 现在跑不了：%s 没就绪（nvidia-smi 连不上显卡）。"
+                               "先把驱动修好（「GPU 一键就绪」第①步），"
+                               "或确认 /dev/nvidia* 在" % (name, need))
         how = ""
         if t.get("root"):
             pre, how = _elevate(password)
@@ -927,6 +982,12 @@ def job_tool_run(name, password=None):
                                "或改用 sudo hwbox --gui 启动后重试" % min(90, sec))
         if job.cancelled():
             return {"cancelled": True, "code": code}
+        # 退出码非 0 且报错是认识的那种（比如没显卡），翻成人话直接报失败；
+        # 界面写「完成·退出码 19」会让人以为烤过了
+        if code != 0:
+            reason = TL.run_fail_reason(name, "\n".join(job.log[-40:]))
+            if reason:
+                raise RuntimeError("退出码 %d：%s" % (code, reason))
         job.set(1, "结束，退出码 %d" % code)
         # fio / iozone 会在 /tmp 留测试文件，跑完顺手清掉
         for f in ("/tmp/hwbox-fio.tmp", "/tmp/hwbox-iozone.tmp"):

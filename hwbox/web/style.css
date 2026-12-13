@@ -676,6 +676,20 @@ pre.report {
 }
 .rel-tools .rel-rows .tool-row { padding: 7px 13px; }
 
+/* 本页工具的「一条命令装完」条：装在行上面，不抢行的按钮 */
+.rel-tools .rel-bulk {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 8px 13px; border-bottom: 1px solid var(--line-soft);
+  background: rgba(41,211,232,.045);
+  font-size: 11px; color: var(--fg-mute);
+}
+.rel-tools .rel-bulk code {
+  flex: 1 1 260px; min-width: 0; font-size: 10.5px;
+  padding: 3px 7px; border-radius: 5px;
+  background: var(--bg-inset, rgba(0,0,0,.22)); color: var(--fg-dim);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+
 /* GPU 一键就绪链：装驱动 → 重启 → 装 CUDA → 烤机 */
 .gpu-chain { margin-bottom: 14px; }
 .gpu-chain .chain-note {

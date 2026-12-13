@@ -38,8 +38,8 @@ GROUPS = [
         "key": "sys",
         "title": "整机、系统与平台",
         "cats": ["sys"],
-        "web": "概览 / 传感器",
-        "tui": "概览 / 传感器",
+        "web": "综合测试",
+        "tui": "综合测试",
         "builtin": [
             "主机名、发行版、内核、架构、设备型号、主板、BIOS/固件版本与日期、序列号、运行时间、负载",
             "健康评估：分区占用、温度、SMART、驱动缺失逐项给结论",
@@ -47,6 +47,19 @@ GROUPS = [
         ],
         "gap": "没有历史曲线（sar）、没有内核态剖析（perf / trace-cmd）、"
                "没有进程级 IO 归属（pidstat）；整机电源与 BMC 走 ipmitool",
+    },
+    {
+        "key": "suite",
+        "title": "综合测试（整套基准与老化）",
+        "cats": ["suite"],
+        "web": "综合测试",
+        "tui": "综合测试",
+        "builtin": [
+            "自带跑分：处理器单核 / 多核、内存带宽、磁盘顺序读写各出一份分",
+            "压力测试：CPU 满载 + 温度 / 频率曲线，跑完给结论",
+        ],
+        "gap": "没有成套的行业基准（UnixBench / Phoronix / Geekbench），"
+               "也没有长时间老化（stress-ng / stressant）",
     },
     {
         "key": "cpu",
@@ -312,7 +325,7 @@ def render_md():
     A("| 指标 | 数值 | 说明 |")
     A("|---|---|---|")
     A("| 外部工具 | %d | `tools.py` TOOLS 条目数 |" % st["total"])
-    A("| 分类 | %d | 处理器 / 内存 / 显卡（5 类）/ 磁盘 / RAID / 网络 / 系统与追踪 |"
+    A("| 分类 | %d | 处理器 / 内存 / 显卡（5 类）/ 磁盘 / RAID / 网络 / 综合基准 / 系统与追踪 |"
       % st["cats"])
     A("| 可一键运行 | %d | `gui_argv()` 有固定参数与超时 |" % st["runnable"])
     A("| 需 root | %d | 多数是压测、固件、内核剖析 |" % st["root"])

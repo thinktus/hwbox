@@ -19,6 +19,7 @@ SSH 场景里等于没法用。现在的策略是：能直读就直读，能静�
 import os
 import re
 import shutil
+import stat
 import subprocess
 import time
 
@@ -134,8 +135,22 @@ def sudo_n_ok(force=False):
 
 
 def pkexec_ok():
-    """有没有 pkexec。真正能不能弹框还取决于当前会话有没有 polkit 代理。"""
-    return bool(shutil.which("pkexec"))
+    """有没有「能用」的 pkexec。
+
+    真正能不能弹框还取决于当前会话有没有 polkit 代理；但容器 / WSL 里最常见
+    的坑是 pkexec 文件在、却没有 setuid root 位 —— 执行只会得到
+    「pkexec must be setuid root」，那跟没有一样，不能让上层把它当成一条出路。
+    """
+    p = shutil.which("pkexec")
+    if not p:
+        return False
+    if U.is_root():
+        return True
+    try:
+        st = os.stat(p)
+    except OSError:
+        return False
+    return bool(st.st_mode & stat.S_ISUID) and st.st_uid == 0
 
 
 def can_authorize():

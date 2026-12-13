@@ -23,7 +23,9 @@ sys.path.insert(0, ROOT)
 
 PKG = "hwbox"
 VERSION = "0.1.0"
-ARCH = "all"
+# 随包内置 cpuburn / gpu_burn 二进制（x86-64 ELF），不能再标 all：
+# 否则 ARM 机器也会收到跑不起来的 x86 二进制。
+ARCH = "amd64"
 MAINTAINER = "hwbox <hwbox@localhost>"
 SECTION = "utils"
 DESCRIPTION = "Linux 硬件检测工具箱（终端界面 + 图形界面）"
@@ -55,6 +57,10 @@ LAYOUT = {
     "hwbox/toolsmap.py": "usr/lib/hwbox/hwbox/toolsmap.py",
     "hwbox/ui.py": "usr/lib/hwbox/hwbox/ui.py",
     "hwbox/util.py": "usr/lib/hwbox/hwbox/util.py",
+    # 随包内置的两烤机二进制 + CUDA 对比内核：离线也能烤，不再联网编译
+    "hwbox/bin/cpuburn": "usr/lib/hwbox/hwbox/bin/cpuburn",
+    "hwbox/bin/gpu_burn": "usr/lib/hwbox/hwbox/bin/gpu_burn",
+    "hwbox/bin/compare.fatbin": "usr/lib/hwbox/hwbox/bin/compare.fatbin",
     "hwbox/web/index.html": "usr/lib/hwbox/hwbox/web/index.html",
     "hwbox/web/style.css": "usr/lib/hwbox/hwbox/web/style.css",
     "hwbox/web/app.js": "usr/lib/hwbox/hwbox/web/app.js",
@@ -263,7 +269,8 @@ def collect_entries():
             continue
         with open(full, "rb") as f:
             data = f.read()
-        mode = 0o644
+        # 可执行文件保留 +x；compare.fatbin 只是数据文件
+        mode = 0o755 if src in ("hwbox/bin/cpuburn", "hwbox/bin/gpu_burn") else 0o644
         entries.append((dst, data, mode))
     if missing:
         raise SystemExit("缺少文件：\n  " + "\n  ".join(missing))

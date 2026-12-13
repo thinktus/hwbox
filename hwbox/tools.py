@@ -15,6 +15,29 @@ import shutil
 import subprocess
 import time
 
+# 随 hwbox 一起打包的二进制（bin/ 目录）：cpuburn / gpu_burn + compare.fatbin。
+# 这两个工具原本只能「联网 git clone + 编译」才能用，离线 / 无网机器上永远装不上。
+# 现在把编好的二进制直接放进包里，detect() 认到就当已装，gui_argv() 直接用它们跑，
+# 不再依赖网络、git 或 nvcc。
+_BIN_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bin")
+
+# 工具名 → 随包二进制在 bin/ 下的文件名。cpuburn 的可执行文件名叫 cpuburn，
+# 但清单里历史沿用 burnP6 作为探测名，这里显式映射。
+_BUNDLED_BIN = {
+    "cpuburn": "cpuburn",
+    "gpu-burn": "gpu_burn",
+}
+
+
+def bundled_path(name):
+    """工具 name 的随包二进制全路径；不存在或不可执行则返回空串。"""
+    fn = _BUNDLED_BIN.get(name)
+    if not fn:
+        return ""
+    p = os.path.join(_BIN_DIR, fn)
+    return p if os.path.isfile(p) and os.access(p, os.X_OK) else ""
+
+
 # nvcc 常见安装位置：官方 CUDA runfile / deb 把它放 /usr/local/cuda/bin，不在 PATH 里。
 # 只看 shutil.which 会把「已经装了 CUDA」误判成缺前置，gpu-burn 就永远装不了。
 _NVCC_CANDIDATES = ("/usr/local/cuda/bin/nvcc", "/usr/bin/nvcc")
@@ -104,8 +127,43 @@ CATS = [
     ("disk", "磁盘与文件系统"),
     ("raid", "RAID 卡与 HBA"),
     ("net", "网络"),
+    ("suite", "综合 · 基准与压测"),
     ("sys", "系统与追踪"),
 ]
+
+# 工具跟着部件走：不再单开一页「外部工具」，看处理器时处理器相关的工具就在
+# 本页下面，看显卡时就在显卡页。分不到具体部件的（综合基准、系统剖析）归到
+# 「综合测试」页。这一张表是唯一真源，终端、网页、文档都从这里取。
+PAGE_CATS = [
+    ("cpu", "处理器", ["cpu"]),
+    ("memory", "内存", ["mem"]),
+    ("disk", "磁盘", ["disk", "raid"]),
+    ("gpu", "显卡", ["gpu_drv", "gpu_nv", "gpu_amd", "gpu_intel", "gpu_gen"]),
+    ("net", "网络", ["net"]),
+    ("suite", "综合测试", ["suite", "sys"]),
+]
+
+_PAGE_OF_CAT = {c: p[0] for p in PAGE_CATS for c in p[2]}
+
+
+def cats_of_page(page_key):
+    """某个页面负责哪几个分类。"""
+    for key, _title, cats in PAGE_CATS:
+        if key == page_key:
+            return list(cats)
+    return []
+
+
+def page_of(tool):
+    """某个工具归到哪个页面：cpu / memory / disk / gpu / net / suite。"""
+    return _PAGE_OF_CAT.get(tool.get("cat"), "suite")
+
+
+def page_title(page_key):
+    for key, title, _cats in PAGE_CATS:
+        if key == page_key:
+            return title
+    return ""
 
 # 风险等级：跑之前要知道会发生什么
 # light 用灰而非绿，避免和「已安装」的绿点混淆
@@ -157,20 +215,13 @@ TOOLS = [
        pkg="sysbench", run="sysbench cpu --threads=8 run", risk="load",
        note="三种常用模式：cpu（质数）/ memory（带宽）/ fileio（磁盘），"
             "界面里跑的是 cpu，其余把命令复制出去改一下"),
-    _t("cpuburn", "burnP6", "cpu",
+    _t("cpuburn", "cpuburn", "cpu",
        "汇编手写的纯烤机（burnP6 / burnK7 / burnMMX / burnBX 一套），专烧供电与散热",
        pkg=None, url="https://sources.debian.org/src/cpuburn/",
-       run="for i in $(seq $(nproc)); do burnP6 & done", risk="load",
-       alt=["burnK6", "burnK7", "burnMMX", "burnBX", "burnP5"],
-       note="Debian 2016 年已移除，需取源码编译；散热不良会真烧硬件"),
-    _t("UnixBench", "Run", "cpu", "老牌综合 Unix 基准，单核多核各出一分",
-       pkg=None, url="https://github.com/kdlucas/byte-unixbench",
-       run="./Run", risk="build", note="源码编译；已多年停更，结果只适合同机对比"),
-    _t("Phoronix Test Suite", "phoronix-test-suite", "cpu",
-       "测试套件编排框架，内置 600+ 个基准，能出可比对的分数",
-       pkg="phoronix-test-suite", url="https://github.com/phoronix-test-suite/phoronix-test-suite",
-       run="phoronix-test-suite benchmark pts/cpu", risk="load",
-       note="Debian 只打包到 wheezy，新版要自己下"),
+       run="cpuburn -u 1", risk="load",
+       alt=["burnP6", "burnK6", "burnK7", "burnMMX", "burnBX", "burnP5"],
+       note="已随 hwbox 内置，开箱即用（默认烧满所有核，-u 1 每秒刷新）；"
+            "Debian 源已移除，散热不良会真烧硬件"),
     _t("cyclictest", "cyclictest", "cpu",
        "实时延迟抖动测量，看最坏情况延迟（实时业务必测）",
        pkg="rt-tests", run="cyclictest -m -Sp90 -i200 -h400 -D10m", risk="load", root=True),
@@ -265,7 +316,8 @@ TOOLS = [
        note="发行版源里的版本较旧，建议按官网选版本；装后把 /usr/local/cuda/bin 加进 PATH"),
     _t("gpu-burn", "gpu_burn", "gpu_drv", "CUDA 满载烤机，看是否会掉卡降频",
        pkg=None, url="https://github.com/wilicc/gpu-burn",
-       run="./gpu_burn 600", risk="load", note="源码编译，需 CUDA toolkit"),
+       run="gpu_burn 30", risk="load",
+       note="已随 hwbox 内置，开箱即用（含 CUDA 内核对比模块）；需 NVIDIA 驱动正常"),
 
     # ── 显卡 · NVIDIA ──
     _t("nvidia-settings", "nvidia-settings", "gpu_nv",
@@ -398,9 +450,6 @@ TOOLS = [
        pkg="tiobench", url="https://sourceforge.net/projects/tiobench/",
        run="tiotest -t 8 -f 8 -r 1000", risk="load",
        note="2003 年后停更，Debian 只到 wheezy，测 IO 用 fio 更靠谱"),
-    _t("stressant", "stressant", "disk", "老化测试：磁盘 / CPU / 网络一起压",
-       pkg="stressant", run="stressant --log-file stressant.log", risk="load",
-       note="Debian 源里时有时无，装不上属正常"),
     _t("nvme-cli", "nvme", "disk",
        "NVMe 专用：控制器 / 命名空间清单、SMART 日志、固件版本",
        pkg="nvme-cli", run="nvme list",
@@ -429,9 +478,6 @@ TOOLS = [
     _t("iostat", "iostat", "disk",
        "按盘看吞吐、IOPS、await 与利用率，判断瓶颈在盘还是在应用",
        pkg="sysstat", run="iostat -x 1 5"),
-    _t("vmstat", "vmstat", "sys",
-       "内存换页、IO 等待、运行队列一屏看完，压测时最省事的观察窗",
-       pkg="procps", run="vmstat 1 5"),
     _t("iotop", "iotop", "disk",
        "按进程看谁在读写磁盘，定位「盘忙但不知道谁在忙」",
        pkg="iotop", run="iotop -o -b -n 3 -d 1", root=True,
@@ -469,12 +515,33 @@ TOOLS = [
     _t("ethtool", "ethtool", "net", "协商速率、驱动、丢包与错误计数",
        pkg="ethtool", run="ethtool -S eth0", builtin="网络页已读速率，但不含错误计数"),
 
+    # ── 综合：一次压多个部件、自己就能出一套分的 ──
+    _t("UnixBench", "Run", "suite",
+       "老牌综合 Unix 基准：CPU / 内存 / 进程 / 图形一次过一遍，单核多核各出一分",
+       pkg=None, url="https://github.com/kdlucas/byte-unixbench",
+       run="./Run", risk="build", note="源码编译；已多年停更，结果只适合同机对比"),
+    _t("Phoronix Test Suite", "phoronix-test-suite", "suite",
+       "测试套件编排框架，内置 600+ 个基准，能出可比对的分数",
+       pkg="phoronix-test-suite", url="https://github.com/phoronix-test-suite/phoronix-test-suite",
+       run="phoronix-test-suite benchmark pts/cpu", risk="load",
+       note="Debian 只打包到 wheezy，新版要自己下"),
+    _t("stress-ng", "stress-ng", "suite",
+       "全维度压力：CPU / 内存 / IO / 调度器，一个工具覆盖所有部件",
+       pkg="stress-ng", run="stress-ng --cpu 8 --timeout 60s", risk="load",
+       builtin="hwbox 压测页只做 CPU 满载"),
+    _t("stressant", "stressant", "suite", "老化测试：磁盘 / CPU / 网络一起压",
+       pkg="stressant", run="stressant --log-file stressant.log", risk="load",
+       note="Debian 源里时有时无，装不上属正常"),
+
     # ── 系统与追踪 ──
     _t("hardinfo", "hardinfo", "sys", "图形化系统信息汇总，能顺带跑几个小基准",
        pkg="hardinfo", run="hardinfo", builtin="hwbox 概览页覆盖大部分内容"),
     _t("sar", "sar", "sys", "历史性能回看，需 sysstat 服务预先采集",
        pkg="sysstat", run="sar -u 1 5",
        builtin="hwbox 只看当下，没有历史曲线"),
+    _t("vmstat", "vmstat", "sys",
+       "内存换页、IO 等待、运行队列一屏看完，压测时最省事的观察窗",
+       pkg="procps", run="vmstat 1 5"),
     _t("mpstat", "mpstat", "sys", "逐核 CPU 使用率与中断分布",
        pkg="sysstat", run="mpstat -P ALL 1 3"),
     _t("pidstat", "pidstat", "sys", "逐进程 CPU / IO / 内存 / 上下文切换",
@@ -486,9 +553,6 @@ TOOLS = [
        pkg="papi-tools", run="papi_avail"),
     _t("trace-cmd", "trace-cmd", "sys", "ftrace 的命令行前端，抓内核态延迟",
        pkg="trace-cmd", run="trace-cmd record -p function sleep 5", risk="load", root=True),
-    _t("stress-ng", "stress-ng", "sys", "全维度压力：CPU / 内存 / IO / 调度器",
-       pkg="stress-ng", run="stress-ng --cpu 8 --timeout 60s", risk="load",
-       builtin="hwbox 压测页只做 CPU 满载"),
     _t("inxi", "inxi", "sys",
        "一条命令汇总整机硬件与系统，输出紧凑，贴工单最方便",
        pkg="inxi", run="inxi -Fxz", builtin="hwbox 概览页给同等信息，排版更细"),
@@ -662,6 +726,10 @@ def _exists(path):
 
 
 def _found(tool):
+    # 随包二进制优先：不依赖 PATH / 网络 / 编译，认到就用
+    bp = bundled_path(tool["name"])
+    if bp:
+        return bp
     for name in [tool["bin"]] + tool["alt"]:
         if not name:
             continue
@@ -767,6 +835,21 @@ def install_cmd(tool, pm=None):
     return fmt % pkg
 
 
+def bulk_cmd(items, pm=None):
+    """把一组工具里「本系源里有、且不需要先配第三方源」的包聚成一条安装命令。
+
+    返回 (命令, 包名列表)。工具跟着部件分到各页后，每页要有自己的一条命令，
+    不能只给全站那一条 —— 在处理器页复制一条装显卡工具的命令没有意义。
+    """
+    pm = pm if pm is not None else pkg_manager()
+    pkgs = sorted({x["pkg_here"] for x in items
+                   if not x.get("installed") and x.get("pkg_here") and x.get("bulk")})
+    if not pkgs:
+        return "", []
+    fmt = _INSTALL.get(pm, "安装 %s")
+    return fmt % " ".join(pkgs), pkgs
+
+
 def detect():
     """返回 (工具列表, 汇总)。列表项在原字段上补 installed / path / cmd / risk_label。"""
     pm = pkg_manager()
@@ -787,6 +870,11 @@ def detect():
             run = d.get("run") or ""
             if run.startswith(t["bin"]):
                 d["run"] = path + run[len(t["bin"]):]
+        # 随包二进制的「复制命令」要能在任意 cwd 下粘贴执行：
+        # gpu_burn 默认只在 cwd 找 compare.fatbin，得把随包 fatbin 的绝对路径写进去
+        if path and path == bundled_path(d["name"]) and d["name"] == "gpu-burn":
+            fat = os.path.join(_BIN_DIR, "compare.fatbin")
+            d["run"] = "%s -c %s 30" % (path, fat)
         d["installed"] = bool(path)
         # 二进制在≠能用：驱动坏掉时 nvidia-smi 还在，但探活失败 → 当「未就绪」，
         # 这样安装/重装按钮会重新点亮，而不是灰着写「已安装」
@@ -829,12 +917,8 @@ def detect():
     have = sum(1 for x in out if x["installed"])
     need = [x for x in out if not x["installed"]]
     # 只把「当前这个系的源里真有、且不需要先配第三方源」的包聚合成一条命令
-    aptable = sorted({x["pkg_here"] for x in need if x["pkg_here"] and x["bulk"]})
+    bulk, aptable = bulk_cmd(out, pm)
     manual = [x for x in need if not x["pkg_here"] or not x["bulk"]]
-    bulk = ""
-    if aptable:
-        fmt = _INSTALL.get(pm, "安装 %s")
-        bulk = fmt % " ".join(aptable)
 
     return out, {
         "have": have,
@@ -918,6 +1002,50 @@ _GUI_RAW = {
 }
 
 
+# 这些工具「有二进制」也没用：得要显卡能用。跑之前先看探针，不然用户干等
+# 30 秒，等来的是一屏 cuInit returned 100。
+_NEEDS_READY = {
+    "gpu-burn": "NVIDIA 驱动",
+    "nvbandwidth": "NVIDIA 驱动",
+    "cuda_memtest": "NVIDIA 驱动",
+}
+
+# 退出码非 0 时，输出里出现这些字样说明是「环境不具备」而不是工具坏了。
+# gpu_burn 尤其坑：设备不可用时它会打印一堆 CUDA 报错，界面上只有一句
+# 「退出码 19」，不翻译成人话根本看不出是驱动/设备没进来。
+_RUN_FAIL_PAT = {
+    "gpu-burn": [
+        ("no cuda-capable device",
+         "这台机器现在没有可用的 NVIDIA 设备——驱动没起来，或者当前环境里看不到 "
+         "/dev/nvidia*。先在「GPU 一键就绪」把①驱动修好，再回来烤机"),
+        ("nvidia-smi has failed",
+         "nvidia-smi 连不上驱动，说明驱动没在正常运行；先修驱动再烤机"),
+    ],
+    "cuda_memtest": [
+        ("no cuda-capable device",
+         "没有可用的 NVIDIA 设备：先确认驱动正常、/dev/nvidia* 存在"),
+    ],
+    "nvbandwidth": [
+        ("no cuda-capable device",
+         "没有可用的 NVIDIA 设备：先确认驱动正常、/dev/nvidia* 存在"),
+    ],
+}
+
+
+def needs_ready(name):
+    """要显卡才能跑的工具，返回它依赖的探针名；否则 None。"""
+    return _NEEDS_READY.get(name)
+
+
+def run_fail_reason(name, text):
+    """退出码非 0 时，把已知报错翻成一句人话；不认识就返回空串。"""
+    low = (text or "").lower()
+    for pat, msg in _RUN_FAIL_PAT.get(name, []):
+        if pat in low:
+            return msg
+    return ""
+
+
 def _default_iface():
     """挑一张真网卡，给 ethtool 用。"""
     try:
@@ -932,6 +1060,21 @@ def _default_iface():
 
 def gui_argv(name):
     """图形界面一键运行时用的 (argv, 超时秒)；不能代跑返回 (None, 0)。"""
+    # 随包二进制：直接用包内可执行文件，不走 PATH。
+    bp = bundled_path(name)
+    if bp:
+        if name == "cpuburn":
+            # Go 版 cpuburn 默认烧满所有核，-u 1 每秒打印一次进度；
+            # 它不会自己停，靠界面超时杀掉（见下方 sec）
+            return [bp, "-u", "1"], 90
+        if name == "gpu-burn":
+            # fatbin 绝对路径：gpu_burn 用 -c 指定，否则只认 cwd 里的 compare.fatbin
+            fat = os.path.join(_BIN_DIR, "compare.fatbin")
+            argv = [bp]
+            if os.path.isfile(fat):
+                argv += ["-c", fat]
+            argv += ["30"]       # 烤 30 秒
+            return argv, 90
     if name == "ethtool":
         iface = _default_iface()
         if not iface:
@@ -970,7 +1113,6 @@ WHY_NOT_RUN = {
     "glmark2": "会全屏渲染，需要显示器",
     "vkmark": "会全屏渲染，需要显示器",
     "lmbench": "交互式菜单，要按提示一步步选",
-    "cpuburn": "要用 shell 循环拉起多个 burnP6，界面不代跑",
     "UnixBench": "要先 make 编译，再跑 Run",
     "Phoronix Test Suite": "会联网下载测试套件，耗时不可控",
     "STREAM": "要先编译（gcc），再按核数调 -O3 参数",

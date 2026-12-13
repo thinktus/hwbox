@@ -15,7 +15,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "packaging"))
 from build_deb import read_ar, VERSION  # noqa: E402
 
-DEB = os.path.join(ROOT, "dist", "hwbox_%s_all.deb" % VERSION)
+DEB = os.path.join(ROOT, "dist", "hwbox_%s_amd64.deb" % VERSION)
 PY = sys.executable
 FAIL = []
 
