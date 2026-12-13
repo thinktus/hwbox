@@ -199,6 +199,12 @@ def _disk_item(d):
     node = d["node"]
     mount = DK.primary_mount(node)
     mu = DK.usage(mount)
+    # 盘温走 SMART 短缓存（smart/磁盘页都是一秒一刷，不能每次都调 smartctl）
+    temp = None
+    try:
+        temp = DK.smart(node).get("temp")
+    except Exception:
+        pass
     return {
         "node": node,
         "path": d.get("path") or "/dev/" + node,
@@ -209,6 +215,7 @@ def _disk_item(d):
         "bus": d.get("bus") or "",
         "rota": d.get("rota"),
         "mount": mount,
+        "temp": temp,
         "usage": dict(mu) if mu else None,
     }
 
@@ -314,9 +321,23 @@ def api_cpu():
     c["freq_base"] = COL.cpu_freq_base()
     c["temp"] = COL.cpu_temp()
     c["temp_each"] = COL.cpu_temp_each()
+    c["core_threads"] = COL.core_threads()
     c["caches"] = [{"level": l, "type": t, "size": s} for l, t, s in COL.cpu_caches()]
     c["top"] = COL.top_procs(8)
     return c
+
+
+def api_cpu_live():
+    """处理器页每秒拉一次：只给会变的数，top / 指令集 / 缓存都不带。"""
+    return {
+        "usage": COL.cpu_usage(),
+        "per_core": COL.per_core_usage(),
+        "freq": COL.cpu_freq_now(),
+        "freq_max": COL.cpu_freq_max(),
+        "temp": COL.cpu_temp(),
+        "temp_each": COL.cpu_temp_each(),
+        "load": COL.loadavg(),
+    }
 
 
 def api_memory():
@@ -1256,6 +1277,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(api_overview())
             if path == "/api/cpu":
                 return self._json(api_cpu())
+            if path == "/api/cpu/live":
+                return self._json(api_cpu_live())
             if path == "/api/memory":
                 return self._json(api_memory())
             if path == "/api/disks":

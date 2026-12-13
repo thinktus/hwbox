@@ -311,6 +311,37 @@ def cpu_caches():
 _prev_cpu = {"total": None, "idle": None, "ts": 0}
 
 
+_CORE_THREADS = None
+
+
+def core_threads():
+    """按物理核分组逻辑 CPU：[{core, pkg, threads: [...]}, ...]。
+
+    coretemp 的标签就是 core_id（这颗 14900HX 的 P 核是 0/4/8…，E 核是
+    32/33…），有了这张表，逐核温度和每核负载才能对上同一个圈。拓扑是死的，
+    第一次读完就缓存。
+    """
+    global _CORE_THREADS
+    if _CORE_THREADS is not None:
+        return _CORE_THREADS
+    groups = {}
+    if IS_LINUX:
+        base = "/sys/devices/system/cpu"
+        try:
+            names = [n for n in os.listdir(base) if re.match(r"^cpu\d+$", n)]
+        except OSError:
+            names = []
+        for n in sorted(names, key=lambda s: int(s[3:])):
+            idx = int(n[3:])
+            core = read_int(os.path.join(base, n, "topology", "core_id"))
+            pkg = read_int(os.path.join(base, n, "topology", "physical_package_id"))
+            key = (0 if pkg is None else pkg, idx if core is None else core)
+            groups.setdefault(key, []).append(idx)
+    _CORE_THREADS = [{"core": k[1], "pkg": k[0], "threads": v}
+                     for k, v in sorted(groups.items())]
+    return _CORE_THREADS
+
+
 def cpu_usage():
     """总体 CPU 使用率（0-100），基于两次采样差值。"""
     if not IS_LINUX:

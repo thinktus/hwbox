@@ -724,6 +724,83 @@ async function pageOverview(main, force) {
 /* ============================================================
    页面：处理器
    ============================================================ */
+/* 4 张识别卡：核心/线程、频率、使用率、温度 —— 后三个每秒会变 */
+function cpuStatCards(c) {
+  const sockets = c.sockets || 1;
+  return [
+    stat("核心 / 线程", `${c.cores || "?"} / ${c.threads || "?"}`, "",
+         sockets > 1 ? `${sockets} 路 · 每路 ${c.cores_per_socket || "?"} 核` : "单路",
+         "", c.vendor || ""),
+    stat("当前频率", fmtHz(c.freq), "",
+         c.freq_max ? "最高 " + fmtHz(c.freq_max) : "无 cpufreq"),
+    stat("使用率", (c.usage || 0).toFixed(0), "%", "总体负载",
+         tone(usageKind(c.usage || 0))),
+    stat("温度", c.temp ? c.temp.toFixed(0) : "—", c.temp ? "°C" : "",
+         c.temp ? "实时" : "未暴露传感器",
+         c.temp ? tone(tempKind(c.temp)) : ""),
+  ].join("");
+}
+
+/* 逐核：一个物理核一个圈。外环负载（取该核所有线程的平均），内环温度
+   （coretemp 的 Core N 就是 core_id，按拓扑对得上）。两个环同心，核号与
+   温度写在圈下面，比原来「32 根进度条 + 25 格温度」两张卡省一半高度。 */
+function coreCells(d, topo) {
+  const temps = {};
+  (d.temp_each || []).forEach(t => {
+    const m = /core\s*(\d+)/i.exec(String(t.label || ""));
+    if (m) temps[+m[1]] = t.value;
+  });
+  const per = d.per_core || [];
+  const groups = (topo && topo.length)
+    ? topo
+    : per.map((_, i) => ({ core: i, threads: [i] }));
+  return groups.map(g => {
+    const vals = (g.threads || []).map(i => per[i]).filter(v => typeof v === "number");
+    const load = vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : null;
+    return { core: g.core, n: (g.threads || []).length, load, temp: temps[g.core] };
+  });
+}
+
+function coreRing(c) {
+  const R1 = 23, R2 = 14.5;
+  const c1 = 2 * Math.PI * R1, c2 = 2 * Math.PI * R2;
+  const load = c.load == null ? 0 : Math.max(0, Math.min(100, c.load));
+  const hasT = c.temp != null;
+  const tArc = hasT ? Math.max(0, Math.min(100, c.temp)) : 0;
+  // 负载环平时用青色，只有真正吃满/偏热才转黄红；温度环走温度色。
+  // 两个都取 ok 色会变成两条绿弧，分不清谁是谁。
+  const lk = load >= 90 ? "bad" : load >= 75 ? "warn" : "cyan";
+  const tk = hasT ? tempKind(c.temp) : "";
+  return `<div class="core-r" title="核 ${c.core}${c.n > 1 ? " · " + c.n + " 线程" : ""}
+    · 负载 ${load.toFixed(0)}%${hasT ? " · " + c.temp.toFixed(0) + "°C" : " · 无温度传感器"}">
+    <svg viewBox="0 0 54 54">
+      <circle cx="27" cy="27" r="${R1}" fill="none" stroke="var(--bar-bg)" stroke-width="5"/>
+      <circle cx="27" cy="27" r="${R1}" fill="none" stroke="${tone(lk)}" stroke-width="5"
+        stroke-linecap="round" transform="rotate(-90 27 27)"
+        stroke-dasharray="${(c1 * load / 100).toFixed(1)} ${c1.toFixed(1)}"/>
+      <circle cx="27" cy="27" r="${R2}" fill="none" stroke="var(--bar-bg)" stroke-width="3.5"/>
+      ${hasT ? `<circle cx="27" cy="27" r="${R2}" fill="none" stroke="${tone(tk)}" stroke-width="3.5"
+        stroke-linecap="round" transform="rotate(-90 27 27)"
+        stroke-dasharray="${(c2 * tArc / 100).toFixed(1)} ${c2.toFixed(1)}"/>` : ""}
+    </svg>
+    <b>${load.toFixed(0)}<i>%</i></b>
+    <span class="cap">C${c.core}<em${hasT ? ` style="color:${tone(tk)}"` : ""}>${
+      hasT ? Math.round(c.temp) + "°" : "—"}</em></span>
+  </div>`;
+}
+
+function coreRingsHtml(d, topo) {
+  const cells = coreCells(d, topo);
+  if (!cells.length) return empty("未读到每核数据（需要 /proc/stat）");
+  return `<div class="core-rings">${cells.map(coreRing).join("")}</div>`;
+}
+
+function threadBarsHtml(per) {
+  return `<div class="core-grid">${(per || []).map((v, i) => `<div class="core-cell">
+    <span class="core-id">#${i}</span>${bar(v, usageKind(v))}
+    <span class="core-pct">${v.toFixed(0)}%</span></div>`).join("")}</div>`;
+}
+
 async function pageCpu(main, force) {
   main.innerHTML = loading("正在读取处理器信息…");
   const c = await api("/api/cpu");
@@ -731,6 +808,7 @@ async function pageCpu(main, force) {
   const flags = c.flags || [];
   const sockets = c.sockets || 1;
   const pkgs = c.packages || [];
+  const topo = c.core_threads || [];
   const KEY = ["sse4_2", "avx", "avx2", "avx512f", "aes", "sha_ni", "vmx", "smep",
                "fma", "bmi2", "rdrand", "pdpe1gb", "f16c", "xsave"];
   const has = KEY.filter(k => flags.includes(k));
@@ -739,21 +817,10 @@ async function pageCpu(main, force) {
     <div class="page-head">
       <div><h1 class="page-title">处理器</h1>
         <p class="page-desc">${sockets > 1 ? sockets + " 路 × " : ""}${esc(c.model || "—")}</p></div>
-      <div class="actions"><button class="btn" id="btnRefresh">刷新</button></div>
+      <div class="actions">${liveBadge()}<button class="btn" id="btnRefresh">刷新</button></div>
     </div>
 
-    <div class="grid g4 mb12">
-      ${stat("核心 / 线程", `${c.cores || "?"} / ${c.threads || "?"}`, "",
-             sockets > 1 ? `${sockets} 路 · 每路 ${c.cores_per_socket || "?"} 核` : "单路",
-             "", c.vendor || "")}
-      ${stat("当前频率", fmtHz(c.freq), "",
-             c.freq_max ? "最高 " + fmtHz(c.freq_max) : "无 cpufreq")}
-      ${stat("使用率", (c.usage || 0).toFixed(0), "%", "总体负载",
-             tone(usageKind(c.usage || 0)))}
-      ${stat("温度", c.temp ? c.temp.toFixed(0) : "—", c.temp ? "°C" : "",
-             c.temp ? "实时" : "未暴露传感器",
-             c.temp ? tone(tempKind(c.temp)) : "")}
-    </div>
+    <div class="grid g4 mb12" id="cpuStats">${cpuStatCards(c)}</div>
 
     <div class="grid g2 mb12">
       ${card("规格", kvRows([
@@ -779,18 +846,13 @@ async function pageCpu(main, force) {
                      p.mhz ? Math.round(p.mhz) + " MHz" : "—", p.cache || "—"])
     ), { flush: true, style: "margin-bottom:12px" }) : ""}
 
-    ${card("每核负载", per.length ? `<div class="core-grid">
-      ${per.map((v, i) => `<div class="core-cell">
-        <span class="core-id">#${i}</span>${bar(v, usageKind(v))}
-        <span class="core-pct">${v.toFixed(0)}%</span></div>`).join("")}</div>`
-      : empty("未读到每核数据（需要 /proc/stat）"))}
-
-    ${(c.temp_each || []).length ? card("逐核温度", `<div class="temp-grid">
-      ${c.temp_each.map(it => `<div class="temp-cell">
-        <span class="nm">${esc(it.label)}</span>
-        <span class="vl" style="color:${tone(tempKind(it.value))}">${
-          Math.round(it.value * 10) / 10}<small>°C</small></span></div>`).join("")}</div>`, {
-        right: tag(c.temp_each.length + " 路", "cyan"), style: "margin-top:12px" }) : ""}
+    ${card("逐核 · 负载与温度",
+      `<div id="coreRings">${coreRingsHtml(c, topo)}</div>
+       ${per.length ? `<details class="fold" style="margin-top:12px">
+         <summary>按线程看（${per.length} 个逻辑核）</summary>
+         <div class="fold-body"><div id="threadBars">${threadBarsHtml(per)}</div></div>
+       </details>` : ""}`,
+      { right: `<span class="ring-key"><i class="o"></i>负载<i class="i"></i>温度</span>` })}
 
     ${card("指令集与特性", `
       <div class="wrap" style="margin-bottom:10px">
@@ -807,12 +869,68 @@ async function pageCpu(main, force) {
     ), { flush: true }) : ""}
   `;
   $("#btnRefresh").onclick = () => render(true);
+
+  // 每秒只刷会变的三块：顶部数字、逐核圈、按线程的条
+  const base = { cores: c.cores, threads: c.threads, sockets: sockets,
+                 cores_per_socket: c.cores_per_socket, freq_max: c.freq_max,
+                 vendor: c.vendor };
+  mountPoll(() => api("/api/cpu/live"), d => {
+    const st = $("#cpuStats");
+    if (st) st.innerHTML = cpuStatCards(Object.assign({}, base, d));
+    const rg = $("#coreRings");
+    if (rg) rg.innerHTML = coreRingsHtml(d, topo);
+    const tb = $("#threadBars");
+    if (tb) tb.innerHTML = threadBarsHtml(d.per_core);
+  });
+
   await renderRelatedTools(main, "cpu", "处理器 · 外部工具", force);
 }
 
 /* ============================================================
    页面：内存
    ============================================================ */
+/* ---- 内存页的动态部分：四张数字卡 / 使用明细 / 内存条温度 ---- */
+function memStatHtml(m) {
+  const pct = m.total ? m.used * 100 / m.total : 0;
+  const swapPct = m.swap_total ? m.swap_used * 100 / m.swap_total : 0;
+  return [
+    stat("物理内存", fmtBytes(m.total), "", "MemTotal"),
+    stat("已用", fmtBytes(m.used), "", `占用 ${pct.toFixed(0)}%`, tone(usageKind(pct))),
+    stat("可用", fmtBytes(m.available), "", "含可回收缓存"),
+    stat("交换分区", m.swap_total ? fmtBytes(m.swap_total) : "未启用", "",
+         m.swap_total ? `已用 ${swapPct.toFixed(0)}%` : "无 swap"),
+  ].join("");
+}
+
+function memBarsHtml(m) {
+  const pct = m.total ? m.used * 100 / m.total : 0;
+  const buff = m.buffers || 0, cached = m.cached || 0;
+  const swapPct = m.swap_total ? m.swap_used * 100 / m.swap_total : 0;
+  const pc = v => (m.total ? v / m.total * 100 : 0);
+  return `
+    ${barRow("已用", pct, fmtBytes(m.used), usageKind(pct))}
+    ${barRow("缓冲", pc(buff), fmtBytes(buff), "blue")}
+    ${barRow("缓存", pc(cached), fmtBytes(cached), "blue")}
+    ${m.swap_total ? barRow("交换", swapPct, fmtBytes(m.swap_used), usageKind(swapPct)) : ""}
+    <div style="margin-top:12px;border-top:1px solid var(--line-soft);padding-top:10px">
+      ${kvRows([
+        ["MemFree", fmtBytes(m.free)],
+        ["MemAvailable", fmtBytes(m.available)],
+        ["Buffers", fmtBytes(buff)],
+        ["Cached", fmtBytes(cached)],
+      ])}
+    </div>`;
+}
+
+function memTempHtml(m) {
+  const items = m.temp_each || [];
+  if (!items.length) return "";
+  return `<div class="temp-grid">${items.map(it => `<div class="temp-cell">
+    <span class="nm">${esc(it.label)}</span>
+    <span class="vl" style="color:${tone(tempKind(it.value))}">${
+      Math.round(it.value * 10) / 10}<small>°C</small></span></div>`).join("")}</div>`;
+}
+
 async function pageMemory(main, force) {
   main.innerHTML = loading("正在读取内存信息…");
   const m = await api("/api/memory");
@@ -830,34 +948,16 @@ async function pageMemory(main, force) {
   main.innerHTML = `
     <div class="page-head">
       <div><h1 class="page-title">内存</h1>
-        <p class="page-desc">总量 ${fmtBytes(m.total)} · 已用 ${fmtBytes(m.used)}${
+        <p class="page-desc" id="memDesc">总量 ${fmtBytes(m.total)} · 已用 ${fmtBytes(m.used)}${
           mods.length ? ` · ${mods.length} 条内存` : ""}${
           slotTotal ? ` · ${slotUsed}/${slotTotal} 槽` : ""}</p></div>
-      <div class="actions"><button class="btn" id="btnRefresh">刷新</button></div>
+      <div class="actions">${liveBadge()}<button class="btn" id="btnRefresh">刷新</button></div>
     </div>
 
-    <div class="grid g4 mb12">
-      ${stat("物理内存", fmtBytes(m.total), "", "MemTotal")}
-      ${stat("已用", fmtBytes(m.used), "", `占用 ${pct.toFixed(0)}%`, tone(usageKind(pct)))}
-      ${stat("可用", fmtBytes(m.available), "", "含可回收缓存")}
-      ${stat("交换分区", m.swap_total ? fmtBytes(m.swap_total) : "未启用", "",
-             m.swap_total ? `已用 ${swapPct.toFixed(0)}%` : "无 swap")}
-    </div>
+    <div class="grid g4 mb12" id="memStats">${memStatHtml(m)}</div>
 
     <div class="grid g23 mb12">
-      ${card("使用明细", `
-        ${barRow("已用", pct, fmtBytes(m.used), usageKind(pct))}
-        ${barRow("缓冲", buff / m.total * 100, fmtBytes(buff), "blue")}
-        ${barRow("缓存", cached / m.total * 100, fmtBytes(cached), "blue")}
-        ${m.swap_total ? barRow("交换", swapPct, fmtBytes(m.swap_used), usageKind(swapPct)) : ""}
-        <div style="margin-top:12px;border-top:1px solid var(--line-soft);padding-top:10px">
-          ${kvRows([
-            ["MemFree", fmtBytes(m.free)],
-            ["MemAvailable", fmtBytes(m.available)],
-            ["Buffers", fmtBytes(buff)],
-            ["Cached", fmtBytes(cached)],
-          ])}
-        </div>`)}
+      ${card("使用明细", `<div id="memBars">${memBarsHtml(m)}</div>`)}
       ${card("带宽实测", `
         <div style="padding:2px 0 12px;text-align:center">
           <div class="mono" style="font-size:26px;font-weight:700;color:var(--cyan)">
@@ -889,13 +989,20 @@ async function pageMemory(main, force) {
       + ` <button class="btn xs ghost" id="btnMemReauth">重新授权</button>`,
       "")}</div>` : ""}
 
-    ${(m.temp_each || []).length ? card("内存条温度", `<div class="temp-grid">
-      ${m.temp_each.map(it => `<div class="temp-cell">
-        <span class="nm">${esc(it.label)}</span>
-        <span class="vl" style="color:${tone(tempKind(it.value))}">${
-          Math.round(it.value * 10) / 10}<small>°C</small></span></div>`).join("")}</div>`, {
+    ${(m.temp_each || []).length ? card("内存条温度", `<div id="memTemps">${memTempHtml(m)}</div>`, {
         right: tag(m.temp_each.length + " 条", "cyan"), style: "margin-top:12px" }) : ""}
   `;
+  // 每秒刷一次：四张数字卡、使用明细条、内存条温度
+  mountPoll(() => api("/api/memory"), d => {
+    const st = $("#memStats");
+    if (st) st.innerHTML = memStatHtml(d);
+    const br = $("#memBars");
+    if (br) br.innerHTML = memBarsHtml(d);
+    const tp = $("#memTemps");
+    if (tp) tp.innerHTML = memTempHtml(d);
+    const ds = $("#memDesc");
+    if (ds) ds.textContent = `总量 ${fmtBytes(d.total)} · 已用 ${fmtBytes(d.used)}`;
+  });
   const memAuthBtn = $("#btnMemAuth");
   if (memAuthBtn) {
     memAuthBtn.onclick = () => authorizePriv("memory", { after: () => render(true) });
@@ -943,7 +1050,7 @@ async function pageStorage(main, force) {
       <div><h1 class="page-title">磁盘</h1>
         <p class="page-desc">${disks.length} 块物理设备 · SMART
           ${r.smartctl ? "已启用" : "不可用"}${r.need_auth ? " · 待授权" : ""}</p></div>
-      <div class="actions"><button class="btn" id="btnRefresh">重新扫描</button></div>
+      <div class="actions">${liveBadge()}<button class="btn" id="btnRefresh">重新扫描</button></div>
     </div>
 
     ${!r.smartctl ? note(`未安装 <code>smartmontools</code>，健康度无法读取。安装后重试：
@@ -959,7 +1066,9 @@ async function pageStorage(main, force) {
     <div class="grid g32 top">
       <div>
         <div class="card">
-          <div class="card-head"><span class="card-title">设备列表</span></div>
+          <div class="card-head"><span class="card-title">设备列表</span>
+            <span class="right" style="font-size:10.5px;color:var(--fg-faint)">
+              占用与盘温每秒刷新</span></div>
           <div class="card-body flush"><div class="dev-list" id="devList"></div></div>
         </div>
         <div id="partBox"></div>
@@ -977,18 +1086,31 @@ async function pageStorage(main, force) {
     smartReauth.onclick = () => authorizePriv("disks", { after: () => render(true) });
   }
 
+  renderDevList(disks);
+
+  $("#btnRefresh").onclick = () => render(true);
+  // 每秒只刷设备列表：占用条、盘温、健康标签
+  mountPoll(() => api("/api/disks"), d => renderDevList(d.disks || []));
+  showDisk(S.disk);
+  await renderRelatedTools(main, "disk", "磁盘 · 外部工具", force);
+}
+
+/* 设备列表：占用条 + 盘温，每秒重画一次（重画要重新挂点击，否则点不动） */
+function renderDevList(disks) {
   const list = $("#devList");
+  if (!list) return;
   list.innerHTML = disks.map(d => `
     <div class="dev${d.node === S.disk ? " on" : ""}" data-node="${esc(d.node)}">
       <div class="r1"><span class="node">${esc(d.node)}</span>
         ${d.health ? tag(d.health.text, d.health.level) : ""}
         <span style="margin-left:auto;font-size:10.5px;color:var(--fg-faint)"
           class="mono">${fmtBytes(d.size)}</span></div>
-      <div class="r2">${esc(d.model)} · ${esc(d.media)} · ${esc(d.bus)}</div>
+      <div class="r2">${esc(d.model)} · ${esc(d.media)} · ${esc(d.bus)}${
+        d.temp != null ? ` · <span style="color:${tone(tempKind(d.temp))}">${
+          Math.round(d.temp)}°C</span>` : ""}</div>
       <div class="r3">${d.usage ? bar(d.usage.pct, usageKind(d.usage.pct)) : ""}
         <span class="cap">${d.usage ? d.usage.pct.toFixed(0) + "%" : "未挂载"}</span></div>
     </div>`).join("");
-
   $$(".dev").forEach(el => {
     el.onclick = () => {
       S.disk = el.dataset.node;
@@ -996,10 +1118,6 @@ async function pageStorage(main, force) {
       showDisk(S.disk);
     };
   });
-
-  $("#btnRefresh").onclick = () => render(true);
-  showDisk(S.disk);
-  await renderRelatedTools(main, "disk", "磁盘 · 外部工具", force);
 }
 
 async function showDisk(node) {
@@ -1150,9 +1268,8 @@ async function showDisk(node) {
 /* ============================================================
    页面：显卡
    ============================================================ */
-async function pageGpu(main, force) {
-  main.innerHTML = loading("正在读取显卡信息…");
-  const g = await api("/api/gpu");
+/* ---- 显卡页：把 api/gpu 的原始数据配成可直接渲染的模型 ---- */
+function gpuModel(g) {
   const pciShort = s => {
     const p = String(s || "").split(":").filter(Boolean);
     return p.length >= 2 ? p.slice(-2).join(":") : String(s || "");
@@ -1173,46 +1290,73 @@ async function pageGpu(main, force) {
   });
   const drvVers = [...new Set(nvs.map(x => x.driver).filter(Boolean))];
   const vram = nvs.reduce((a, x) => a + (parseInt(x.mem, 10) || 0), 0) * 1024 * 1024;
+  return { cards, nvs, drvVers, vram, has_nvidia: !!g.has_nvidia };
+}
+
+function gpuStatHtml(m) {
+  return [
+    stat("显示适配器", m.cards.length, "个", "PCI 枚举"),
+    stat("NVIDIA", m.nvs.length, "块", m.nvs.length ? "nvidia-smi" : "未检测到"),
+    stat("驱动版本", m.drvVers.length ? m.drvVers.join(" / ") : "—", "",
+         m.nvs.length ? "统一驱动" : "无专有驱动"),
+    stat("NVIDIA 总显存", m.vram ? fmtBytes(m.vram) : "—", "", "所有卡合计"),
+  ].join("");
+}
+
+function gpuCardsHtml(m) {
+  return m.cards.map((c, i) => {
+    const nv = c.nv || {};
+    return card(
+      c.name || nv.name || "适配器 " + (i + 1),
+      kvRows([
+        ["PCI 插槽", esc(c.slot || nv.pci || "—")],
+        ["PCI ID", esc(c.pci_id || "—")],
+        ["驱动", esc(nv.driver || "—")],
+        ["显存", nv.mem ? nv.mem + " MB" : "—"],
+        ["温度", nv.temp ? `<span style="color:${tone(tempKind(nv.temp))}">${
+          nv.temp} °C</span>` : "—"],
+        ["利用率", nv.util !== undefined && nv.util !== "" ? nv.util + " %" : "—"],
+      ]), { right: tag(nv.mem ? "NVIDIA" : (i === 0 ? "主显示" : "副"),
+                       nv.mem ? "cyan" : ""),
+            // 单卡（或奇数张）时最后一张横跨两栏，右边不留半格空白
+            style: (m.cards.length % 2 && i === m.cards.length - 1)
+                   ? "grid-column: 1 / -1" : "" }
+    );
+  }).join("");
+}
+
+async function pageGpu(main, force) {
+  main.innerHTML = loading("正在读取显卡信息…");
+  const g = await api("/api/gpu");
+  const m = gpuModel(g);
 
   main.innerHTML = `
     <div class="page-head">
       <div><h1 class="page-title">显卡</h1>
-        <p class="page-desc">${cards.length} 个显示适配器${
-          nvs.length ? ` · ${nvs.length} 块 NVIDIA` : ""}</p></div>
-      <div class="actions"><button class="btn" id="btnRefresh">刷新</button></div>
+        <p class="page-desc">${m.cards.length} 个显示适配器${
+          m.nvs.length ? ` · ${m.nvs.length} 块 NVIDIA` : ""}</p></div>
+      <div class="actions">${liveBadge()}<button class="btn" id="btnRefresh">刷新</button></div>
     </div>
 
-    ${cards.length ? `<div class="grid g4 mb12">
-      ${stat("显示适配器", cards.length, "个", "PCI 枚举")}
-      ${stat("NVIDIA", nvs.length, "块", nvs.length ? "nvidia-smi" : "未检测到")}
-      ${stat("驱动版本", drvVers.length ? drvVers.join(" / ") : "—", "",
-             nvs.length ? "统一驱动" : "无专有驱动")}
-      ${stat("NVIDIA 总显存", vram ? fmtBytes(vram) : "—", "", "所有卡合计")}
-    </div>` : ""}
+    ${m.cards.length ? `<div class="grid g4 mb12" id="gpuStats">${gpuStatHtml(m)}</div>` : ""}
 
-    ${cards.length ? `<div class="grid g2">${cards.map((c, i) => {
-      const nv = c.nv || {};
-      return card(
-        c.name || nv.name || "适配器 " + (i + 1),
-        kvRows([
-          ["PCI 插槽", esc(c.slot || nv.pci || "—")],
-          ["PCI ID", esc(c.pci_id || "—")],
-          ["驱动", esc(nv.driver || "—")],
-          ["显存", nv.mem ? nv.mem + " MB" : "—"],
-          ["温度", nv.temp ? nv.temp + " °C" : "—"],
-          ["利用率", nv.util !== undefined && nv.util !== "" ? nv.util + " %" : "—"],
-        ]), { right: tag(nv.mem ? "NVIDIA" : (i === 0 ? "主显示" : "副"),
-                         nv.mem ? "cyan" : ""),
-              // 单卡（或奇数张）时最后一张横跨两栏，右边不留半格空白
-              style: (cards.length % 2 && i === cards.length - 1)
-                     ? "grid-column: 1 / -1" : "" }
-      );
-    }).join("")}</div>` : empty("未检测到显卡（lspci 不可用或为纯核显服务器）")}
+    ${m.cards.length ? `<div class="grid g2" id="gpuCards">${gpuCardsHtml(m)}</div>`
+      : empty("未检测到显卡（lspci 不可用或为纯核显服务器）")}
 
-    ${!g.has_nvidia ? note(`未检测到 <code>nvidia-smi</code>。NVIDIA 卡的实时状态需要专有驱动，
+    ${!m.has_nvidia ? note(`未检测到 <code>nvidia-smi</code>。NVIDIA 卡的实时状态需要专有驱动，
       装好后这里会多出每块卡的显存、温度与利用率。`, "") : ""}
   `;
   $("#btnRefresh").onclick = () => render(true);
+  // 每秒刷温度 / 利用率 / 显存：直接重画整块，卡面里其他字段本来也是死的
+  if (m.cards.length) {
+    mountPoll(() => api("/api/gpu"), d => {
+      const mm = gpuModel(d);
+      const st = $("#gpuStats");
+      if (st) st.innerHTML = gpuStatHtml(mm);
+      const cs = $("#gpuCards");
+      if (cs) cs.innerHTML = gpuCardsHtml(mm);
+    });
+  }
   await renderGpuChain(main, force);
   // 驱动 / CUDA / gpu-burn 在上面的「一键就绪」链里已经有了，这里不重复列
   await renderRelatedTools(main, "gpu", "显卡 · 外部工具", force,
@@ -1286,31 +1430,18 @@ function tempRows(items) {
   }).join("") + `</div>`;
 }
 
-async function pageTemps(main, force) {
-  main.innerHTML = loading("正在读取各部件温度…");
-  let d;
-  try { d = await api("/api/temps"); }
-  catch (e) { main.innerHTML = note(esc(e.message), "bad"); return; }
-
+/* ---- 温度总览：数字卡 + 四张逐件温度表，每秒重画 ---- */
+function tempsBodyHtml(d) {
   const cpu = d.cpu || {}, mem = d.memory || {}, gpu = d.gpu || {}, disk = d.disk || {};
-  const cpuItems = (cpu.items || []).slice();
+  const cpuItems = cpu.items || [];
   const gpuItems = gpu.items || [];
   const diskItems = disk.items || [];
   const memItems = mem.items || [];
-
   const hot = arr => {
     const vals = (arr || []).map(x => x.value).filter(v => v != null);
     return vals.length ? Math.max(...vals) : null;
   };
-  const hottest = hot(cpuItems.concat(gpuItems, diskItems, memItems));
-
-  main.innerHTML = `
-    <div class="page-head">
-      <div><h1 class="page-title">温度总览</h1>
-        <p class="page-desc">CPU 逐核 · 内存条 · 每块显卡 · 每块硬盘，逐个读取实时温度</p></div>
-      <div class="actions"><button class="btn" id="btnRefresh">刷新</button></div>
-    </div>
-
+  return `
     <div class="grid g4 mb12">
       ${stat("CPU 封装", cpu.package != null ? Math.round(cpu.package) : "—", "°C",
              cpuItems.length ? cpuItems.length + " 路传感器" : "未暴露",
@@ -1331,14 +1462,34 @@ async function pageTemps(main, force) {
     ${card("内存 · 逐条温度", tempRows(memItems), {
       right: memItems.length ? tag(memItems.length + " 条", "cyan") : tag("本平台无", "warn"),
       style: "margin-top:12px" })}
-    ${!memItems.length ? note(`消费级 DDR4 内存条普遍没有温度传感器；部分 DDR5 主板经
-      <code>jc42</code> / <code>spd5118</code> 驱动暴露 SPD 温度，装上后这里会自动显示。`, "") : ""}
     ${card("显卡 · 逐块温度", tempRows(gpuItems), {
       right: gpuItems.length ? tag(gpuItems.length + " 块", "cyan") : tag("无传感器"),
       style: "margin-top:12px" })}
     ${card("硬盘 · 逐块温度", tempRows(diskItems), {
       right: diskItems.length ? tag(diskItems.length + " 块", "cyan") : tag("SMART 未暴露", "warn"),
       style: "margin-top:12px" })}
+  `;
+}
+
+async function pageTemps(main, force) {
+  main.innerHTML = loading("正在读取各部件温度…");
+  let d;
+  try { d = await api("/api/temps"); }
+  catch (e) { main.innerHTML = note(esc(e.message), "bad"); return; }
+
+  const hasMem = ((d.memory || {}).items || []).length;
+
+  main.innerHTML = `
+    <div class="page-head">
+      <div><h1 class="page-title">温度总览</h1>
+        <p class="page-desc">CPU 逐核 · 内存条 · 每块显卡 · 每块硬盘，逐个读取实时温度</p></div>
+      <div class="actions">${liveBadge()}<button class="btn" id="btnRefresh">刷新</button></div>
+    </div>
+
+    <div id="tempBody">${tempsBodyHtml(d)}</div>
+
+    ${!hasMem ? note(`消费级 DDR4 内存条普遍没有温度传感器；部分 DDR5 主板经
+      <code>jc42</code> / <code>spd5118</code> 驱动暴露 SPD 温度，装上后这里会自动显示。`, "") : ""}
 
     ${note(`颜色：${tag("正常 <70°C", "ok")} ${tag("偏高 70–84°C", "warn")} ${
       tag("过高 ≥85°C", "bad")} · 压测时盯着这里看，配合「压力测试」页观察升温曲线。`, "")}
@@ -1347,18 +1498,20 @@ async function pageTemps(main, force) {
       显卡侧的（nvtop、amdgpu_top、intel_gpu_top）在<a href="#gpu">显卡</a>页。`, "")}
   `;
   $("#btnRefresh").onclick = () => render(true);
+  mountPoll(() => api("/api/temps"), dd => {
+    const box = $("#tempBody");
+    if (box) box.innerHTML = tempsBodyHtml(dd);
+  });
 }
 
 /* ============================================================
    页面：传感器
    ============================================================ */
-async function pageSensors(main) {
-  main.innerHTML = loading("正在读取传感器…");
-  const s = await api("/api/sensors");
+/* ---- 传感器：4 张数字卡 + 四张读数表，每秒重画 ---- */
+function sensorBodyHtml(s) {
   const grp = s.groups || {};
   const temps = grp.temp || [], fans = grp.fan || [];
   const volts = grp.in || [], pows = grp.power || [];
-  const total = (s.items || []).length;
 
   const rowsHtml = (arr, fmt, unit) => arr.length ? arr.map(it => {
     let color = "";
@@ -1376,13 +1529,7 @@ async function pageSensors(main) {
 
   const maxTemp = temps.length ? Math.max(...temps.map(t => t.value)) : null;
 
-  main.innerHTML = `
-    <div class="page-head">
-      <div><h1 class="page-title">传感器</h1>
-        <p class="page-desc">数据来自内核 hwmon 子系统，共 ${total} 个读数</p></div>
-      <div class="actions"><button class="btn" id="btnRefresh">刷新</button></div>
-    </div>
-
+  return `
     <div class="grid g4 mb12">
       ${stat("处理器温度", s.cpu_temp ? s.cpu_temp.toFixed(0) : "—", s.cpu_temp ? "°C" : "",
              s.cpu_temp ? "实时" : "未暴露", s.cpu_temp ? tone(tempKind(s.cpu_temp)) : "")}
@@ -1396,21 +1543,71 @@ async function pageSensors(main) {
       ${card("风扇转速", rowsHtml(fans, num0, "RPM"))}
       ${card("电压", rowsHtml(volts, num3, "V"))}
       ${card("功耗", rowsHtml(pows, num1, "W"))}
+    </div>`;
+}
+
+async function pageSensors(main) {
+  main.innerHTML = loading("正在读取传感器…");
+  const s = await api("/api/sensors");
+  const total = (s.items || []).length;
+
+  main.innerHTML = `
+    <div class="page-head">
+      <div><h1 class="page-title">传感器</h1>
+        <p class="page-desc">数据来自内核 hwmon 子系统，共 ${total} 个读数 · 每秒刷新</p></div>
+      <div class="actions">${liveBadge()}<button class="btn" id="btnRefresh">刷新</button></div>
     </div>
+
+    <div id="sensorBody">${sensorBodyHtml(s)}</div>
 
     ${total === 0 ? note(`没有读到任何 hwmon 传感器。先加载内核模块：
       <code>sudo modprobe coretemp</code>（Intel）或 <code>sudo modprobe k10temp</code>（AMD），
       也可安装 <code>lm-sensors</code> 后执行 <code>sudo sensors-detect</code>。`, "warn") : ""}
   `;
   $("#btnRefresh").onclick = () => render(true);
+  mountPoll(() => api("/api/sensors"), dd => {
+    const box = $("#sensorBody");
+    if (box) box.innerHTML = sensorBodyHtml(dd);
+  });
 }
 
 /* ============================================================
    页面：网络
    ============================================================ */
-async function pageNet(main, force) {
-  main.innerHTML = loading("正在读取网卡…");
-  const n = await api("/api/net");
+/* ---- 网络：接口表每秒重画，收发速率由相邻两次采样的差值算 ---- */
+let _netPrev = null;
+
+function netRates(list) {
+  const now = Date.now();
+  const out = {};
+  if (_netPrev && now - _netPrev.ts >= 200) {
+    const dt = (now - _netPrev.ts) / 1000.0;
+    list.forEach(i => {
+      const p = _netPrev.rx[i.name];
+      if (p == null) return;
+      out[i.name] = {
+        rx: Math.max(0, (i.rx - p) / dt),
+        tx: Math.max(0, (i.tx - _netPrev.tx[i.name]) / dt),
+      };
+    });
+  }
+  _netPrev = {
+    ts: now,
+    rx: Object.fromEntries(list.map(i => [i.name, i.rx])),
+    tx: Object.fromEntries(list.map(i => [i.name, i.tx])),
+  };
+  return out;
+}
+
+function fmtRate(bps) {
+  if (bps == null) return "—";
+  const u = ["B/s", "KB/s", "MB/s", "GB/s"];
+  let v = bps, i = 0;
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return (v >= 100 || i === 0 ? Math.round(v) : v.toFixed(1)) + " " + u[i];
+}
+
+function netBodyHtml(n, rates) {
   const list = n.ifaces || [];
   const up = list.filter(i => i.state === "up");
   const speedCell = i => {
@@ -1420,14 +1617,12 @@ async function pageNet(main, force) {
       : "接口是 down，没有协商速率";
     return `<span style="color:var(--fg-faint);cursor:help" title="${esc(why)}">—</span>`;
   };
-
-  main.innerHTML = `
-    <div class="page-head">
-      <div><h1 class="page-title">网络</h1>
-        <p class="page-desc">${list.length} 个接口 · ${up.length} 个已启用</p></div>
-      <div class="actions"><button class="btn" id="btnRefresh">刷新</button></div>
-    </div>
-
+  const flow = (i, dir) => {
+    const r = (rates[i.name] || {})[dir];
+    const total = fmtBytes(i[dir] || 0);
+    return `<span class="flow"><b>${fmtRate(r)}</b><i>共 ${total}</i></span>`;
+  };
+  return `
     <div class="grid g4 mb12">
       ${stat("接口总数", list.length, "个", "不含 loopback")}
       ${stat("已启用", up.length, "个", "operstate = up")}
@@ -1445,17 +1640,44 @@ async function pageNet(main, force) {
         i.driver || "—",
         i.mac || "—",
         (i.ipv4 || []).join(", ") || "—",
-        fmtBytes(i.rx), fmtBytes(i.tx),
-      ])) , { flush: true })}
+        flow(i, "rx"), flow(i, "tx"),
+      ])), { flush: true })}
 
-    ${note(`「速率」是 ethtool 的链路协商速率：有线口 up 才有（100 / 1000 / 2500 Mb/s），
-      无线口一般不上报 —— 看实际吞吐更准的是接收 / 发送两列的增量。`, "")}
+    <p style="margin:10px 2px 0;font-size:11px;color:var(--fg-faint);line-height:1.7">
+      「速率」是 ethtool 的链路协商速率（有线口 up 才有）；表格右侧两列上行是每秒实测吞吐，
+      由相邻两次采样的字节差算出，下行是累计值。</p>`;
+}
+
+async function pageNet(main, force) {
+  main.innerHTML = loading("正在读取网卡…");
+  const n = await api("/api/net");
+  const list = n.ifaces || [];
+  const up = list.filter(i => i.state === "up");
+
+  main.innerHTML = `
+    <div class="page-head">
+      <div><h1 class="page-title">网络</h1>
+        <p class="page-desc" id="netDesc">${list.length} 个接口 · ${up.length} 个已启用</p></div>
+      <div class="actions">${liveBadge()}<button class="btn" id="btnRefresh">刷新</button></div>
+    </div>
+
+    <div id="netBody">${netBodyHtml(n, netRates(list))}</div>
 
     ${(n.users || []).length ? card("登录用户", table(
       [{ t: "会话", name: true }], (n.users || []).map(u => [esc(u)])
     ), { flush: true, style: "margin-top:12px" }) : ""}
   `;
   $("#btnRefresh").onclick = () => render(true);
+  mountPoll(() => api("/api/net"), d => {
+    const box = $("#netBody");
+    if (!box) return;
+    const ifs = d.ifaces || [];
+    box.innerHTML = netBodyHtml(d, netRates(ifs));
+    const ds = $("#netDesc");
+    if (ds) {
+      ds.textContent = `${ifs.length} 个接口 · ${ifs.filter(i => i.state === "up").length} 个已启用`;
+    }
+  });
   await renderRelatedTools(main, "net", "网络 · 外部工具", force);
 }
 
@@ -3065,6 +3287,33 @@ const PAGES = {
   report: pageReport,
 };
 
+/* ---------- 页面级定时刷新：每秒拉自己的接口，只重画该重画的那几块 ----------
+   不整页重排：整页 re-render 会闪、会丢滚动位置、会打断正在点的按钮。
+   apply(d) 自己决定动哪几个节点，拉失败就留着上一轮的数。 */
+let _polls = [];
+
+function stopPolls() {
+  _polls.forEach(t => clearInterval(t));
+  _polls = [];
+}
+
+function mountPoll(fetchFn, apply, ms) {
+  let busy = false;
+  const tick = async () => {
+    if (busy) return;
+    busy = true;
+    try { apply(await fetchFn()); } catch (e) { /* 这一次没拿到，下一秒再说 */ }
+    busy = false;
+  };
+  tick();
+  _polls.push(setInterval(tick, ms || 1000));
+}
+
+/* 页头的「每秒刷新」标记，插在按钮前面 */
+function liveBadge() {
+  return `<span class="ro-tag"><i class="live-dot"></i>1 s</span>`;
+}
+
 async function render(force) {
   const main = $("#content");
   const fn = PAGES[S.page] || PAGES.overview;
@@ -3081,6 +3330,7 @@ async function render(force) {
 
 function stopPageTimers() {
   stopLive();
+  stopPolls();
   if (stressTimer) { clearInterval(stressTimer); stressTimer = 0; }
 }
 
