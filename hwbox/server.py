@@ -1051,7 +1051,7 @@ def job_bench(seconds=1.0):
         mem, mem_info = B.mem_bandwidth()
         job.set(0.9, "磁盘顺序读写…")
         mount = _bench_mount()
-        seq = B.disk_seq(mount, size_mb=64, cancel=job.cancelled)
+        seq = B.disk_seq(mount, size_mb=128, cancel=job.cancelled)
         job.set(1.0, "完成")
 
         sc = B.score_cpu(single, multi_raw)

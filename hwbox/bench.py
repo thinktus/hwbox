@@ -181,8 +181,16 @@ def mem_bandwidth(seconds=0.8):
 # ============================================================
 #  磁盘测速
 # ============================================================
-def disk_seq(path, size_mb=256, cancel=None, on_progress=None):
-    """顺序写 + 顺序读，返回 {"write": MB/s, "read": MB/s}。"""
+def disk_seq(path, size_mb=128, cancel=None, on_progress=None):
+    """顺序写 + 顺序读，返回 {"write": MB/s, "read": MB/s, "direct": bool}。
+
+    优先走 O_DIRECT：不经过页缓存，写下去就是介质的速度，读也绕开
+    回读命中缓存的问题。之前是 buffered 写 + fsync、读前 fadvise 丢
+    缓存，同一块 NVMe 上写会在 950 和 2600 MB/s 之间跳（差在几时
+    触发回写、文件块什么时候真正分配），读则被页缓存预读卡在
+    1.3~1.5 GB/s，和 dd 的 3.6 GB/s 对不上。tmpfs 之类不支持
+    O_DIRECT 的文件系统自动退回 buffered 路径。
+    """
     if not path or not os.path.isdir(path):
         return {"error": "目录不可写：%s" % path}
     tmp = os.path.join(path, ".hwbox_bench.tmp")
@@ -190,38 +198,98 @@ def disk_seq(path, size_mb=256, cancel=None, on_progress=None):
     buf = b"\x5a" * blk
     res = {}
     try:
-        # 写
-        t0 = time.perf_counter()
-        with open(tmp, "wb", buffering=0) as f:
-            for i in range(size_mb):
-                if cancel and cancel():
-                    raise KeyboardInterrupt
-                f.write(buf)
-                if on_progress and i % 8 == 0:
-                    on_progress("写入", i / float(size_mb))
+        fd, direct = _open_direct(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC)
+        res["direct"] = direct
+        if direct:
+            # O_DIRECT 要求缓冲区和长度都按块对齐：mmap 出来天然是页对齐的
+            chunk = 4 * blk
+            bm = _aligned_buf(chunk, buf * 4)
+            mv = memoryview(bm)
             try:
-                os.fsync(f.fileno())
-            except OSError:
-                pass
-        dt = max(1e-6, time.perf_counter() - t0)
-        res["write"] = size_mb / dt
+                # 先写一小段热身：空闲一会儿的盘第一笔写会慢一倍
+                os.write(fd, mv[:chunk])
+                os.ftruncate(fd, 0)
+                left = size_mb * blk
+                done = 0
+                t0 = time.perf_counter()
+                while left > 0:
+                    if cancel and cancel():
+                        raise KeyboardInterrupt
+                    n = min(chunk, left)
+                    # write 可能短写，按返回值补齐，别把少写的块算成满速
+                    view = mv[:n]
+                    sent = 0
+                    while sent < n:
+                        w = os.write(fd, view[sent:])
+                        if w <= 0:
+                            raise OSError("写入未推进")
+                        sent += w
+                    left -= n
+                    done += n
+                    if on_progress and done % (32 * blk) == 0:
+                        on_progress("写入", done / float(size_mb * blk))
+                res["write"] = size_mb / max(1e-6, time.perf_counter() - t0)
+            finally:
+                os.close(fd)
 
-        # 读（先尝试丢掉页缓存，让它读到真实介质）
-        _drop_cache(tmp)
-        t0 = time.perf_counter()
-        n = 0
-        with open(tmp, "rb", buffering=0) as f:
-            while True:
-                if cancel and cancel():
-                    raise KeyboardInterrupt
-                b = f.read(blk * 4)
-                if not b:
-                    break
-                n += len(b)
-                if on_progress and (n // (blk * 4)) % 8 == 0:
-                    on_progress("读取", min(0.99, n / float(size_mb * blk)))
-        dt = max(1e-6, time.perf_counter() - t0)
-        res["read"] = (n / (1024.0 * 1024.0)) / dt
+            fd, _ = _open_direct(tmp, os.O_RDONLY)
+            try:
+                total = 0
+                t0 = time.perf_counter()
+                while True:
+                    if cancel and cancel():
+                        raise KeyboardInterrupt
+                    n = os.readv(fd, [mv])
+                    if not n:
+                        break
+                    total += n
+                    if on_progress and total % (32 * blk) == 0:
+                        on_progress("读取", min(0.99, total / float(size_mb * blk)))
+                res["read"] = (total / (1024.0 * 1024.0)) / max(
+                    1e-6, time.perf_counter() - t0)
+            finally:
+                os.close(fd)
+                try:
+                    mv.release()
+                    bm.close()
+                except Exception:
+                    pass
+        else:
+            # 退回 buffered：写完整段再 fsync，读前把该文件的页缓存丢掉
+            t0 = time.perf_counter()
+            fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC)
+            try:
+                for i in range(size_mb):
+                    if cancel and cancel():
+                        raise KeyboardInterrupt
+                    os.write(fd, buf)
+                    if on_progress and i % 32 == 0:
+                        on_progress("写入", i / float(size_mb))
+                try:
+                    os.fsync(fd)
+                except OSError:
+                    pass
+            finally:
+                os.close(fd)
+            res["write"] = size_mb / max(1e-6, time.perf_counter() - t0)
+
+            _drop_cache(tmp)
+            fd = os.open(tmp, os.O_RDONLY)
+            n = 0
+            t0 = time.perf_counter()
+            try:
+                while True:
+                    if cancel and cancel():
+                        raise KeyboardInterrupt
+                    b = os.read(fd, blk * 4)
+                    if not b:
+                        break
+                    n += len(b)
+                    if on_progress and (n // (blk * 4)) % 32 == 0:
+                        on_progress("读取", min(0.99, n / float(size_mb * blk)))
+            finally:
+                os.close(fd)
+            res["read"] = (n / (1024.0 * 1024.0)) / max(1e-6, time.perf_counter() - t0)
         res["size_mb"] = size_mb
     except KeyboardInterrupt:
         res["cancelled"] = True
