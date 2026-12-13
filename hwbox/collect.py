@@ -280,6 +280,19 @@ def cpu_freq_max():
     return None
 
 
+def cpu_freq_base():
+    """标称（基础）频率。cpufreq 的 base_frequency 才是它，/proc/cpuinfo 的
+    「cpu MHz」是那一刻的实时频率 —— 空闲时能低到 800 MHz，标成「标称」会让人以为
+    这颗 U 的主频只有 0.9 GHz。拿不到就返回 None。"""
+    if not IS_LINUX:
+        return None
+    for p in read_glob("/sys/devices/system/cpu", r"^cpu\d+$"):
+        v = read_int(os.path.join(p, "cpufreq", "base_frequency"))
+        if v:
+            return v * 1000
+    return None
+
+
 def cpu_caches():
     """缓存层级 [(level, type, size_str), ...]"""
     if not IS_LINUX:
@@ -309,7 +322,9 @@ def cpu_usage():
     vals = [int(x) for x in m.group(1).split()[:8]]
     idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
     total = sum(vals)
-    prev = _prev_cpu
+    # 必须先拷一份：下面 update 改的就是 _prev_cpu 本身，直接引用会让 prev 跟着变，
+    # dt 永远是 0 —— 表现就是「总占用一直 0%」，压测曲线平在 0
+    prev = dict(_prev_cpu)
     _prev_cpu.update(total=total, idle=idle, ts=time.time())
     if prev["total"] is None:
         return None
@@ -588,6 +603,26 @@ def reset_mem_cache():
 # ============================================================
 #  网络
 # ============================================================
+def _operstate(path):
+    """读 operstate，顺手把抖动的「down」抹平。
+
+    iwlwifi 这类无线驱动在省电 / 扫描信道时会短暂 netif_carrier_off，operstate
+    就在 up / down 之间来回跳 —— 实测同一块网卡连读 20 次，9 次是 down，可它
+    明明有 IP、收发计数还在涨。只读一次会把它显示成 DOWN，让人以为断网了。
+    连读几次，只要有一次 up 就算 up；真断的网卡每次都是 down，不受影响。
+    """
+    p = os.path.join(path, "operstate")
+    st = read_line(p) or "unknown"
+    if st == "up":
+        return st
+    for _ in range(2):
+        time.sleep(0.015)
+        again = read_line(p)
+        if again == "up":
+            return "up"
+    return st
+
+
 def net_ifaces():
     out = []
     if not IS_LINUX:
@@ -601,7 +636,7 @@ def net_ifaces():
         if name == "lo":
             continue
         p = os.path.join(base, name)
-        d = {"name": name, "state": read_line(os.path.join(p, "operstate")) or "unknown",
+        d = {"name": name, "state": _operstate(p),
              "mac": read_line(os.path.join(p, "address")) or "",
              "speed": None, "driver": "", "rx": 0, "tx": 0}
         sp = read_int(os.path.join(p, "speed"))

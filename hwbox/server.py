@@ -311,6 +311,7 @@ def api_cpu():
     c["per_core"] = COL.per_core_usage()
     c["freq"] = COL.cpu_freq_now()
     c["freq_max"] = COL.cpu_freq_max()
+    c["freq_base"] = COL.cpu_freq_base()
     c["temp"] = COL.cpu_temp()
     c["temp_each"] = COL.cpu_temp_each()
     c["caches"] = [{"level": l, "type": t, "size": s} for l, t, s in COL.cpu_caches()]
@@ -599,8 +600,12 @@ def api_temps():
         s = DK.smart(disk["node"])
         t = s.get("temp")
         if t is not None:
+            # label 用设备名：前端按 label/name 显示，只给 node 会渲染成「—」
+            src = s.get("source") or ""
             disks.append({"node": disk["node"], "model": disk.get("model") or "",
-                          "value": float(t), "source": s.get("source") or "SMART"})
+                          "label": disk["node"], "name": disk.get("model") or disk["node"],
+                          "value": float(t),
+                          "source": "SMART 缓存" if src == "cache" else (src or "SMART")})
     d["disk"] = {"items": disks}
     return d
 
@@ -840,7 +845,8 @@ def job_tool_install(names=None, password=None):
 
         pre, how = _elevate(password)
         if pre is None:
-            raise RuntimeError("装包要 root：用 sudo hwbox --gui 重新启动，或先装 pkexec")
+            raise RuntimeError("装包要 root：%s。%s"
+                               % (PRIV.why_no_elevation(), PRIV.elevate_hint()))
         if how == "pkexec":
             job.auth_required = True
             job.out("[等待授权] 屏幕中央会弹出系统授权框，请输入你的登录密码。")
@@ -888,8 +894,8 @@ def job_tool_install_recipe(name, password=None):
                                   ("（" + r["note"] + "）") if r.get("note") else ""))
         pre, how = _elevate(password)
         if pre is None:
-            raise RuntimeError("编译安装要 root：用页面里输一次 sudo 密码，"
-                               "或改用 sudo hwbox --gui 启动")
+            raise RuntimeError("编译安装要 root：%s。%s"
+                               % (PRIV.why_no_elevation(), PRIV.elevate_hint()))
         if how == "sudo-pw":
             job.out("[授权] 用页面里输入的密码提权")
         elif how == "pkexec":
@@ -959,14 +965,15 @@ def job_tool_run(name, password=None):
         # 要显卡的工具先探一下：驱动不通就跑，等于让人干等半分钟换一屏 CUDA 报错
         need = TL.needs_ready(name)
         if need and TL.ready_ok(need) is False:
-            raise RuntimeError("%s 现在跑不了：%s 没就绪（nvidia-smi 连不上显卡）。"
-                               "先把驱动修好（「GPU 一键就绪」第①步），"
+            raise RuntimeError("%s 现在跑不了：「%s」没就绪（nvidia-smi 连不上显卡）。"
+                               "先把驱动装好（网页版是「GPU 一键就绪」第①步），"
                                "或确认 /dev/nvidia* 在" % (name, need))
         how = ""
         if t.get("root"):
             pre, how = _elevate(password)
             if pre is None:
-                raise RuntimeError("这个工具要 root：用 sudo hwbox --gui 重新启动，或先装 pkexec")
+                raise RuntimeError("这个工具要 root：%s。%s"
+                                   % (PRIV.why_no_elevation(), PRIV.elevate_hint()))
             if how == "pkexec":
                 job.auth_required = True
                 job.out("[等待授权] 屏幕中央会弹出系统授权框，请输入你的登录密码。")

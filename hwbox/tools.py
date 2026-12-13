@@ -698,6 +698,22 @@ def recipe_for(name):
     return RECIPES.get(name)
 
 
+# 配方的按钮文案：驱动 / CUDA 走的是 apt，不是编译，别一律写「源码编译安装」——
+# 在一台没装驱动的机器上看到「源码编译安装 NVIDIA 驱动」，谁也不敢点。
+_RECIPE_TITLE = {
+    "NVIDIA 驱动": "安装显卡驱动",
+    "CUDA Toolkit": "安装 CUDA Toolkit",
+}
+
+
+def recipe_label(name, missing=None):
+    """配方条目的按钮文案，缺前置时把缺的写在括号里。"""
+    base = _RECIPE_TITLE.get(name) or "源码编译安装"
+    if missing:
+        return "%s（缺 %s）" % (base, "、".join(missing))
+    return base
+
+
 def _need_here(cmd):
     """前置工具在不在。CUDA 的 nvcc 可能在 /usr/local/cuda/bin，补几个常见位置。"""
     if shutil.which(cmd):
@@ -900,6 +916,14 @@ def detect():
         d["runnable"] = bool(argv)
         d["run_sec"] = sec
         d["why_not"] = "" if argv else WHY_NOT_RUN.get(d["name"], "要自己定参数")
+        # 要显卡的工具（gpu-burn / nvbandwidth / cuda_memtest）光有二进制不算能跑：
+        # 驱动没起来时按钮还亮着，点下去就是干等 30 秒换一屏 cuInit 报错。这里提前判掉，
+        # 按钮灰着并写清原因，别让人以为是工具坏了。
+        need = needs_ready(d["name"])
+        if need and argv and d["installed"] and ready_ok(need) is False:
+            d["runnable"] = False
+            d["blocked_by"] = need
+            d["why_not"] = "「%s」没就绪（nvidia-smi 连不上卡），先装驱动再跑" % need
         out.append(d)
 
     by_cat = []
@@ -1017,7 +1041,7 @@ _RUN_FAIL_PAT = {
     "gpu-burn": [
         ("no cuda-capable device",
          "这台机器现在没有可用的 NVIDIA 设备——驱动没起来，或者当前环境里看不到 "
-         "/dev/nvidia*。先在「GPU 一键就绪」把①驱动修好，再回来烤机"),
+         "/dev/nvidia*。先装显卡驱动（网页版是「GPU 一键就绪」第①步），再回来烤机"),
         ("nvidia-smi has failed",
          "nvidia-smi 连不上驱动，说明驱动没在正常运行；先修驱动再烤机"),
     ],

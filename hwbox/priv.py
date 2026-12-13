@@ -134,6 +134,68 @@ def sudo_n_ok(force=False):
     return ok
 
 
+_NNP = {}
+
+
+def _no_new_privs():
+    """内核有没有把提权这条路堵死（systemd 沙箱 / 容器常给 NoNewPrivs=1）。
+
+    置位后 setuid 位完全不起作用：sudo、pkexec 都是「文件在、跑不动」。
+    结果不会变，缓存一次就够。
+    """
+    if "v" in _NNP:
+        return _NNP["v"]
+    val = False
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.startswith("NoNewPrivs:"):
+                    val = line.split(":", 1)[1].strip() == "1"
+                    break
+    except OSError:
+        pass
+    _NNP["v"] = val
+    return val
+
+
+def _has_cap_setuid(path):
+    """sudo 不一定用 setuid 位，也可能是挂 cap_setuid 文件能力（部分加固发行版）。"""
+    try:
+        raw = os.getxattr(path, "security.capability")
+    except (OSError, AttributeError):
+        return False
+    if len(raw) < 8:
+        return False
+    # struct vfs_cap_data: magic_etc(u32) + permitted[0](u32) + inheritable[0](u32)...
+    permitted = raw[4] | (raw[5] << 8) | (raw[6] << 16) | (raw[7] << 24)
+    return bool(permitted & (1 << 7))          # CAP_SETUID = 7
+
+
+def sudo_ok():
+    """sudo 能不能真的提权。
+
+    文件在 ≠ 能用，跟 pkexec 一个道理：容器里常见的两种情况是
+      · NoNewPrivs=1 —— setuid 一律不生效；
+      · sudo 不是 setuid root（镜像里被 chmod / chown 掉）。
+    这两种下输多少遍密码都只会换来一句 sudo 自己的报错，所以先判掉，
+    别在界面上问一个永远用不上的密码。
+    """
+    if U.is_root():
+        return True
+    if _no_new_privs():
+        return False
+    p = shutil.which("sudo")
+    if not p:
+        return False
+    try:
+        st = os.stat(p)
+    except OSError:
+        return False
+    if (st.st_mode & stat.S_ISUID) and st.st_uid == 0:
+        return True
+    return _has_cap_setuid(p)
+
+
 def pkexec_ok():
     """有没有「能用」的 pkexec。
 
@@ -141,11 +203,13 @@ def pkexec_ok():
     的坑是 pkexec 文件在、却没有 setuid root 位 —— 执行只会得到
     「pkexec must be setuid root」，那跟没有一样，不能让上层把它当成一条出路。
     """
+    if U.is_root():
+        return True
+    if _no_new_privs():
+        return False
     p = shutil.which("pkexec")
     if not p:
         return False
-    if U.is_root():
-        return True
     try:
         st = os.stat(p)
     except OSError:
@@ -157,6 +221,24 @@ def can_authorize():
     return U.is_root() or sudo_n_ok() or pkexec_ok()
 
 
+def why_no_elevation():
+    """一条也提不了权时，给用户一句能看懂的原因。"""
+    if _no_new_privs():
+        return "这台机器禁了提权（NoNewPrivs=1，容器 / 沙箱里常见）"
+    if shutil.which("sudo") and not sudo_ok():
+        return "sudo 提不了权（不是 setuid root）"
+    if shutil.which("pkexec") and not pkexec_ok():
+        return "pkexec 弹不出授权框（没有 setuid root 位）"
+    return "没有可用的 sudo / pkexec"
+
+
+def elevate_hint():
+    """提不了权时下一步怎么办 —— 别在禁提权的机器上还劝人「用 sudo 重开」。"""
+    if _no_new_privs():
+        return "这条限制来自内核 / 容器，得在宿主机上装，或用 root 身份直接启动"
+    return "用 sudo hwbox 重新启动再试"
+
+
 def elevation(password=None):
     """「装包 / 跑要 root 的工具」用的提权前缀，返回 (argv 前缀, 是否喂密码, 方式)。
 
@@ -165,34 +247,34 @@ def elevation(password=None):
     """
     if U.is_root():
         return [], False, "root"
-    if not shutil.which("sudo"):
-        if pkexec_ok():
-            return ["pkexec"], False, "pkexec"
-        return None, False, ""
-    # 每次真正要提权时都重新探一次：缓存里的「能免密」可能在 sudo 凭证过期后变假，
-    # 那样任务会直接以「sudo: a password is required」失败，而不是弹一次密码框
-    if sudo_n_ok(force=True):
-        return ["sudo", "-n"], False, "sudo -n"
-    if password:
-        return ["sudo", "-S", "-p", ""], True, "sudo 密码"
+    if sudo_ok():
+        # 每次真正要提权时都重新探一次：缓存里的「能免密」可能在 sudo 凭证过期后变假，
+        # 那样任务会直接以「sudo: a password is required」失败，而不是弹一次密码框
+        if sudo_n_ok(force=True):
+            return ["sudo", "-n"], False, "sudo -n"
+        if password:
+            return ["sudo", "-S", "-p", ""], True, "sudo 密码"
     if pkexec_ok():
         return ["pkexec"], False, "pkexec"
     return None, False, ""
 
 
 def password_needed(force=False):
-    """普通用户、没配 NOPASSWD、系统里有 sudo —— 这种机器最好在界面里问一次密码。"""
+    """普通用户、没配 NOPASSWD、sudo 真的能用 —— 这种机器才值得在界面里问一次密码。"""
     if U.is_root() or sudo_n_ok(force=force):
         return False
-    return bool(shutil.which("sudo"))
+    return sudo_ok()
 
 
 def status():
     return {
         "root": U.is_root(),
         "sudo_n": sudo_n_ok(),
+        "sudo": sudo_ok(),
         "pkexec": pkexec_ok(),
+        "no_new_privs": _no_new_privs(),
         "can_authorize": can_authorize(),
+        "why_not": "" if can_authorize() else why_no_elevation(),
         "cache_dir": cache_dir(),
     }
 

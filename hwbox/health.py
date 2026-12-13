@@ -8,6 +8,8 @@ from . import collect as COL
 from . import disk as DK
 from . import util as U
 
+import re
+
 # 排序权重：越严重越靠前
 _ORDER = {"bad": 0, "warn": 1, "ok": 2}
 
@@ -29,6 +31,7 @@ def evaluate(disks=None, mem=None, cpu_temp=None, check_smart=True,
     _check_temp(out, cpu_temp)
     _check_mem(out, mem)
     _check_load(out)
+    _check_gpu(out)
     if include_services:
         _check_services(out)
 
@@ -158,3 +161,33 @@ def _check_services(out):
                     "text": "%d 个 systemd 单元启动失败：%s" % (len(bad), names)})
     elif U.have("systemctl"):
         out.append({"level": "ok", "text": "systemd 无失败单元"})
+
+
+def _check_gpu(out):
+    """有 NVIDIA 显卡、但没有能用的驱动。
+
+    机器照常开机，所以不算「故障」，只是显卡现在用不了（CUDA、温度、显存全读不到）——
+    归「需关注」。AMD / Intel 的驱动在内核里，没有「装驱动」这一步，这里不判。
+    """
+    try:
+        cards = COL.gpu_list()
+    except Exception:
+        return
+    nv = [c for c in cards
+          if (c.get("pci_id") or "").lower().startswith("10de:")
+          or "nvidia" in (c.get("name") or "").lower()]
+    if not nv:
+        return
+    try:
+        if COL.gpu_nvidia():
+            out.append({"level": "ok", "text": "NVIDIA 驱动正常（nvidia-smi 可用）"})
+            return
+    except Exception:
+        return
+    # lspci 给的是「AD107M [GeForce RTX 4060 Max-Q / Mobile]」：方括号里才是大家认的名字
+    raw = (nv[0].get("name") or "").replace("NVIDIA Corporation ", "").strip()
+    m = re.search(r"\[([^\]]+)\]", raw)
+    name = (m.group(1) if m else raw) or "NVIDIA 显卡"
+    out.append({"level": "warn",
+                "text": "检测到 %s，但没有能用的 NVIDIA 驱动：装驱动并重启后"
+                        "才能跑 CUDA、看显卡温度" % name})

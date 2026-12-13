@@ -411,6 +411,12 @@ class App(object):
                     acts.append({"name": t["name"], "kind": "run", "argv": argv,
                                  "sec": sec, "root": bool(t.get("root")),
                                  "label": "运行（≤%d 秒）" % sec})
+            elif t.get("installed") and t.get("blocked_by"):
+                # 装好了但前置没就绪（gpu-burn 没驱动）：列出来告诉人等什么，
+                # 别让它在列表里凭空消失，让人以为工具没装上
+                acts.append({"name": t["name"], "kind": "blocked",
+                             "label": "等「%s」就绪" % t["blocked_by"],
+                             "reason": t.get("why_not") or ""})
             elif not t.get("installed") and t.get("pkg_here") and t.get("bulk"):
                 acts.append({"name": t["name"], "kind": "install",
                              "pkgs": [t["pkg_here"]],
@@ -420,8 +426,7 @@ class App(object):
                 # SSH 场景下没有网页界面，这里不给入口就只能自己去 clone + make
                 miss = TL.recipe_need_missing(t["name"])
                 acts.append({"name": t["name"], "kind": "recipe",
-                             "label": "源码编译安装" if not miss
-                                      else "源码编译安装（缺 %s）" % "、".join(miss)})
+                             "label": TL.recipe_label(t["name"], miss)})
         self.tool_acts = acts
         self.tool_idx = 0
         self.tool_mode = True
@@ -441,6 +446,10 @@ class App(object):
         if self.task and self.task.get("running"):
             self.notify("已有任务在跑，等它结束")
             return
+        if a["kind"] == "blocked":
+            # 前置没就绪的条目只用来告知，按 Enter 不该真去跑
+            self.notify(a.get("reason") or "这个工具的前置还没就绪", 6)
+            return
 
         need_root = (a["kind"] in ("install", "install_all", "recipe")) or a.get("root")
         pre, feed, pw = [], False, ""
@@ -449,7 +458,7 @@ class App(object):
                 pre = []
             elif PRIV.sudo_n_ok():
                 pre = ["sudo", "-n"]
-            elif shutil.which("sudo"):
+            elif PRIV.sudo_ok():
                 pw = self.ask_password("需要 root 权限，输入 sudo 密码（回车取消）：")
                 if not pw:
                     self.notify("已取消：装包 / 这个工具需要 sudo 密码", 5)
@@ -459,7 +468,7 @@ class App(object):
                 pre = ["pkexec"]
                 self.notify("屏幕中央会弹系统授权框，输入密码后继续", 6)
             else:
-                self.notify("需要 root，但这台机器上没有 sudo / pkexec", 5)
+                self.notify("需要 root，但%s" % PRIV.why_no_elevation(), 6)
                 return
 
         srcdir = None

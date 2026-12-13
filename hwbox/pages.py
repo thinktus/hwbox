@@ -221,9 +221,10 @@ def cpu(w):
 
     # 实时负载
     L += [section("实时负载", w)]
-    if usage is not None:
-        L.append(paint(" 总占用  ", T.mute) + bar(usage, max(12, w - 32)) +
-                 "  %s" % paint("%.1f%%" % usage, T.head))
+    # 第一次取样没有上一次的差值，usage 是 None：这一行照样画，写「—」，
+    # 不然刚进页面时整行消失，看着像少了东西
+    L.append(paint(" 总占用  ", T.mute) + bar(usage or 0, max(12, w - 32)) +
+             "  %s" % paint("—" if usage is None else "%.1f%%" % usage, T.head))
     cores = COL.per_core_usage()
     if cores:
         ncol = 2 if w >= 70 else 1
