@@ -7,7 +7,7 @@ from . import collect as COL
 from . import disk as DK
 from . import util as U
 
-VERSION = "0.1.2"
+VERSION = "0.1.3"
 WIDTH = 68                        # 报告正文宽度，与页头分隔线一致
 
 

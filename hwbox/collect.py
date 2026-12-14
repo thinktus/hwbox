@@ -517,16 +517,6 @@ def gpu_temp_each():
     return out
 
 
-def temperatures():
-    """按部件归类的温度总表，供「温度」页一次取全。"""
-    return {
-        "cpu": {"package": cpu_temp(), "items": cpu_temp_each()},
-        "memory": {"items": mem_temp_each()},
-        "gpu": {"items": gpu_temp_each()},
-        "updated": time.time(),
-    }
-
-
 # ============================================================
 #  内存
 # ============================================================

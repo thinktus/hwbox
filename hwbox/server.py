@@ -33,7 +33,7 @@ from . import report_html as RH
 from . import tools as TL
 from . import util as U
 
-VERSION = "0.1.2"
+VERSION = "0.1.3"
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 
 # 固定端口：27182 = e 的前几位（2.718281828…），好记，且不在任何常见
@@ -611,25 +611,6 @@ def api_gpu():
         "count": len(cards) or len(nv),
         "temps": COL.gpu_temp_each(),
     }
-
-
-def api_temps():
-    """四类部件逐个温度：CPU 逐核 / 内存条 / 每块显卡 / 每块盘。"""
-    d = COL.temperatures()
-    # 磁盘逐盘温度走 SMART（NVMe 也能从 hwmon 补，这里以 SMART 为准）
-    disks = []
-    for disk in DK.list_disks():
-        s = DK.smart(disk["node"])
-        t = s.get("temp")
-        if t is not None:
-            # label 用设备名：前端按 label/name 显示，只给 node 会渲染成「—」
-            src = s.get("source") or ""
-            disks.append({"node": disk["node"], "model": disk.get("model") or "",
-                          "label": disk["node"], "name": disk.get("model") or disk["node"],
-                          "value": float(t),
-                          "source": "SMART 缓存" if src == "cache" else (src or "SMART")})
-    d["disk"] = {"items": disks}
-    return d
 
 
 def api_net():
@@ -1383,8 +1364,6 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(api_sensors())
             if path == "/api/gpu":
                 return self._json(api_gpu())
-            if path == "/api/temps":
-                return self._json(api_temps())
             if path == "/api/net":
                 return self._json(api_net())
             if path == "/api/tools":

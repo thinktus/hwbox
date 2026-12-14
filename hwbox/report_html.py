@@ -17,7 +17,7 @@ from . import disk as DK
 from . import health as HEALTH
 from . import util as U
 
-VERSION = "0.1.2"
+VERSION = "0.1.3"
 
 LEVEL_TEXT = {"ok": "正常", "warn": "注意", "bad": "异常", "unknown": "未知"}
 LEVEL_HEX = {"ok": "#12a150", "warn": "#c47f0a", "bad": "#d2354a", "unknown": "#6b7280"}

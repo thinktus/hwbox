@@ -484,7 +484,6 @@ const ICON = {
   storage: '<ellipse cx="7.5" cy="4" rx="5" ry="2"/><path d="M2.5 4v7c0 1.1 2.2 2 5 2s5-.9 5-2V4"/><path d="M2.5 7.5c0 1.1 2.2 2 5 2s5-.9 5-2"/>',
   gpu: '<rect x="1.5" y="4" width="9" height="7" rx="1"/><path d="M10.5 6.5h2.5v2h-2.5"/><circle cx="5" cy="7.5" r="1.6"/>',
   sensors: '<path d="M9.5 8.6V3a2 2 0 0 0-4 0v5.6a3 3 0 1 0 4 0z"/><circle cx="7.5" cy="10.5" r="1"/>',
-  temps: '<path d="M6 8.5V3a1.5 1.5 0 0 1 3 0v5.5a3 3 0 1 1-3 0z"/><path d="M7.5 6v5"/><path d="M11 3.5h3M11 6h2"/>',
   net: '<circle cx="3" cy="4" r="1.6"/><circle cx="12" cy="4" r="1.6"/><circle cx="7.5" cy="11.5" r="1.6"/><path d="M4.2 5.2 6.6 10M10.8 5.2 8.4 10M4.6 4h5.8"/>',
   bench: '<path d="M2 13V7M6 13V3M10 13V6M14 13V9"/>',
   stress: '<path d="M8 1.5 2 12.5h12L8 1.5z"/><path d="M8 6v3.5"/>',
@@ -501,7 +500,6 @@ const NAV = [
   { id: "memory", name: "内存" },
   { id: "storage", name: "磁盘" },
   { id: "gpu", name: "显卡" },
-  { id: "temps", name: "温度总览" },
   { id: "sensors", name: "传感器" },
   { id: "net", name: "网络" },
   { sec: "测试" },
@@ -1416,97 +1414,6 @@ async function renderGpuChain(main, force) {
   while (box.firstChild) main.appendChild(box.firstChild);
   relBind(main);
   if (toolLog) relShowLog(toolLogTitle, toolLog, toolLogState);
-}
-
-/* ============================================================
-   页面：温度总览（CPU / 内存 / 显卡 / 硬盘，逐个列出）
-   ============================================================ */
-function tempRows(items) {
-  if (!items || !items.length) return empty("本平台未暴露此类温度传感器");
-  return `<div class="temp-grid">` + items.map(it => {
-    const v = it.value;
-    const col = v == null ? "" : tone(tempKind(v));
-    const src = it.source ? `<span class="ts">${esc(it.source)}</span>` : "";
-    return `<div class="temp-cell">
-      <span class="nm" title="${esc(it.label || it.name || "")}">${esc(it.label || it.name || "—")}</span>
-      <span class="vl" style="${col ? "color:" + col : ""}">${
-        v == null ? "—" : (Math.round(v * 10) / 10)}<small>°C</small></span>${src}
-    </div>`;
-  }).join("") + `</div>`;
-}
-
-/* ---- 温度总览：数字卡 + 四张逐件温度表，每秒重画 ---- */
-function tempsBodyHtml(d) {
-  const cpu = d.cpu || {}, mem = d.memory || {}, gpu = d.gpu || {}, disk = d.disk || {};
-  const cpuItems = cpu.items || [];
-  const gpuItems = gpu.items || [];
-  const diskItems = disk.items || [];
-  const memItems = mem.items || [];
-  const hot = arr => {
-    const vals = (arr || []).map(x => x.value).filter(v => v != null);
-    return vals.length ? Math.max(...vals) : null;
-  };
-  return `
-    <div class="grid g4 mb12">
-      ${stat("CPU 封装", cpu.package != null ? Math.round(cpu.package) : "—", "°C",
-             cpuItems.length ? cpuItems.length + " 路传感器" : "未暴露",
-             cpu.package != null ? tone(tempKind(cpu.package)) : "")}
-      ${stat("内存条", memItems.length || "—", memItems.length ? "条有温度" : "",
-             memItems.length ? "最高 " + Math.round(hot(memItems)) + "°C" : "消费级内存通常不带传感器",
-             memItems.length ? tone(tempKind(hot(memItems))) : "")}
-      ${stat("显卡", gpuItems.length || "—", gpuItems.length ? "块有温度" : "",
-             gpuItems.length ? "最高 " + Math.round(hot(gpuItems)) + "°C" : "未检测到",
-             gpuItems.length ? tone(tempKind(hot(gpuItems))) : "")}
-      ${stat("硬盘", diskItems.length || "—", diskItems.length ? "块有温度" : "",
-             diskItems.length ? "最高 " + Math.round(hot(diskItems)) + "°C" : "SMART 未暴露",
-             diskItems.length ? tone(tempKind(hot(diskItems))) : "")}
-    </div>
-
-    ${card("处理器 · 逐核温度", tempRows(cpuItems), {
-      right: cpuItems.length ? tag(cpuItems.length + " 路", "cyan") : tag("无传感器") })}
-    ${card("内存 · 逐条温度", tempRows(memItems), {
-      right: memItems.length ? tag(memItems.length + " 条", "cyan") : tag("本平台无", "warn"),
-      style: "margin-top:12px" })}
-    ${card("显卡 · 逐块温度", tempRows(gpuItems), {
-      right: gpuItems.length ? tag(gpuItems.length + " 块", "cyan") : tag("无传感器"),
-      style: "margin-top:12px" })}
-    ${card("硬盘 · 逐块温度", tempRows(diskItems), {
-      right: diskItems.length ? tag(diskItems.length + " 块", "cyan") : tag("SMART 未暴露", "warn"),
-      style: "margin-top:12px" })}
-  `;
-}
-
-async function pageTemps(main, force) {
-  main.innerHTML = loading("正在读取各部件温度…");
-  let d;
-  try { d = await api("/api/temps"); }
-  catch (e) { main.innerHTML = note(esc(e.message), "bad"); return; }
-
-  const hasMem = ((d.memory || {}).items || []).length;
-
-  main.innerHTML = `
-    <div class="page-head">
-      <div><h1 class="page-title">温度总览</h1>
-        <p class="page-desc">CPU 逐核 · 内存条 · 每块显卡 · 每块硬盘，逐个读取实时温度</p></div>
-      <div class="actions">${liveBadge()}<button class="btn" id="btnRefresh">刷新</button></div>
-    </div>
-
-    <div id="tempBody">${tempsBodyHtml(d)}</div>
-
-    ${!hasMem ? note(`消费级 DDR4 内存条普遍没有温度传感器；部分 DDR5 主板经
-      <code>jc42</code> / <code>spd5118</code> 驱动暴露 SPD 温度，装上后这里会自动显示。`, "") : ""}
-
-    ${note(`颜色：${tag("正常 <70°C", "ok")} ${tag("偏高 70–84°C", "warn")} ${
-      tag("过高 ≥85°C", "bad")} · 压测时盯着这里看，配合「压力测试」页观察升温曲线。`, "")}
-
-    ${note(`温度 / 占用监控工具（sensors、btop、i7z）在<a href="#suite">综合测试</a>页，
-      显卡侧的（nvtop、amdgpu_top、intel_gpu_top）在<a href="#gpu">显卡</a>页。`, "")}
-  `;
-  $("#btnRefresh").onclick = () => render(true);
-  mountPoll(() => api("/api/temps"), dd => {
-    const box = $("#tempBody");
-    if (box) box.innerHTML = tempsBodyHtml(dd);
-  });
 }
 
 /* ============================================================
@@ -3826,7 +3733,6 @@ const PAGES = {
   memory: pageMemory,
   storage: pageStorage,
   gpu: pageGpu,
-  temps: pageTemps,
   sensors: pageSensors,
   net: pageNet,
   bench: pageBench,
