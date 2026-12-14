@@ -2933,12 +2933,15 @@ function llmRuntimeRows(rts) {
 
 function modelBenchIdle(info) {
   const cores = (info && info.cores) || "?";
+  const py = info && info.python;
   return `<div class="row" style="gap:18px">
     ${ring(0, "#2a3446", 104)}
     <div style="min-width:0;flex:1">
       <div class="rt" style="color:var(--fg-mute)">尚未测推理算力</div>
       <div class="rs">点「测推理算力」，约 3 秒：用零依赖的小神经网络前向跑单核 + ${cores} 线程多核，
         给出样本吞吐、延迟和折算算力。和「综合跑分」同一套 1000 分口径。</div>
+      ${py ? `<div class="mono" style="font-size:10.5px;color:var(--fg-faint);margin-top:6px">
+        解释器 ${esc(py.impl)} ${esc(py.version)}${py.bundled ? " · 随包自带" : " · 系统"}</div>` : ""}
     </div></div>`;
 }
 
@@ -3309,7 +3312,8 @@ async function pageModelTest(main) {
                        + "多核是按 CPU 线程数开进程真并行，不是超线程估算"],
         ["单样本延迟", "单核吞吐的倒数，代表单次前向要多久；CPU 降频、后台抢核都会让它变差"],
         ["折算算力", "多核吞吐 × 单样本乘加 × 2。纯 Python 的解释器开销占大头，"
-                    + "数值远低于硬件理论峰值，只适合同一台机器前后对比、或同架构横向比"],
+                    + "数值远低于硬件理论峰值，只适合同一台机器前后对比、或同架构横向比。"
+                    + "跑它的解释器是包里自带的那份 CPython（3.12），换机器时解释器版本不变，横向比更公平"],
         ["运行时怎么选", "vLLM：GPU 上起 OpenAI 兼容服务，吞吐最高，适合服务化 / 批量；"
                        + "llama.cpp：GGUF 单文件，CPU 或消费级显卡都能跑，最省事"],
         ["压力测试看什么", "和上面的短基准同一份网络负载，但按秒持续跑满所选时长："

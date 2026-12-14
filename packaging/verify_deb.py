@@ -53,9 +53,9 @@ def main():
         check("control 含 %s" % f, f in fields, fields.get(f, ""))
 
     check("终端版声明", fields.get("Package") == "hwbox")
-    check("依赖只有 python3",
-          fields.get("Depends", "").replace(" ", "") == "python3(>=3.8)",
-          fields.get("Depends", ""))
+    dep = fields.get("Depends", "").replace(" ", "")
+    check("不再依赖系统 python3", "python3" not in dep, dep)
+    check("依赖 glibc", dep.startswith("libc6"), dep)
 
     # 脚本语法
     for label, text in (("postinst", postinst), ("postrm", postrm)):
@@ -103,6 +103,41 @@ def main():
     env = dict(os.environ, HWBOX_DEMO="1", PYTHONIOENCODING="utf-8")
     r = subprocess.run([PY, app, "--version"], capture_output=True, text=True, env=env)
     check("安装后能启动", r.returncode == 0, r.stdout.strip() or r.stderr.strip()[:120])
+
+    # ---- 自带解释器 ----
+    rt = os.path.join(tmp, "usr/lib/hwbox/runtime/bin/python3")
+    check("内置解释器存在", os.path.isfile(rt) and os.access(rt, os.X_OK), rt)
+    if os.path.isfile(rt):
+        r = subprocess.run([rt, "-V"], capture_output=True, text=True, env=env)
+        check("内置解释器可运行", r.returncode == 0,
+              (r.stdout or r.stderr).strip().replace("\n", " "))
+        r = subprocess.run([rt, app, "--version"], capture_output=True, text=True, env=env)
+        check("内置解释器跑得动 hwbox", r.returncode == 0,
+              r.stdout.strip() or r.stderr.strip()[:120])
+        r = subprocess.run([rt, "-c", "import hwbox.modelbench as MB; print(MB.pyenv())"],
+                           capture_output=True, text=True, env=env,
+                           cwd=os.path.join(tmp, "usr/lib/hwbox"))
+        check("认识出「随包自带」", "'bundled': True" in r.stdout,
+              r.stdout.strip()[:90] or r.stderr.strip()[:90])
+        # 真·没有 python3 的机器：PATH 里放一圈软链，唯独没有解释器
+        bare = os.path.join(tmp, "barebin")
+        os.makedirs(bare, exist_ok=True)
+        for t in ("sh", "readlink", "dirname", "uname", "cat", "head", "sed",
+                  "ls", "id", "which", "awk", "tr", "grep", "sort", "cut"):
+            src = shutil.which(t)
+            if src:
+                os.symlink(src, os.path.join(bare, t))
+        launcher = os.path.join(tmp, "usr/bin/hwbox")
+        env2 = {"PATH": bare, "HWBOX_DEMO": "1", "TERM": "dumb",
+                "PYTHONIOENCODING": "utf-8", "HOME": tmp}
+        r = subprocess.run(["/bin/sh", launcher, "--version"],
+                           capture_output=True, text=True, env=env2)
+        check("无 python3 环境能启动", r.returncode == 0,
+              (r.stdout or r.stderr).strip()[:120])
+        r = subprocess.run(["/bin/sh", launcher, "--demo", "--dump", "--no-color"],
+                           capture_output=True, text=True, env=env2)
+        check("无 python3 环境渲染界面",
+              r.returncode == 0 and len(r.stdout) > 2000, "%d 字符" % len(r.stdout))
 
     r = subprocess.run([PY, app, "--demo", "--dump", "--no-color"],
                        capture_output=True, text=True, env=env)

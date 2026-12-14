@@ -28,14 +28,21 @@ VERSION = "0.1.0"
 ARCH = "amd64"
 MAINTAINER = "hwbox <hwbox@localhost>"
 SECTION = "utils"
-DESCRIPTION = "Linux 硬件检测工具箱（终端界面 + 图形界面）"
+DESCRIPTION = "Linux 硬件检测工具箱（终端界面 + 图形界面，自带 Python）"
 LONG_DESC = """hwbox 把服务器上零散的硬件信息、健康状态和性能数据集中到一处：
 CPU 型号与拓扑、内存条明细、磁盘 SMART、分区与容量、传感器读数、
 网络接口、整机跑分，并能一键导出文本报告。
-采集全部走 /proc、/sys 与系统自带命令，不依赖第三方 Python 包，
-只要求 python3。"""
+采集全部走 /proc、/sys 与系统自带命令，不依赖第三方 Python 包。
+包内自带一份可重定位的 CPython（/usr/lib/hwbox/runtime），装到没有
+Python 的机器上也能直接运行；系统里另装了带 GTK 的 python3 时，图形
+界面会优先用它开原生窗口，没有就退回浏览器窗口。"""
 
 DIST = os.path.join(ROOT, "dist")
+
+# 内置解释器：由 packaging/fetch_runtime.py 下载裁剪到 packaging/cache/python-runtime。
+# 有它就「不依赖系统 python3」，没有就退回老做法（Depends: python3）。
+RUNTIME_SRC = os.path.join(ROOT, "packaging", "cache", "python-runtime")
+RUNTIME_DST = "usr/lib/hwbox/runtime"
 
 # 需要打进包里的文件（源路径 → 安装路径）
 LAYOUT = {
@@ -71,31 +78,55 @@ LAYOUT = {
 }
 
 # 生成的两个启动器
-# PATH 里的 python3 可能是某个自带解释器（开发环境 / 容器里很常见），没装 gi，
-# 那样 hwbox --gui 会悄悄退回浏览器标签页。两个启动器都要挑一个能 import gi 的。
+# 优先级：/usr/lib/hwbox/runtime/bin/python3（随包自带）→ 系统 python3。
+# 图形窗口要 GTK+WebKit（python3-gi），那是按系统解释器的 ABI 编的包，自带
+# 解释器里不可能有；所以 --gui 时先找带 gi 的系统 python3，找不到就用自带
+# 解释器跑，desktop.py 会自己退回 Chromium --app 窗口或浏览器标签页。
 LAUNCHER_TUI = """#!/bin/sh
 # hwbox 终端界面（也带 --gui）
-PY=python3
-if ! "$PY" -c 'import gi' >/dev/null 2>&1; then
-    for p in /usr/bin/python3 /usr/local/bin/python3; do
-        if [ -x "$p" ] && "$p" -c 'import gi' >/dev/null 2>&1; then PY="$p"; break; fi
+# LIB 从启动器自身位置推出来（/usr/bin/hwbox → /usr/lib/hwbox），
+# 这样把解开的包整体挪到别处也能跑。
+SELF=$(readlink -f "$0" 2>/dev/null) || SELF=$0
+LIB=$(dirname "$(dirname "$SELF")")/lib/hwbox
+[ -f "$LIB/hwbox.py" ] || LIB=/usr/lib/hwbox
+RT="$LIB/runtime/bin/python3"
+
+if [ "$1" = "--gui" ]; then
+    for p in python3 /usr/bin/python3 /usr/local/bin/python3; do
+        if command -v "$p" >/dev/null 2>&1 && "$p" -c 'import gi' >/dev/null 2>&1; then
+            exec "$p" "$LIB/hwbox.py" "$@"
+        fi
     done
 fi
-exec "$PY" /usr/lib/hwbox/hwbox.py "$@"
+
+# 自带解释器：机器上没装 Python 也能跑
+if [ -x "$RT" ]; then
+    # -E：不吃外面的 PYTHONPATH / PYTHONHOME，免得系统环境把自带解释器带歪
+    exec "$RT" -E "$LIB/hwbox.py" "$@"
+fi
+exec python3 "$LIB/hwbox.py" "$@"
 """
 
 LAUNCHER_GUI = """#!/bin/sh
 # hwbox 图形界面：起本地服务并开一个独立窗口
-# GTK + WebKit 窗口需要 python3-gi；PATH 里的 python3 可能是某个自带解释器
-# （如开发环境捆绑的 Python），没装 gi。挑一个能 import gi 的解释器来跑，
-# 否则会退回崩溃的 Chromium --app 窗口（root 下尤其明显）。
-PY=python3
-if ! "$PY" -c 'import gi' >/dev/null 2>&1; then
-    for p in /usr/bin/python3 /usr/local/bin/python3; do
-        if [ -x "$p" ] && "$p" -c 'import gi' >/dev/null 2>&1; then PY="$p"; break; fi
-    done
+# GTK + WebKit 窗口需要系统 python3-gi；PATH 里的 python3 可能是某个自带
+# 解释器（开发环境捆绑的 Python），没装 gi。挑一个能 import gi 的来跑，
+# 否则用自带解释器 + Chromium --app 窗口（root 下尤其明显）。
+SELF=$(readlink -f "$0" 2>/dev/null) || SELF=$0
+LIB=$(dirname "$(dirname "$SELF")")/lib/hwbox
+[ -f "$LIB/hwbox.py" ] || LIB=/usr/lib/hwbox
+RT="$LIB/runtime/bin/python3"
+
+for p in python3 /usr/bin/python3 /usr/local/bin/python3; do
+    if command -v "$p" >/dev/null 2>&1 && "$p" -c 'import gi' >/dev/null 2>&1; then
+        exec "$p" "$LIB/hwbox.py" --gui "$@"
+    fi
+done
+
+if [ -x "$RT" ]; then
+    exec "$RT" -E "$LIB/hwbox.py" --gui "$@"
 fi
-exec "$PY" /usr/lib/hwbox/hwbox.py --gui "$@"
+exec python3 "$LIB/hwbox.py" --gui "$@"
 """
 
 DESKTOP_TUI = """[Desktop Entry]
@@ -133,7 +164,7 @@ Maintainer: {maint}
 Installed-Size: {size}
 Section: {section}
 Priority: optional
-Depends: python3 (>= 3.8)
+Depends: {depends}
 Recommends: smartmontools, pciutils, usbutils, dmidecode, python3-gi, gir1.2-webkit2-4.1
 Suggests: lm-sensors, x11-xserver-utils
 Homepage: https://example.invalid/hwbox
@@ -195,8 +226,13 @@ def _dirs_of(path):
     return out
 
 
+def _is_link(data):
+    """符号链接条目用 ("->", 目标) 表示；其余是 str/bytes 内容。"""
+    return isinstance(data, tuple) and len(data) == 2 and data[0] == "->"
+
+
 def build_data_tar(entries):
-    """entries: [(安装路径, 内容bytes, 权限)] → 未压缩 tar bytes"""
+    """entries: [(安装路径, 内容bytes | ("->", 链接目标), 权限)] → 未压缩 tar bytes"""
     buf = io.BytesIO()
     dirs = set()
     with tarfile.open(fileobj=buf, mode="w", format=tarfile.GNU_FORMAT) as tf:
@@ -205,6 +241,11 @@ def build_data_tar(entries):
                 if d not in dirs:
                     dirs.add(d)
                     tf.addfile(_tarinfo(d, 0o755, typ=tarfile.DIRTYPE))
+            if _is_link(data):
+                ti = _tarinfo("./" + path, mode, typ=tarfile.SYMTYPE)
+                ti.linkname = data[1]
+                tf.addfile(ti)
+                continue
             raw = data if isinstance(data, bytes) else data.encode("utf-8")
             ti = _tarinfo("./" + path, mode, len(raw))
             tf.addfile(ti, io.BytesIO(raw))
@@ -260,6 +301,33 @@ def read_ar(path):
 # ============================================================
 #  打包
 # ============================================================
+def _walk_runtime():
+    """内置解释器整棵树 → 条目。
+
+    保留权限位；符号链接按链接存（bin/python3 → python3.12、libpython3.12.so →
+    .so.1.0 这类，复制实体要多背 20MB），dpkg 解包时会原样重建。
+    """
+    out = []
+    if not os.path.isdir(RUNTIME_SRC):
+        return out
+    for base, dirs, files in os.walk(RUNTIME_SRC):
+        dirs.sort()
+        for name in sorted(files) + sorted(dirs):
+            full = os.path.join(base, name)
+            rel = os.path.relpath(full, RUNTIME_SRC).replace(os.sep, "/")
+            dst = RUNTIME_DST + "/" + rel
+            if os.path.islink(full):
+                out.append((dst, ("->", os.readlink(full)), 0o777))
+                continue
+            if not os.path.isfile(full):
+                continue
+            with open(full, "rb") as f:
+                data = f.read()
+            mode = os.lstat(full).st_mode & 0o777 or 0o644
+            out.append((dst, data, mode))
+    return out
+
+
 def collect_entries():
     entries = []
     missing = []
@@ -276,6 +344,8 @@ def collect_entries():
     if missing:
         raise SystemExit("缺少文件：\n  " + "\n  ".join(missing))
 
+    entries.extend(_walk_runtime())
+
     entries.append(("usr/bin/hwbox", LAUNCHER_TUI, 0o755))
     entries.append(("usr/bin/hwbox-gui", LAUNCHER_GUI, 0o755))
     entries.append(("usr/share/applications/hwbox.desktop", DESKTOP_TUI, 0o644))
@@ -283,20 +353,44 @@ def collect_entries():
     return entries
 
 
+def ensure_runtime():
+    """缓存里没有内置解释器就试着拉一份；拉不到就让包退回依赖系统 python3。"""
+    if os.path.isdir(os.path.join(RUNTIME_SRC, "bin")):
+        return True
+    print("内置解释器缓存缺失，尝试下载（约 30MB，只需一次）…")
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import fetch_runtime as FR                       # noqa: PLC0415
+        FR.fetch()
+    except BaseException as e:                           # noqa: BLE001
+        print("  跳过内置解释器：%s" % e)
+        print("  本次打出的包会退回「Depends: python3」")
+        return False
+    return os.path.isdir(os.path.join(RUNTIME_SRC, "bin"))
+
+
 def build():
     os.makedirs(DIST, exist_ok=True)
+    ensure_runtime()
     entries = collect_entries()
+    has_rt = any(p.startswith(RUNTIME_DST + "/") for p, _d, _m in entries)
+    print("内置解释器：%s" % ("有（不依赖系统 python3）" if has_rt else "无（退回依赖 python3）"))
 
-    installed_size = sum(len(d) if isinstance(d, bytes) else len(d.encode())
+    installed_size = sum(len(d) if isinstance(d, bytes) else
+                         0 if _is_link(d) else len(d.encode())
                          for _, d, _ in entries)
     installed_kb = max(1, installed_size // 1024)
 
+    # 自带解释器就不必再要求系统 python3；缺缓存时退回老依赖，包照样能打出来。
+    depends = "libc6 (>= 2.17)" if has_rt else "python3 (>= 3.8)"
     ctrl = CONTROL.format(pkg=PKG, ver=VERSION, arch=ARCH, maint=MAINTAINER,
-                          size=installed_kb, section=SECTION,
+                          size=installed_kb, section=SECTION, depends=depends,
                           desc=DESCRIPTION,
                           long="\n".join(" " + l for l in LONG_DESC.splitlines()))
     lines = []
     for path, data, _mode in sorted(entries, key=lambda x: x[0]):
+        if _is_link(data):                 # 符号链接没有内容可校验
+            continue
         raw = data if isinstance(data, bytes) else data.encode("utf-8")
         lines.append("%s  %s" % (hashlib.md5(raw).hexdigest(), path))
     md5sums = "\n".join(lines) + "\n"
@@ -327,6 +421,9 @@ def build():
                 continue
             full = os.path.join(ROOT, src)
             tf.add(full, arcname="hwbox-%s/%s" % (VERSION, src))
+        if has_rt:
+            # runtime 整棵树递归加入（符号链接原样保留）
+            tf.add(RUNTIME_SRC, arcname="hwbox-%s/runtime" % VERSION)
         install_sh = INSTALL_SH.replace("@VER@", VERSION)
         raw = install_sh.encode("utf-8")
         ti = tarfile.TarInfo("hwbox-%s/install.sh" % VERSION)
@@ -340,6 +437,7 @@ INSTALL_SH = r"""#!/bin/sh
 # hwbox @VER@ 免安装版
 #   ./install.sh            装到 /usr/local（需要 sudo）
 #   PREFIX=~/.local ./install.sh   装到用户目录
+# 包内自带解释器（runtime/），机器上没装 Python 也能跑。
 set -e
 HERE=$(cd "$(dirname "$0")" && pwd)
 PREFIX=${PREFIX:-/usr/local}
@@ -352,17 +450,26 @@ if ! ( mkdir -p "$PREFIX/lib/hwbox" "$PREFIX/bin" \
     $sudo mkdir -p "$PREFIX/lib/hwbox" "$PREFIX/bin"
 fi
 $sudo cp -r "$HERE/hwbox" "$HERE/hwbox.py" "$PREFIX/lib/hwbox/"
+if [ -d "$HERE/runtime" ]; then
+    echo "复制内置 Python 解释器（约 70MB，稍等）..."
+    $sudo cp -a "$HERE/runtime" "$PREFIX/lib/hwbox/runtime"
+fi
 
 $sudo tee "$PREFIX/bin/hwbox" >/dev/null <<EOF
 #!/bin/sh
-# 挑一个带 python3-gi 的解释器，图形界面才能用 GTK+WebKit 窗口
-PY=python3
-if ! "\$PY" -c 'import gi' >/dev/null 2>&1; then
-    for p in /usr/bin/python3 /usr/local/bin/python3; do
-        if [ -x "\$p" ] && "\$p" -c 'import gi' >/dev/null 2>&1; then PY="\$p"; break; fi
+LIB=$PREFIX/lib/hwbox
+RT="\$LIB/runtime/bin/python3"
+# 图形窗口要 GTK/WebKit（python3-gi），自带解释器里没有；有系统 python3+gi 就用它
+if [ "\$1" = "--gui" ]; then
+    for p in python3 /usr/bin/python3 /usr/local/bin/python3; do
+        if command -v "\$p" >/dev/null 2>&1 && "\$p" -c 'import gi' >/dev/null 2>&1; then
+            exec "\$p" "\$LIB/hwbox.py" "\$@"
+        fi
     done
 fi
-exec "\$PY" $PREFIX/lib/hwbox/hwbox.py "\$@"
+# 其余情况用随包解释器：机器上没有 Python 也能跑（图形界面会自动退回浏览器窗口）
+if [ -x "\$RT" ]; then exec "\$RT" -E "\$LIB/hwbox.py" "\$@"; fi
+exec python3 "\$LIB/hwbox.py" "\$@"
 EOF
 $sudo ln -sf hwbox "$PREFIX/bin/hwbox-gui"
 $sudo chmod +x "$PREFIX/bin/hwbox"

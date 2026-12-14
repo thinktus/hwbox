@@ -7,6 +7,9 @@ __pycache__/
 packaging/build/
 *.egg-info/
 
+# 内置 Python 解释器缓存（packaging/fetch_runtime.py 下载裁剪，30MB 级二进制）
+packaging/cache/
+
 # 编辑器 / 系统
 .DS_Store
 *.swp

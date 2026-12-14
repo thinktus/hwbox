@@ -11,12 +11,14 @@
 | `hwbox --gui` / `hwbox-gui` | 图形界面，独立窗口 | 本地桌面用，图表、进度条、一键跑工具都在这儿 |
 | `hwbox --serve` | 网页服务 | 装在服务器上，局域网里用浏览器直接打开（本机 IP + 端口） |
 
-只依赖 `python3`（≥ 3.8），不装任何第三方包。
+**不依赖机器上装没装 Python**：deb / tar.gz 里自带一份裁剪过的 CPython 3.12
+（`/usr/lib/hwbox/runtime`，解压约 37MB），启动器优先用它，其次才用系统 `python3`。
+代码只用标准库，不装任何第三方包。
 
 ## 安装
 
 ```sh
-sudo dpkg -i hwbox_0.1.0_amd64.deb
+sudo dpkg -i hwbox_0.1.0_amd64.deb     # 9MB 左右，装完约 40MB（含自带解释器）
 ```
 
 装完在应用菜单里会出现两个条目：**hwbox**（终端版）和 **hwbox GUI**（图形版）。
@@ -28,7 +30,8 @@ sudo dpkg -i hwbox_0.1.0_amd64.deb
    剪贴板、下载、缩放都是浏览器自己的成熟实现，最不容易出怪毛病。
 2. **GTK + WebKit2** —— 更原生，但 WebKitGTK 在软件渲染的机器（虚拟机、无 GPU 加速的桌面）上，
    窗口放大后 viewport 不跟着变：右侧和下方留白，点那儿也没反应。所以放在第二档。
-   需要 `python3-gi` + `gir1.2-webkit2-4.1`（deb 里写成了 Recommends）。
+   需要系统 `python3-gi` + `gir1.2-webkit2-4.1`（deb 里写成了 Recommends）。
+   自带解释器里没有这两个（PyGObject 是按系统解释器的 ABI 编的），没有就自动跳到下一档。
 3. **默认浏览器标签页** —— 最差，但一定能开。
 
 三种情况启动时都会打印用了哪一种。想强制指定就加 `--window`：
@@ -69,7 +72,7 @@ PREFIX=~/.local ./install.sh     # 装到用户目录，不要 sudo
 - **网络**：接口状态、速率、IPv4/IPv6、MAC、收发字节
 - **跑分**：处理器单核/多核、内存带宽、磁盘顺序读写，加权成总分与等级
 - **模型测试**（独立一页，排在「屏幕测试」和「综合测试」之间）：
-  ①*推理算力* —— 纯 Python 手写的小神经网络前向，不依赖 numpy / torch，任何装了 python3 的机器都能跑，
+  ①*推理算力* —— 纯 Python 手写的小神经网络前向，不依赖 numpy / torch，随包的解释器就能跑，
   测单核与多核样本吞吐、单样本延迟，折算 GFLOPS，并按同一套 1000 分口径评级；
   ②*模型压力测试* —— 和短基准同一份网络负载，开满进程持续跑 15 秒～3 分钟，逐秒采样吞吐、温度与占用，
   给出平均/峰值吞吐、末段保持率、最高温度与稳定/过热/降频判定，看长时间满载扛不扛得住；
@@ -277,8 +280,9 @@ hwbox/report_html.py  排版版 HTML 报告 / 调浏览器打印 PDF
 hwbox/desktop.py      桌面窗口（GTK WebKit → Chromium --app → 浏览器）
 hwbox/demo.py         示例数据（--demo）
 build.sh              统一打包入口（改完源码就跑它）
-packaging/build_deb.py    打 deb 与 tar.gz
-packaging/verify_deb.py   安装前校验
+packaging/build_deb.py    打 deb 与 tar.gz（自动带上内置解释器）
+packaging/fetch_runtime.py  下载并裁剪内置 CPython（缓存 packaging/cache/）
+packaging/verify_deb.py   安装前校验（含「没有 python3」的模拟）
 ```
 
 ```sh
@@ -287,6 +291,10 @@ packaging/verify_deb.py   安装前校验
 python3 packaging/verify_deb.py           # 单独校验安装包
 python3 hwbox.py --demo --dump            # 不接真实硬件也能看所有页面
 ```
+
+第一次打包会调用 `packaging/fetch_runtime.py` 下载一份 CPython（约 30MB，只下一次），
+解包时就跳过测试套件 / Tk / pip 等用不上的部分，裁到 37MB 放进包里；缓存留在
+`packaging/cache/`（不进 git）。没网也不影响：拉不到就退回「Depends: python3」的老包。
 
 改完源码后直接跑 `./build.sh`，`dist/` 会覆盖生成最新的
 `hwbox_<版本>_amd64.deb` 和 `hwbox-<版本>.tar.gz`，并打印 SHA256。

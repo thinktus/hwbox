@@ -25,6 +25,7 @@
 
 import json
 import os
+import platform
 import shutil
 import socket
 import subprocess
@@ -195,6 +196,18 @@ def grade(total, parts=None):
     return "待测", "数据不足", "mute"
 
 
+def pyenv():
+    """跑基准的解释器是哪一份 —— 自带的和系统的，分数不可直接混比。"""
+    exe = os.path.normpath(sys.executable or "")
+    rt = os.path.normpath(os.path.join(
+        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "runtime"))
+    return {
+        "impl": platform.python_implementation(),
+        "version": platform.python_version(),
+        "bundled": exe.startswith(rt + os.sep),
+    }
+
+
 def info():
     """基准的静态信息，给前端画口径说明用。"""
     macs = _macs()
@@ -205,6 +218,7 @@ def info():
         "ref_single": REF_SINGLE,
         "ref_multi": REF_MULTI,
         "cores": os.cpu_count() or 1,
+        "python": pyenv(),
     }
 
 
