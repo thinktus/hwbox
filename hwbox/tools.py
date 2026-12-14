@@ -205,8 +205,9 @@ def _t(name, bin, cat, what, pkg=None, url=None, run=None,
 #   risk —— light 只读 / load 加压 / boot 改引导 / flash 写固件 / build 需编译
 TOOLS = [
     # ── 处理器 ──
-    _t("CPU-X", "cpu-x", "cpu", "图形化 CPU / 主板 / 内存信息面板，桌面版 AIDA64",
-       pkg="cpu-x", run="cpu-x", builtin="概览页已给出同等信息"),
+    _t("CPU-X", "cpu-x", "cpu",
+       "CPU / 主板 / 内存信息面板，桌面版 AIDA64；--dump 可直接出文本报告",
+       pkg="cpu-x", run="cpu-x --dump", builtin="概览页已给出同等信息"),
     _t("lmbench", "lat_mem_rd", "cpu",
        "微基准套件：系统调用开销、内存延迟与带宽、进程切换",
        pkg="lmbench", run="lat_mem_rd 64m 128", risk="load"),
@@ -534,8 +535,9 @@ TOOLS = [
        note="Debian 源里时有时无，装不上属正常"),
 
     # ── 系统与追踪 ──
-    _t("hardinfo", "hardinfo", "sys", "图形化系统信息汇总，能顺带跑几个小基准",
-       pkg="hardinfo", run="hardinfo", builtin="hwbox 概览页覆盖大部分内容"),
+    _t("hardinfo", "hardinfo", "sys",
+       "系统信息汇总，硬件清单 / 内核模块 / PCI 设备；-r 可只出文本报告",
+       pkg="hardinfo", run="hardinfo -r -f text", builtin="hwbox 概览页覆盖大部分内容"),
     _t("sar", "sar", "sys", "历史性能回看，需 sysstat 服务预先采集",
        pkg="sysstat", run="sar -u 1 5",
        builtin="hwbox 只看当下，没有历史曲线"),
@@ -966,8 +968,18 @@ def detect():
 #  sas3flash 写固件不可逆，dcgmproftester 要按利用率写脚本。
 #  这些在界面上只给命令，复制出去自己跑。
 #
+#  注意：「图形界面」不等于「不能代跑」。CPU-X / hardinfo 平时开窗，但都带
+#  --dump / -r 这类非交互模式，能在终端一次性吐出完整信息就退出，属于
+#  「参数固定、单次跑完」——所以在这里，用它们的文本模式代跑，别一律灰掉。
+#
 #  命令一律是 argv 列表，不经过 shell —— 没有 $()、管道、重定向可注入。
 _GUI_RAW = {
+    # 图形工具的非交互文本模式：dump 完就退，不弹窗
+    "CPU-X":      (["cpu-x", "--dump", "--nocolor"], 30),
+    # hardinfo 的 -r 默认会把 benchmark 一起跑（要几分钟），-m 只加载信息模块
+    # 跳过基准。单加载一个模块会崩（0.6-alpha 的坑），三个一起才稳。
+    "hardinfo":   (["hardinfo", "-r", "-f", "text",
+                    "-m", "computer.so", "-m", "devices.so", "-m", "network.so"], 90),
     "sysbench":   (["sysbench", "cpu", "--threads={cpus}", "--time=10", "run"], 60),
     "cyclictest": (["cyclictest", "-t", "{cpus}", "-p", "80", "-i", "1000", "-l", "10000", "-q"], 120),
     "nbench":     (["nbench"], 180),
@@ -1055,6 +1067,29 @@ _RUN_FAIL_PAT = {
     ],
 }
 
+# 报告型工具（CPU-X --dump）会把诊断信息也打到 stdout，混在正式报告前头：
+# Vulkan 初始化失败、CPU 不在数据库里…… 这些不是错误（工具照常出完整报告），
+# 但顶着「Failed to create Vulkan」开头的日志，用户会以为工具坏了。按前缀滤掉，
+# 报告从「>>>>>>>>>> CPU」开始。hardinfo 的扫描进度在 stderr，不在此列。
+_OUTPUT_NOISE = {
+    "CPU-X": (
+        "Failed to create Vulkan",
+        "VK_EXT_pci_bus_info",
+        "failed to retrieve all monitoring data",
+        "Your CPU socket is not present",
+        "Selected graphic card",
+    ),
+}
+
+
+def should_drop_output(name, line):
+    """报告型工具里该丢弃的诊断噪音行；正常行返回 False。"""
+    s = (line or "").strip()
+    for pref in _OUTPUT_NOISE.get(name, ()):
+        if s.startswith(pref):
+            return True
+    return False
+
 
 def needs_ready(name):
     """要显卡才能跑的工具，返回它依赖的探针名；否则 None。"""
@@ -1131,8 +1166,6 @@ def _expand(argv):
 
 # 需要人填参数的，界面上不代跑，但可以给一句「为什么」
 WHY_NOT_RUN = {
-    "CPU-X": "要图形界面，自己在桌面里开",
-    "hardinfo": "要图形界面，自己在桌面里开",
     "FurMark": "要图形界面，自己在桌面里开",
     "glmark2": "会全屏渲染，需要显示器",
     "vkmark": "会全屏渲染，需要显示器",

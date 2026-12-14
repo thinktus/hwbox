@@ -88,18 +88,18 @@ class Job(object):
             self.message = msg
 
     def out(self, line):
-        """追加一行输出。只留最近 400 行，长跑的任务不会把内存吃满。"""
+        """追加一行输出。只留最近 2000 行：够装下 hardinfo 这类完整报告
+        （约 1200 行），长跑任务也不会把内存吃满。"""
         s = str(line).rstrip("\r\n")
         if not s:
             return
         self.log.append(s)
         self.log_n += 1
-        if len(self.log) > 400:
-            del self.log[:200]
+        if len(self.log) > 2000:
+            del self.log[:1000]
         self.message = s[-160:]
 
-    def snapshot(self):
-        keep = 200
+    def snapshot(self, keep=2000):
         tail = self.log[-keep:]
         return {
             "id": self.id, "kind": self.kind, "title": self.title,
@@ -722,12 +722,17 @@ def _elevate(password=None):
     return pre, ("sudo" if how == "sudo -n" else how)
 
 
-def _run_stream(argv, job, cwd=None, limit=0, auth_timeout=0, password=None):
+def _run_stream(argv, job, cwd=None, limit=0, auth_timeout=0, password=None,
+                stdout_only=False, tool_name="", drop_noise=False):
     """把子进程输出逐行灌进 job.log，返回退出码。
 
     limit 是整条命令的硬超时；auth_timeout 专门盯「等系统授权框」这一段：
     pkexec 弹了框但没人输密码时会一直挂着，界面上看着就像卡死。超过
     auth_timeout 且子进程一行都没吐出来，就主动终止并让调用方报错。
+
+    stdout_only：只收标准输出、把标准错误丢掉。CPU-X / hardinfo 这类「报告
+    型」工具用它 —— 数据报告在 stdout（干净），而 GLFW/Vulkan 报错、扫描
+    进度条和 warning 全在 stderr，合并进来就是一屏乱码盖住真正的报告。
     """
     env = dict(os.environ)
     env["DEBIAN_FRONTEND"] = "noninteractive"
@@ -736,8 +741,9 @@ def _run_stream(argv, job, cwd=None, limit=0, auth_timeout=0, password=None):
     job.out("$ " + " ".join(argv))
     baseline = job.log_n
     stdin_mode = subprocess.PIPE if password else subprocess.DEVNULL
+    err = subprocess.DEVNULL if stdout_only else subprocess.STDOUT
     try:
-        p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        p = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=err,
                              stdin=stdin_mode, bufsize=1, cwd=cwd, env=env,
                              universal_newlines=True, errors="replace")
     except FileNotFoundError:
@@ -782,6 +788,8 @@ def _run_stream(argv, job, cwd=None, limit=0, auth_timeout=0, password=None):
         auth_timer.start()
     try:
         for line in p.stdout:
+            if drop_noise and TL.should_drop_output(tool_name, line):
+                continue
             job.out(line)
             job.auth_required = False
             if job.cancelled():
@@ -1003,8 +1011,13 @@ def job_tool_run(name, password=None):
                 job.out("[授权] 用页面里输入的密码提权")
             argv = pre + argv
         job.set(0.02, "运行 %s（上限 %d 秒）" % (name, sec))
+        # 报告型工具（CPU-X --dump / hardinfo -r）只收 stdout：它们的 stderr
+        # 是 GLFW/Vulkan 报错和扫描进度，混进来会盖住真正的报告
+        report_like = name in ("CPU-X", "hardinfo", "hardinfo2")
         code = _run_stream(argv, job, limit=sec, auth_timeout=min(90, sec),
-                           password=password if how == "sudo-pw" else None)
+                           password=password if how == "sudo-pw" else None,
+                           stdout_only=report_like, tool_name=name,
+                           drop_noise=report_like)
         if getattr(job, "_auth_timed_out", False):
             raise RuntimeError("等了 %d 秒没拿到系统授权；请确认屏幕中央的授权框，"
                                "或改用 sudo hwbox --gui 启动后重试" % min(90, sec))
