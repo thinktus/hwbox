@@ -2144,7 +2144,8 @@ async function pageStress(main) {
   main.innerHTML = `
     <div class="page-head">
       <div><h1 class="page-title">压力测试</h1>
-        <p class="page-desc">让处理器满载并逐秒记录温度与占用，用来看散热和供电余量</p></div>
+        <p class="page-desc">让处理器满载并逐秒记录温度与占用，用来看散热和供电余量；
+          模型持续推理压测在「模型测试」页单独跑</p></div>
       <div class="actions">${modeSeg()}</div>
     </div>
 
