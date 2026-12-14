@@ -75,6 +75,19 @@ def main():
     check("md5sums 覆盖全部文件", listed == names,
           "" if listed == names else "差 %d 项" % abs(len(listed) - len(names)))
 
+    # 悬空符号链接：目标被裁掉、链接还留着，装出来就是坏链
+    with tarfile.open(fileobj=io.BytesIO(lzma.decompress(members["data.tar.xz"]))) as tf:
+        links = [(i.name, i.linkname) for i in tf.getmembers() if i.issym()]
+        names = {i.name for i in tf.getmembers()}
+    def _clean(path):
+        return os.path.normpath(path[2:] if path.startswith("./") else path)
+
+    clean_names = {_clean(n) for n in names}
+    dangling = [(n, t) for n, t in links
+                if _clean(os.path.join(os.path.dirname(n), t)) not in clean_names]
+    check("无悬空符号链接", not dangling,
+          ", ".join("%s → %s" % (n, t) for n, t in dangling[:3]))
+
     check("启动器可执行位",
           all(i.mode & 0o777 == 0o755 for i in mem
               if i.name in ("./usr/bin/hwbox", "./usr/bin/hwbox-gui")))

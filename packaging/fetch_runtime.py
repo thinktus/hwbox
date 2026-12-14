@@ -15,6 +15,7 @@ python-build-standalone 的 install_only_stripped 构建：解压即用、不写
     python3 packaging/fetch_runtime.py              # 有缓存就复用
     python3 packaging/fetch_runtime.py --force      # 重新下载
     python3 packaging/fetch_runtime.py --check      # 只报告缓存状态
+    python3 packaging/fetch_runtime.py --clean      # 清掉旧版本与下载好的 tar
 
 缓存目录 packaging/cache/python-runtime/ 不进 git（30MB 级二进制）。
 构建脚本发现缓存缺失会尝试自动调用本脚本；下载失败就退回「依赖系统
@@ -22,7 +23,6 @@ python3」的老包，构建不会因此中断。
 """
 
 import hashlib
-import io
 import os
 import shutil
 import socket
@@ -41,9 +41,10 @@ PY_VER = "3.12.16"
 RELEASE = "20261211"
 ASSET = ("cpython-%s+%s-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz"
          % (PY_VER, RELEASE))
-NAME = ASSET[:-len(".tar.gz")]
 STAMP = os.path.join(DEST, "HWBOX_RUNTIME")
-SHA256 = ""          # 首次下载后由 --record-sha 写回；空 = 不校验
+SHA256 = "cd332a11067f6b347839bc5f88a350b0bc00437a1e1db7629d66e03a7d4fba56"
+# 上面是 cpython-3.12.16+20261211 install_only_stripped 的 sha256：缓存复用时
+# 也要复核一遍，免得半截文件 / 被换掉的 tar 悄悄进包。
 
 # 直连优先：实测国内直连 GitHub release 也能跑满带宽，代理反而更慢。
 MIRRORS = [
@@ -80,12 +81,17 @@ _DROP_LIB_PREFIX = ("tcl9", "tk9", "itcl", "thread3",
 _DROP_PYMOD = {"test", "tests", "idlelib", "tkinter", "turtledemo", "ensurepip",
                "lib2to3", "distutils", "pydoc_data", "site-packages"}
 _DROP_DYNLOAD = ("_sqlite3", "_dbm", "_tkinter")
-_DROP_BIN = ("2to3", "idle3", "pip", "pydoc3",
-             "python%s-config" % _PYVER2, "python%s-config" % PY_VER)
+# 注意 python3-config 要单独列：它不匹配 "python3.12-config" 这个前缀。
+_DROP_BIN = ("2to3", "idle3", "pip", "pydoc3", "python3-config",
+             "python%s-config" % _PYVER2)
 
 
-def skip(rel):
-    """rel: 相对 runtime 根的路径。True = 这个成员不装进包里。"""
+def skip(rel, linkname=""):
+    """rel: 相对 runtime 根的路径。True = 这个成员不装进包里。
+
+    linkname 是符号链接的目标：目标本身要被裁掉，那这个链接也别装 ——
+    否则包里留下一个指向空气的 python3-config。
+    """
     parts = rel.split("/")
     if not parts or not parts[0]:
         return False
@@ -117,6 +123,14 @@ def _du(path):
             except OSError:
                 pass
     return total
+
+
+def _sha_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
 
 
 def ready():
@@ -162,11 +176,7 @@ def _download(url, tmp, tries=3):
             continue
     if last is not None:
         raise last
-    h = hashlib.sha256()
-    with open(tmp, "rb") as f:
-        for block in iter(lambda: f.read(1 << 20), b""):
-            h.update(block)
-    return os.path.getsize(tmp), h.hexdigest()
+    return os.path.getsize(tmp), _sha_file(tmp)
 
 
 def _download_any(url, tmp):
@@ -193,6 +203,12 @@ def fetch(force=False):
     tgz = os.path.join(CACHE, ASSET)
     if force and os.path.exists(tgz):
         os.remove(tgz)
+    elif os.path.isfile(tgz) and SHA256:
+        # 缓存里的 tar 也要复核：半截文件或被人换过，都不能悄悄进包
+        got = _sha_file(tgz)
+        if got != SHA256:
+            print("缓存包 sha256 不符（%s…），重新下载" % got[:16])
+            os.remove(tgz)
     if force or not os.path.isfile(tgz) or os.path.getsize(tgz) < 20 << 20:
         last = None
         for base in MIRRORS:
@@ -225,11 +241,12 @@ def fetch(force=False):
             if not m.name.startswith("python/"):
                 continue
             m.name = m.name[len("python/"):]
-            if not m.name or skip(m.name):
+            if not m.name or skip(m.name, m.linkname if m.issym() else ""):
                 continue
             tf.extract(m, DEST, filter="tar" if hasattr(tarfile, "data_filter") else None)
     with open(STAMP, "w", encoding="utf-8") as f:
         f.write("cpython %s (%s) %s\n" % (PY_VER, RELEASE, ASSET))
+    os.chmod(STAMP, 0o644)                 # umask 002 会写成 664，包里不该组可写
     prune()
     print("完成：%.1f MB → %s" % (_du(DEST) / 1048576, DEST))
     return DEST
@@ -254,6 +271,17 @@ def main():
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     args = sys.argv[1:]
+    if "--clean" in args:
+        freed = 0
+        for path in (DEST + ".old", os.path.join(CACHE, ASSET)):
+            if os.path.isdir(path):
+                freed += _du(path)
+                shutil.rmtree(path, ignore_errors=True)
+            elif os.path.isfile(path):
+                freed += os.path.getsize(path)
+                os.remove(path)
+        print("已清理 %.1f MB（保留 %s）" % (freed / 1048576, DEST))
+        return 0
     if "--check" in args:
         print("缓存%s：%s" % ("就绪" if ready() else "缺失", DEST))
         if ready():

@@ -19,3 +19,8 @@ packaging/cache/
 
 # 本地测试日志
 *.log
+
+# 本地验证截图 / 临时产物
+outputs/
+.tmpcheck/
+.x/

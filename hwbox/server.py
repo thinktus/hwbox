@@ -33,7 +33,7 @@ from . import report_html as RH
 from . import tools as TL
 from . import util as U
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 
 # 固定端口：27182 = e 的前几位（2.718281828…），好记，且不在任何常见

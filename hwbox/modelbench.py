@@ -476,6 +476,36 @@ def _pkg_version(name):
         return ""
 
 
+_VLLM_PY = None
+
+
+def vllm_python():
+    """哪个解释器里有 vllm 模块。
+
+    自带解释器的 site-packages 是空的（装包时裁掉了），vllm 装在系统 python 或
+    venv 里，所以 `sys.executable -m vllm` 会 ModuleNotFoundError。这里找出真正
+    装了 vllm 的那个解释器，找不到返回空串。结果缓存，import vllm 很贵。
+    """
+    global _VLLM_PY
+    if _VLLM_PY is not None:
+        return _VLLM_PY
+    _VLLM_PY = ""
+    cands = [sys.executable, shutil.which("python3"),
+             "/usr/bin/python3", "/usr/local/bin/python3"]
+    for py in cands:
+        if not py:
+            continue
+        if os.path.normpath(py) == os.path.normpath(sys.executable or ""):
+            ok = _has_module("vllm")
+        else:
+            rc, _o, _e = _run([py, "-c", "import vllm"], timeout=20)
+            ok = rc == 0
+        if ok:
+            _VLLM_PY = py
+            break
+    return _VLLM_PY
+
+
 def _has_module(name):
     try:
         import importlib.util as iu
@@ -700,7 +730,8 @@ def detect_llm():
     # ---- vLLM ----
     vbin = shutil.which("vllm")
     vmod = _has_module("vllm")
-    vinst = bool(vbin or vmod)
+    vpy = "" if (vbin or vmod) else vllm_python()   # 只有前两条都不成立才去翻别的解释器
+    vinst = bool(vbin or vmod or vpy)
     vver = _pkg_version("vllm") if vinst else ""
     if vinst and not vver and vbin:
         # 不在当前 python 的 site-packages 里（venv / pipx）：问 CLI 要版本
@@ -938,7 +969,9 @@ def _vllm_speed(model=None, cancel=None, on_progress=None):
         argv = [vbin, "serve", model, "--host", "127.0.0.1", "--port", str(port),
                 "--max-model-len", "2048"]
     else:
-        argv = [sys.executable, "-m", "vllm.entrypoints.openai.api_server",
+        # 自带解释器里没有 vllm：用真正装了它的那个 python3
+        py = vllm_python() or sys.executable
+        argv = [py, "-m", "vllm.entrypoints.openai.api_server",
                 "--model", model, "--host", "127.0.0.1", "--port", str(port),
                 "--max-model-len", "2048"]
     env = dict(os.environ)

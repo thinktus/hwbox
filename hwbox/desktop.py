@@ -28,6 +28,18 @@ CHROME_CANDIDATES = [
 ]
 
 
+def has_display():
+    """有没有图形环境。
+
+    服务器上（SSH 进来、没有 DISPLAY）Chromium / WebKit 都开不出窗口：
+    --app 进程起来就退，webbrowser 也只会静默失败。以前不看这一条，结果是
+    「窗口方式」报告一个根本不存在的窗口，然后进程挂在那里等 Ctrl+C。
+    """
+    if os.name == "nt":
+        return True
+    return bool(os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"))
+
+
 def _webkit_env():
     """WebKitGTK 的加速合成在软件渲染（虚拟机、无 GPU 加速的桌面）上很容易出问题：
     窗口放大后 web 进程的 viewport 不跟着变，右边和下边留一大片白，点那儿也没反应。
@@ -227,6 +239,8 @@ def available():
     want = _want()
     if want == "browser":
         return "browser"
+    if not has_display():
+        return "browser"
     if want == "gtk":
         return "webkit" if _load_webkit() else "browser"
     if want == "chrome":
@@ -286,11 +300,16 @@ def open_window(url):
     if mode == "webkit" and _gtk_window(url):
         return "webkit"
 
-    webbrowser.open(url)
-    return "browser"
+    try:
+        if webbrowser.open(url):
+            return "browser"
+    except Exception:
+        pass
+    return "none"
 
 
 MODE_TEXT = {
+    "none": "没有图形环境（网页服务照跑）",
     "webkit": "独立窗口（GTK + WebKit）",
     "app": "应用窗口（Chromium 内核 --app）",
     "browser": "默认浏览器标签页",

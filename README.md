@@ -18,7 +18,7 @@
 ## 安装
 
 ```sh
-sudo dpkg -i hwbox_0.1.0_amd64.deb     # 9MB 左右，装完约 40MB（含自带解释器）
+sudo dpkg -i hwbox_0.1.1_amd64.deb     # 9MB 左右，装完约 40MB（含自带解释器）
 ```
 
 装完在应用菜单里会出现两个条目：**hwbox**（终端版）和 **hwbox GUI**（图形版）。
@@ -30,7 +30,8 @@ sudo dpkg -i hwbox_0.1.0_amd64.deb     # 9MB 左右，装完约 40MB（含自带
    剪贴板、下载、缩放都是浏览器自己的成熟实现，最不容易出怪毛病。
 2. **GTK + WebKit2** —— 更原生，但 WebKitGTK 在软件渲染的机器（虚拟机、无 GPU 加速的桌面）上，
    窗口放大后 viewport 不跟着变：右侧和下方留白，点那儿也没反应。所以放在第二档。
-   需要系统 `python3-gi` + `gir1.2-webkit2-4.1`（deb 里写成了 Recommends）。
+   需要系统 `python3-gi` + `gir1.2-webkit2-4.1`（deb 里是 Suggests：不装不会
+   连带把整个 python3 拖下来，缺了自动走下一档）。
    自带解释器里没有这两个（PyGObject 是按系统解释器的 ABI 编的），没有就自动跳到下一档。
 3. **默认浏览器标签页** —— 最差，但一定能开。
 
@@ -45,7 +46,7 @@ hwbox --gui --window browser   # 只在浏览器标签里开
 免安装版：
 
 ```sh
-tar xzf hwbox-0.1.0.tar.gz && cd hwbox-0.1.0
+tar xzf hwbox-0.1.1.tar.gz && cd hwbox-0.1.1
 PREFIX=~/.local ./install.sh     # 装到用户目录，不要 sudo
 ```
 
@@ -73,12 +74,15 @@ PREFIX=~/.local ./install.sh     # 装到用户目录，不要 sudo
 - **跑分**：处理器单核/多核、内存带宽、磁盘顺序读写，加权成总分与等级
 - **模型测试**（独立一页，排在「屏幕测试」和「综合测试」之间）：
   ①*推理算力* —— 纯 Python 手写的小神经网络前向，不依赖 numpy / torch，随包的解释器就能跑，
-  测单核与多核样本吞吐、单样本延迟，折算 GFLOPS，并按同一套 1000 分口径评级；
+  测单核与多核样本吞吐、单样本延迟，折算 GFLOPS，并按同一套 1000 分口径评级。
+  参考值（480 / 4500 样本/秒）按自带 CPython 3.12 定；同一台机器用系统 3.13 跑会高 4% 左右，
+  所以换了解释器的分数别直接混比——页面上会标出当前用的是哪一份；
   ②*模型压力测试* —— 和短基准同一份网络负载，开满进程持续跑 15 秒～3 分钟，逐秒采样吞吐、温度与占用，
   给出平均/峰值吞吐、末段保持率、最高温度与稳定/过热/降频判定，看长时间满载扛不扛得住；
   ③*本地大模型* —— 探测 vLLM / llama.cpp / Python 推理库：vLLM 可复用已在跑的服务，
   也可临时起一个 `vllm serve`（测完自动关）打 OpenAI 接口算 token/s；llama.cpp 用 `llama-bench` 测 tg128；
-  模型框能从候选里点选、也可手填路径，没装的给安装命令；
+  模型框能从候选里点选、也可手填路径，没装的给安装命令（`pip install vllm` 装到系统 python 即可：
+  自带解释器不带 pip，hwbox 靠 `vllm` 命令或「哪个 python3 里有 vllm」来认）；
   ④*模型下载* —— 模型不随 hwbox 分发，清单里每个模型都直连 **hf-mirror.com**（国内镜像），
   给网页链接和现成的 `HF_ENDPOINT=... hf download` 命令，自己下；下到 `~/models` 后运行时自动认出来；
   页面底部用一张表讲清每个数字的口径和它不能说明什么
@@ -294,7 +298,8 @@ python3 hwbox.py --demo --dump            # 不接真实硬件也能看所有页
 
 第一次打包会调用 `packaging/fetch_runtime.py` 下载一份 CPython（约 30MB，只下一次），
 解包时就跳过测试套件 / Tk / pip 等用不上的部分，裁到 37MB 放进包里；缓存留在
-`packaging/cache/`（不进 git）。没网也不影响：拉不到就退回「Depends: python3」的老包。
+`packaging/cache/`（不进 git；重下 `--force`，清旧版和 tar `--clean`）。
+没网也不影响：拉不到就退回「Depends: python3」的老包。
 
 改完源码后直接跑 `./build.sh`，`dist/` 会覆盖生成最新的
 `hwbox_<版本>_amd64.deb` 和 `hwbox-<版本>.tar.gz`，并打印 SHA256。

@@ -22,7 +22,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 PKG = "hwbox"
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 # 随包内置 cpuburn / gpu_burn 二进制（x86-64 ELF），不能再标 all：
 # 否则 ARM 机器也会收到跑不起来的 x86 二进制。
 ARCH = "amd64"
@@ -165,8 +165,8 @@ Installed-Size: {size}
 Section: {section}
 Priority: optional
 Depends: {depends}
-Recommends: smartmontools, pciutils, usbutils, dmidecode, python3-gi, gir1.2-webkit2-4.1
-Suggests: lm-sensors, x11-xserver-utils
+Recommends: smartmontools, pciutils, usbutils, dmidecode
+Suggests: lm-sensors, x11-xserver-utils, python3-gi, gir1.2-webkit2-4.1
 Homepage: https://example.invalid/hwbox
 Description: {desc}
 {long}

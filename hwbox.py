@@ -253,7 +253,13 @@ def main(argv=None):
                 while True:
                     time.sleep(0.5)
             else:
-                if desktop.open_window(url) == "browser":
+                mode = desktop.open_window(url)
+                if mode == "none":
+                    # 没有 DISPLAY（SSH / 纯终端）：不开窗口，但服务留着，地址还能复制到别处用
+                    print("\n  没有图形环境（DISPLAY 未设置）：窗口开不了，服务已在 %s 运行。\n"
+                          "  把这行地址复制到能开浏览器的机器上；只想后台跑就加 --serve。"
+                          "\n  Ctrl+C 退出。\n" % url, flush=True)
+                if mode in ("browser", "none"):
                     # 浏览器是共用进程，没法知道用户什么时候关标签页，只能等 Ctrl+C
                     while True:
                         time.sleep(0.5)
