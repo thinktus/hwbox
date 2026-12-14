@@ -1296,6 +1296,9 @@ function gpuModel(g) {
 }
 
 function gpuStatHtml(m) {
+  // 只有一块卡时，这四项（数量 / 驱动 / 显存）全都在下面那张卡里，
+  // 再来一排汇总就是纯重复；两张以上才作为多卡总览出现。
+  if (m.cards.length < 2) return "";
   return [
     stat("显示适配器", m.cards.length, "个", "PCI 枚举"),
     stat("NVIDIA", m.nvs.length, "块", m.nvs.length ? "nvidia-smi" : "未检测到"),
@@ -1340,7 +1343,7 @@ async function pageGpu(main, force) {
       <div class="actions">${liveBadge()}<button class="btn" id="btnRefresh">刷新</button></div>
     </div>
 
-    ${m.cards.length ? `<div class="grid g4 mb12" id="gpuStats">${gpuStatHtml(m)}</div>` : ""}
+    ${m.cards.length > 1 ? `<div class="grid g4 mb12" id="gpuStats">${gpuStatHtml(m)}</div>` : ""}
 
     ${m.cards.length ? `<div class="grid g2" id="gpuCards">${gpuCardsHtml(m)}</div>`
       : empty("未检测到显卡（lspci 不可用或为纯核显服务器）")}

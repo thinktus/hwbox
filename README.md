@@ -18,7 +18,7 @@
 ## 安装
 
 ```sh
-sudo dpkg -i hwbox_0.1.1_amd64.deb     # 9MB 左右，装完约 40MB（含自带解释器）
+sudo dpkg -i hwbox_0.1.2_amd64.deb     # 9MB 左右，装完约 40MB（含自带解释器）
 ```
 
 装完在应用菜单里会出现两个条目：**hwbox**（终端版）和 **hwbox GUI**（图形版）。
@@ -46,7 +46,7 @@ hwbox --gui --window browser   # 只在浏览器标签里开
 免安装版：
 
 ```sh
-tar xzf hwbox-0.1.1.tar.gz && cd hwbox-0.1.1
+tar xzf hwbox-0.1.2.tar.gz && cd hwbox-0.1.2
 PREFIX=~/.local ./install.sh     # 装到用户目录，不要 sudo
 ```
 
