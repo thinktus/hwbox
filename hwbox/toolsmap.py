@@ -43,6 +43,7 @@ GROUPS = [
         "builtin": [
             "主机名、发行版、内核、架构、设备型号、主板、BIOS/固件版本与日期、序列号、运行时间、负载",
             "健康评估：分区占用、温度、SMART、驱动缺失逐项给结论",
+            "全机温度告警：任何页面顶部，≥70°C 偏高、≥85°C 过高，联动到对应部件页",
             "报告导出：纯文本 / 单文件 HTML / PDF（A4 分页）",
         ],
         "gap": "没有历史曲线（sar）、没有内核态剖析（perf / trace-cmd）、"
@@ -84,6 +85,8 @@ GROUPS = [
         "builtin": [
             "总量、已用 / 可用 / 缓存 / 交换分区明细",
             "全部插槽（含空槽）：每条容量、类型（DDR4/DDR5）、频率、厂商、型号、rank",
+            "逐条温度：有 SPD 传感器（DDR5 jc42 / spd5118）的插槽显示读数并按温度着色，"
+            "没传感器的插槽保留一格显示「无传感器」",
             "内存带宽实测（自带简化版）",
         ],
         "gap": "查不了物理错误（memtest86+ 需重启进 GRUB），不做加压（memtester / mprime / stressapptest），ECC 计数看 edac-util、SPD 原始时序看 decode-dimms",
@@ -120,7 +123,9 @@ GROUPS = [
         "tui": "显卡",
         "builtin": [
             "全部 PCI 显示适配器（独显 / 集显 / 服务器 BMC 显卡），不只第一块",
-            "逐卡：插槽、驱动与版本、显存、温度、利用率（NVIDIA 走 nvidia-smi 对齐 PCI 地址）",
+            "逐卡：插槽、驱动与版本、显存、显存温度、核心温度、利用率"
+            "（NVIDIA 走 nvidia-smi 对齐 PCI 地址，显存温度取 temperature.memory；"
+            "AMD / Intel 取 hwmon 的 mem 标签）",
             "CUDA 版本、nvidia-smi 可见的多卡列表",
         ],
         "gap": "没有实时曲线（nvtop / amd-smi / intel_gpu_top）、没有数据中心级诊断（dcgmi / RVS）、"

@@ -22,7 +22,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
 PKG = "hwbox"
-VERSION = "0.1.3"
+VERSION = "0.1.4"
 # 随包内置 cpuburn / gpu_burn 二进制（x86-64 ELF），不能再标 all：
 # 否则 ARM 机器也会收到跑不起来的 x86 二进制。
 ARCH = "amd64"

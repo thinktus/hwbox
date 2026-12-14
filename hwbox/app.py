@@ -19,7 +19,7 @@ from . import ui as UI
 from .ui import C as T
 from .ui import paint
 
-VERSION = "0.1.3"
+VERSION = "0.1.4"
 
 # 导航结构：section 为分组标题，其余为页面 (key, 名称, 是否实时刷新)
 NAV = [

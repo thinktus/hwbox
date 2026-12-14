@@ -922,13 +922,53 @@ function memBarsHtml(m) {
     </div>`;
 }
 
+/* 内存条温度：SPD 传感器的 label 各驱动写法不同（DIMM A1 / temp1 / spd5118…）。
+   先按插槽名对齐（去掉 dimm / 空格 / 下划线），对不上且条数相同时按顺序配；
+   没有传感器的插槽也保留一格显示「无传感器」，不把整块温度区藏起来。 */
+function memSlotKey(s) {
+  return String(s || "").toLowerCase().replace(/dimm|插槽|内存/g, "")
+    .replace(/[^a-z0-9]/g, "");
+}
+
+function memTempsBySlot(m) {
+  const mods = m.modules || [];
+  const items = m.temp_each || [];
+  const used = new Set();
+  const rows = mods.map(mo => {
+    const k = memSlotKey(mo.slot);
+    const i = items.findIndex((it, idx) => !used.has(idx) && k &&
+      memSlotKey(it.label) === k);
+    if (i >= 0) { used.add(i); return items[i]; }
+    return null;
+  });
+  if (items.length === mods.length) {
+    rows.forEach((v, i) => {
+      if (!v && !used.has(i)) { rows[i] = items[i]; used.add(i); }
+    });
+  }
+  return { rows, extras: items.filter((_, i) => !used.has(i)) };
+}
+
 function memTempHtml(m) {
   const items = m.temp_each || [];
-  if (!items.length) return "";
-  return `<div class="temp-grid">${items.map(it => `<div class="temp-cell">
-    <span class="nm">${esc(it.label)}</span>
-    <span class="vl" style="color:${tone(tempKind(it.value))}">${
-      Math.round(it.value * 10) / 10}<small>°C</small></span></div>`).join("")}</div>`;
+  const mods = m.modules || [];
+  if (!items.length && !mods.length) return "";
+  const cell = (slot, t) => `<div class="temp-cell">
+    <span class="nm" title="${esc(slot)}">${esc(slot)}</span>
+    ${t ? `<span class="vl" style="color:${tone(tempKind(t.value))}">${
+        Math.round(t.value * 10) / 10}<small>°C</small></span>`
+      : `<span class="vl" style="color:var(--fg-faint)">—<small>无传感器</small></span>`}</div>`;
+  if (!mods.length) {
+    // DMI 读不到（没授权 / 虚拟机）：只能按传感器自己的标签列
+    return `<div class="temp-grid">${
+      items.map(it => cell(it.label, it)).join("")}</div>`;
+  }
+  const { rows, extras } = memTempsBySlot(m);
+  return `<div class="temp-grid">${
+    mods.map((mo, i) => cell(mo.slot, rows[i])).join("")}</div>`
+    + (extras.length ? `<div style="margin-top:8px;font-size:11px;color:var(--fg-faint)">
+        另有 ${extras.length} 路没对上插槽的传感器：${
+          extras.map(x => esc(x.label)).join("、")}</div>` : "");
 }
 
 async function pageMemory(main, force) {
@@ -938,6 +978,7 @@ async function pageMemory(main, force) {
   const buff = m.buffers || 0, cached = m.cached || 0;
   const swapPct = m.swap_total ? m.swap_used * 100 / m.swap_total : 0;
   const mods = m.modules || [];
+  const slotTemps = memTempsBySlot(m).rows;
   const slotTotal = m.slots_total || 0;
   const slotUsed = m.slots_used !== undefined ? m.slots_used : mods.length;
   const slotEmpty = m.slots_empty || 0;
@@ -975,9 +1016,15 @@ async function pageMemory(main, force) {
     ${card(slotTotal ? `内存条明细（${slotUsed}/${slotTotal} 槽）` : "内存条明细",
       mods.length ? table(
       [{ t: "插槽", name: true }, { t: "容量" }, { t: "类型" }, { t: "频率" },
-       { t: "厂商" }, { t: "型号" }, { t: "Rank" }],
-      mods.map(x => [esc(x.slot), x.size, x.type, x.speed,
-                          esc(x.vendor), esc(x.part), x.rank])
+       { t: "温度" }, { t: "厂商" }, { t: "型号" }, { t: "Rank" }],
+      mods.map((x, i) => {
+        const t = slotTemps[i];
+        return [esc(x.slot), x.size, x.type, x.speed,
+                t ? `<span style="color:${tone(tempKind(t.value))}">${
+                      Math.round(t.value * 10) / 10} °C</span>`
+                  : `<span style="color:var(--fg-faint)">—</span>`,
+                esc(x.vendor), esc(x.part), x.rank];
+      })
     ) : (needAuth ? authPanel("内存条明细",
         "普通用户读不到 DMI 内存表：dmidecode 要读 /dev/mem，必须 root。",
         "btnMemAuth", canAuth) : empty("这台机器没有提供 DMI 内存表（虚拟机常见）")),
@@ -989,8 +1036,12 @@ async function pageMemory(main, force) {
       + ` <button class="btn xs ghost" id="btnMemReauth">重新授权</button>`,
       "")}</div>` : ""}
 
-    ${(m.temp_each || []).length ? card("内存条温度", `<div id="memTemps">${memTempHtml(m)}</div>`, {
-        right: tag(m.temp_each.length + " 条", "cyan"), style: "margin-top:12px" }) : ""}
+    ${((m.temp_each || []).length || mods.length)
+      ? card("内存条温度", `<div id="memTemps">${memTempHtml(m)}</div>`, {
+          right: (m.temp_each || []).length
+            ? tag(`${m.temp_each.length}/${mods.length || "?"} 条有传感器`, "cyan")
+            : tag("无温度传感器", "warn"),
+          style: "margin-top:12px" }) : ""}
   `;
   // 每秒刷一次：四张数字卡、使用明细条、内存条温度
   mountPoll(() => api("/api/memory"), d => {
@@ -1275,17 +1326,28 @@ function gpuModel(g) {
     return p.length >= 2 ? p.slice(-2).join(":") : String(s || "");
   };
   const nvs = g.nvidia || [];
+  const vrams = g.vram_temp || [];
+  // 显存温度按 PCI 槽位对齐；nvidia-smi 自带的 mem_temp 作兜底
+  const vramOf = (slot, nv) => {
+    const p = pciShort(slot) || pciShort(nv && nv.pci);
+    const hit = vrams.find(v => p && pciShort(v.pci) === p);
+    if (hit) return hit;
+    if (nv && nv.mem_temp !== undefined && nv.mem_temp !== "")
+      return { value: nv.mem_temp, source: "nvidia-smi" };
+    return null;
+  };
   const used = new Set();
   const cards = (g.cards || []).map(c => {
     const nv = nvs.find(x => !used.has(String(x.index)) &&
       pciShort(x.pci) && pciShort(x.pci) === pciShort(c.slot));
     if (nv) used.add(String(nv.index));
-    return Object.assign({}, c, { nv: nv || null });
+    return Object.assign({}, c, { nv: nv || null, vram: vramOf(c.slot, nv) });
   });
   // lspci 缺失或没列全时，nvidia-smi 里的卡也补进来
   nvs.forEach(n => {
     if (!used.has(String(n.index))) {
-      cards.push({ name: n.name, slot: n.pci || "", pci_id: "", nv: n });
+      cards.push({ name: n.name, slot: n.pci || "", pci_id: "", nv: n,
+                   vram: vramOf(n.pci, n) });
     }
   });
   const drvVers = [...new Set(nvs.map(x => x.driver).filter(Boolean))];
@@ -1316,7 +1378,11 @@ function gpuCardsHtml(m) {
         ["PCI ID", esc(c.pci_id || "—")],
         ["驱动", esc(nv.driver || "—")],
         ["显存", nv.mem ? nv.mem + " MB" : "—"],
-        ["温度", nv.temp ? `<span style="color:${tone(tempKind(nv.temp))}">${
+        ["显存温度", c.vram && c.vram.value != null
+          ? `<span style="color:${tone(tempKind(c.vram.value))}">${
+              Math.round(c.vram.value * 10) / 10} °C</span>`
+          : `<span style="color:var(--fg-faint)">无传感器</span>`],
+        ["核心温度", nv.temp ? `<span style="color:${tone(tempKind(nv.temp))}">${
           nv.temp} °C</span>` : "—"],
         ["利用率", nv.util !== undefined && nv.util !== "" ? nv.util + " %" : "—"],
       ]), { right: tag(nv.mem ? "NVIDIA" : (i === 0 ? "主显示" : "副"),
@@ -3791,6 +3857,57 @@ function stopPageTimers() {
   if (stressTimer) { clearInterval(stressTimer); stressTimer = 0; }
 }
 
+/* ---------- 全机温度告警：任何页面都盯着，≥70 偏高 / ≥85 过高 ----------
+   每 5 秒问一次 /api/alarm（hwmon 全部测温点 + NVIDIA 核心/显存），
+   有条就压在顶栏下面。点「×」只收到「比现在再高 2°C 才提醒」，
+   降回 70 以下后自动复位；换页不打断。 */
+let _alarmTimer = 0, _alarmMute = null;
+
+function alarmPageName(id) {
+  const hit = NAV.find(n => n.id === id);
+  return hit ? hit.name : "概览";
+}
+
+async function alarmTick() {
+  const box = $("#alarmStrip");
+  if (!box) return;
+  let d;
+  try { d = await api("/api/alarm"); } catch (e) { return; }
+  const max = d && d.max;
+  const items = (d && d.items) || [];
+  if (!max || d.level === "ok") {
+    _alarmMute = null;
+    box.hidden = true; box.innerHTML = "";
+    return;
+  }
+  if (_alarmMute !== null && max.value <= _alarmMute) {
+    box.hidden = true;
+    return;
+  }
+  const bad = d.level === "bad";
+  const more = items.slice(1, 3).map(x => `${esc(x.label)} ${x.value}°C`).join("，");
+  box.className = "alarm-strip " + (bad ? "bad" : "warn");
+  box.hidden = false;
+  box.innerHTML = `
+    <span class="as-ic">!</span>
+    <span class="as-txt"><b>${bad ? "高温告警" : "温度偏高"}</b>
+      ${esc(max.label)} <b class="as-v">${Number(max.value).toFixed(1)}°C</b>
+      <span class="as-th">${bad ? "已超过 " + d.bad + "°C 安全线"
+        : "高于 " + d.warn + "°C 警戒线"}${more ? "；还有 " + more : ""}</span></span>
+    <a class="as-go" href="#${esc(max.page || "overview")}">看${
+      esc(alarmPageName(max.page))}</a>
+    <button class="as-x" id="alarmMute" title="本次先收起，温度再升高会重新提示">×</button>`;
+  const mute = $("#alarmMute");
+  if (mute) mute.onclick = () => { _alarmMute = max.value + 2; box.hidden = true; };
+}
+
+function startAlarmWatch() {
+  alarmTick();
+  if (!_alarmTimer) _alarmTimer = setInterval(() => {
+    if (!document.hidden) alarmTick();
+  }, 5000);
+}
+
 // 主题切换：色点按钮 + localStorage 记住选择
 function initTheme() {
   const box = $("#themePick");
@@ -3816,6 +3933,7 @@ function boot() {
   initTheme();
   renderNav();
   refreshTop();
+  startAlarmWatch();
   render();
 
   // 页面可见时的心跳，用于服务端判断窗口是否已关闭

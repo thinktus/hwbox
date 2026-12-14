@@ -33,7 +33,7 @@ from . import report_html as RH
 from . import tools as TL
 from . import util as U
 
-VERSION = "0.1.3"
+VERSION = "0.1.4"
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 
 # 固定端口：27182 = e 的前几位（2.718281828…），好记，且不在任何常见
@@ -600,6 +600,69 @@ def api_sensors():
     }
 
 
+# 温度告警阈值：和前端 tempKind 一套口径（<70 正常、70–84 偏高、≥85 过高）
+ALARM_WARN = 70.0
+ALARM_BAD = 85.0
+
+
+def _temp_page(chip):
+    """hwmon 芯片名 → 该去哪个页面看。认不出就回概览。"""
+    c = (chip or "").lower()
+    if any(k in c for k in ("coretemp", "k10temp", "zenpower", "cpu")):
+        return "cpu"
+    if any(k in c for k in ("nvme", "drivetemp")):
+        return "storage"
+    if any(k in c for k in ("amdgpu", "nouveau", "radeon", "i915", " xe")):
+        return "gpu"
+    if any(k in c for k in ("spd", "jc42", "dimm", "memory")):
+        return "memory"
+    if any(k in c for k in ("r8169", "igb", "e1000", "iwlwifi", "mt7921",
+                            "ath", "ena", "bnx2", "net")):
+        return "net"
+    return "overview"
+
+
+def api_alarm():
+    """全机温度告警：hwmon 全部测温点 + NVIDIA 核心 / 显存。
+
+    只报 ≥70°C 的点，按温度从高到低给前 6 个；level=bad 表示有 ≥85°C 的。
+    消费级内存 / 显卡没有传感器就自然不参与，不显示假数据。
+    """
+    items, seen = [], set()
+
+    def add(label, value, source, page):
+        try:
+            v = float(value)
+        except (TypeError, ValueError):
+            return
+        if v < ALARM_WARN:
+            return
+        key = (page, round(v))          # 同一传感器可能被 hwmon / 专有接口各报一次
+        if key in seen:
+            return
+        seen.add(key)
+        items.append({"label": label, "value": round(v, 1), "source": source,
+                      "page": page, "kind": "bad" if v >= ALARM_BAD else "warn"})
+
+    for it in COL.hwmon_list():
+        if it.get("kind") != "temp":
+            continue
+        add("%s · %s" % (it.get("chip") or "hwmon", it.get("label") or "temp"),
+            it.get("value"), "hwmon", _temp_page(it.get("chip")))
+    for g in COL.gpu_nvidia():
+        add(g.get("name") or "NVIDIA GPU", g.get("temp"), "nvidia-smi", "gpu")
+    for v in COL.gpu_vram_temp():
+        add("%s 显存" % (v.get("name") or "GPU"), v.get("value"),
+            v.get("source") or "hwmon", "gpu")
+
+    items.sort(key=lambda x: x["value"], reverse=True)
+    level = "ok"
+    if items:
+        level = "bad" if any(i["kind"] == "bad" for i in items) else "warn"
+    return {"level": level, "max": items[0] if items else None,
+            "items": items[:6], "warn": ALARM_WARN, "bad": ALARM_BAD}
+
+
 def api_gpu():
     cards = COL.gpu_list()
     nv = COL.gpu_nvidia()
@@ -610,6 +673,7 @@ def api_gpu():
         "has_nvidia": U.have("nvidia-smi"),
         "count": len(cards) or len(nv),
         "temps": COL.gpu_temp_each(),
+        "vram_temp": COL.gpu_vram_temp(),
     }
 
 
@@ -1362,6 +1426,8 @@ class Handler(BaseHTTPRequestHandler):
                                             fresh=q.get("fresh") == "1"))
             if path == "/api/sensors":
                 return self._json(api_sensors())
+            if path == "/api/alarm":
+                return self._json(api_alarm())
             if path == "/api/gpu":
                 return self._json(api_gpu())
             if path == "/api/net":

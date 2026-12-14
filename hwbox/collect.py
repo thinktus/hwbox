@@ -747,6 +747,30 @@ def _parse_nvidia_smi(out):
     return res
 
 
+def _nvidia_mem_temp():
+    """显存温度（NVIDIA）：只有数据中心卡 / 新驱动才暴露 temperature.memory。
+
+    消费级卡和老驱动这列要么命令直接报错，要么给 [N/A] / [Not Supported]，
+    都按「没有传感器」处理，不编造数值。
+    """
+    if not U.have("nvidia-smi"):
+        return {}
+    ok, out = run_ok(["nvidia-smi", "--query-gpu=index,temperature.memory",
+                      "--format=csv,noheader,nounits"], timeout=6)
+    if not ok:
+        return {}
+    res = {}
+    for line in out.splitlines():
+        p = [x.strip() for x in line.split(",")]
+        if len(p) < 2 or p[1] in ("", "N/A", "[N/A]", "[Not Supported]"):
+            continue
+        try:
+            res[p[0]] = float(p[1])
+        except ValueError:
+            continue
+    return res
+
+
 def gpu_nvidia():
     """所有 NVIDIA GPU 的实时状态；没有 nvidia-smi 返回 []。"""
     if not U.have("nvidia-smi"):
@@ -759,7 +783,12 @@ def gpu_nvidia():
         ok, out = run_ok(["nvidia-smi", "--query-gpu=" + q,
                           "--format=csv,noheader,nounits"], timeout=6)
         if ok:
-            return _parse_nvidia_smi(out)
+            gpus = _parse_nvidia_smi(out)
+            mt = _nvidia_mem_temp()
+            for g in gpus:
+                if g.get("index") in mt:
+                    g["mem_temp"] = mt[g["index"]]
+            return gpus
     return []
 
 
@@ -772,6 +801,48 @@ def gpu_driver():
 # ============================================================
 #  传感器
 # ============================================================
+def gpu_vram_temp():
+    """显存温度：[{pci, name, value, source}]。
+
+    NVIDIA 走 nvidia-smi 的 temperature.memory（数据中心卡、GDDR6X 等才有）；
+    AMD / Intel 读 DRM hwmon 里标签是 mem / vram / gddr 的那一路（amdgpu 的
+    显存温度一般是 temp3）。没有传感器的卡不出现，界面显示「无传感器」。
+    """
+    out, covered = [], set()
+    for nv in gpu_nvidia():
+        v = nv.get("mem_temp")
+        if v is None:
+            continue
+        pci = _short_pci(nv.get("pci"))
+        out.append({"pci": pci, "name": nv.get("name") or "NVIDIA GPU",
+                    "value": float(v), "source": "nvidia-smi"})
+        if pci:
+            covered.add(pci)
+    if IS_LINUX:
+        for card in read_glob("/sys/class/drm", r"^card\d+$"):
+            dev = os.path.join(card, "device")
+            pci = _short_pci(os.path.basename(os.path.realpath(dev)))
+            if pci and pci in covered:
+                continue
+            done = False
+            for chip in read_glob(os.path.join(dev, "hwmon"), r"^hwmon\d+$"):
+                for f in read_glob(chip, r"^temp\d+_input$"):
+                    base = os.path.basename(f)[:-6]
+                    label = (read_line(os.path.join(chip, base + "_label")) or "").lower()
+                    if label not in ("mem", "vram", "gddr", "gpu mem", "memory"):
+                        continue
+                    val = read_int(f)
+                    if val is None or not (0 <= val / 1000.0 < 125):
+                        continue
+                    out.append({"pci": pci, "name": os.path.basename(card),
+                                "value": val / 1000.0, "source": "drm hwmon"})
+                    done = True
+                    break
+                if done:
+                    break
+    return out
+
+
 def hwmon_list():
     """[{chip, label, value, unit, kind}]，已按类型 / 芯片 / 标签自然排序。"""
     out = []
