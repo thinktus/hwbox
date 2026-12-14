@@ -71,9 +71,9 @@ PREFIX=~/.local ./install.sh     # 装到用户目录，不要 sudo
 - **模型测试**（独立一页，排在「屏幕测试」和「综合测试」之间）：
   ①*推理算力* —— 纯 Python 手写的小神经网络前向，不依赖 numpy / torch，任何装了 python3 的机器都能跑，
   测单核与多核样本吞吐、单样本延迟，折算 GFLOPS，并按同一套 1000 分口径评级；
-  ②*本地大模型* —— 探测 vLLM / llama.cpp / Ollama / Python 推理库：vLLM 可复用已在跑的服务，
+  ②*本地大模型* —— 探测 vLLM / llama.cpp / Python 推理库：vLLM 可复用已在跑的服务，
   也可临时起一个 `vllm serve`（测完自动关）打 OpenAI 接口算 token/s；llama.cpp 用 `llama-bench` 测 tg128；
-  Ollama 打本地接口；模型框能从候选里点选、也可手填路径，没装的给安装命令；
+  模型框能从候选里点选、也可手填路径，没装的给安装命令；
   ③*模型下载* —— 模型不随 hwbox 分发，清单里每个模型都直连 **hf-mirror.com**（国内镜像），
   给网页链接和现成的 `HF_ENDPOINT=... hf download` 命令，自己下；下到 `~/models` 后运行时自动认出来；
   页面底部用一张表讲清每个数字的口径和它不能说明什么

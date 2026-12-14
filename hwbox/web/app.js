@@ -2863,13 +2863,13 @@ async function pageScreen(main) {
 /* ============================================================
    页面：模型测试（独立一页，排在「屏幕测试」与「综合测试」之间）
    - 推理算力：零依赖纯 Python MLP 前向，单核/多核吞吐 → 1000 分口径
-   - 本地大模型：ollama / llama.cpp / Python 库探测，能测的给 token/s
+   - 本地大模型：vLLM / llama.cpp / Python 库探测，能测的给 token/s
    后端 /api/modelbench 一次给全 info + 探测结果；运行走 /api/job/modelbench
    与 /api/job/llm，与其它长任务共用 job 轮询。
    ============================================================ */
 
 /* 运行时的行：状态 + 模型选择（候选可点选、也可手填）+ 一键测 token/s。
-   vLLM / llama.cpp / Ollama 支持测速；Python 推理库只报状态。 */
+   vLLM / llama.cpp 支持测速；Python 推理库只报状态。 */
 function llmRuntimeRows(rts) {
   if (!rts || !rts.length) return `<div class="empty">没有探测到运行时</div>`;
   return rts.map(r => {
@@ -3115,7 +3115,7 @@ async function pageModelTest(main) {
     <div class="page-head">
       <div><h1 class="page-title">模型测试</h1>
         <p class="page-desc">这台机器跑 AI 推理有多快。上半段是内置算力基准，不依赖任何第三方库，
-          装了 python3 就能跑；下半段认本机的 vLLM / llama.cpp / Ollama，模型就绪就能实测 token/s。
+          装了 python3 就能跑；下半段认本机的 vLLM / llama.cpp，模型就绪就能实测 token/s。
           模型不随 hwbox 分发，按下方 hf-mirror 清单自己下。</p></div>
       <div class="actions"><button class="btn" id="btnModelRescan">重新探测</button></div>
     </div>
@@ -3127,7 +3127,7 @@ async function pageModelTest(main) {
     </section>
 
     <section class="sec">
-      ${secHead(2, "本地大模型", "vLLM / llama.cpp / Ollama / Python 推理库 · 装了且模型就绪才能测",
+      ${secHead(2, "本地大模型", "vLLM / llama.cpp / Python 推理库 · 装了且模型就绪才能测",
                 `<span class="ro-tag" id="modelRtTag">探测中</span>`)}
       <div id="modelRtHost">${loading("探测运行环境…")}</div>
     </section>
@@ -3150,10 +3150,9 @@ async function pageModelTest(main) {
         ["折算算力", "多核吞吐 × 单样本乘加 × 2。纯 Python 的解释器开销占大头，"
                     + "数值远低于硬件理论峰值，只适合同一台机器前后对比、或同架构横向比"],
         ["运行时怎么选", "vLLM：GPU 上起 OpenAI 兼容服务，吞吐最高，适合服务化 / 批量；"
-                       + "llama.cpp：GGUF 单文件，CPU 或消费级显卡都能跑，最省事；"
-                       + "Ollama：一条命令拉模型，上手最快"],
+                       + "llama.cpp：GGUF 单文件，CPU 或消费级显卡都能跑，最省事"],
         ["token/s", "llama.cpp 用 llama-bench 测 tg128；vLLM 复用已运行的服务，"
-                   + "或临时起一个 vllm serve（测完自动关）；Ollama 打本地接口。"
+                   + "或临时起一个 vllm serve（测完自动关）。"
                    + "和模型大小、量化方式、上下文长度强相关，换模型 / 换量化就不可比"],
         ["不能说明什么", "内置基准只测 CPU 前向，不是 GPU 算力测试；GPU 真实吞吐看上面 "
                         + "vLLM / llama.cpp 的 token/s"],

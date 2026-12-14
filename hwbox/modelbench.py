@@ -12,7 +12,7 @@
    但它测的是「这台机器算推理有多快」的相对量，横向对比同一负载仍然有意义。
 
 2. **本地大模型运行时探测 + 测速**
-   看这台机器有没有 ollama / llama.cpp / Python 推理库，有就给一条能
+   看这台机器有没有 vLLM / llama.cpp / Python 推理库，有就给一条能
    真跑的 token/s 测速，没有就列出安装方式。真跑大模型要模型文件、要
    显存/内存、耗时不可控，所以只在「装了运行时 + 有可用模型」时才提供
    一键测速，其余情况只做探测和指路。
@@ -207,11 +207,10 @@ def info():
 #  二、本地大模型运行时探测 + 测速
 # ============================================================
 # 每个运行时的探测方式、版本命令、测速方式、装法。真测 token/s 的只用
-# 有稳定命令行 / 本地 HTTP 接口的那几家（ollama / llama.cpp / vLLM）；
+# 有稳定命令行 / 本地 HTTP 接口的那两家（vLLM / llama.cpp）；
 # 其余只报「装了没 + 怎么用」。
 #
 # 模型一律不集成、不代下载：只给 hf-mirror.com 的链接与下载命令，用户自己下。
-_OLLAMA_API = "http://127.0.0.1:11434"
 _VLLM_API = os.environ.get("HWBOX_VLLM_API", "http://127.0.0.1:8000").rstrip("/")
 HF_MIRROR = "https://hf-mirror.com"
 
@@ -324,21 +323,6 @@ def _vllm_gen(base, model_id, prompt, max_tokens, timeout=300):
     el = time.perf_counter() - t0
     n = int(((d.get("usage") or {}).get("completion_tokens") or 0))
     return n, el
-
-
-def _ollama_models():
-    """列 ollama 已下载模型（走本地 HTTP，超时短，没服务就空）。"""
-    try:
-        with urllib.request.urlopen(_OLLAMA_API + "/api/tags", timeout=2) as r:
-            d = json.loads(r.read().decode("utf-8", "replace"))
-        out = []
-        for m in d.get("models", []) or []:
-            name = m.get("name") or m.get("model") or ""
-            if name:
-                out.append({"name": name, "size": m.get("size")})
-        return out
-    except Exception:
-        return []
 
 
 def _is_later_split(fname):
@@ -590,28 +574,6 @@ def detect_llm():
                 "（NVIDIA 编译加 -DGGML_CUDA=ON，纯 CPU 去掉该参数）",
     })
 
-    # ---- ollama ----
-    p = shutil.which("ollama")
-    models = _ollama_models() if p else []
-    ver = ""
-    if p:
-        _, out, err = _run([p, "--version"], timeout=6)
-        ver = (out or err).strip().splitlines()[0] if (out or err).strip() else ""
-    runtimes.append({
-        "id": "ollama", "name": "Ollama", "installed": bool(p), "path": p or "",
-        "version": ver,
-        "models": models,
-        "speed_ready": bool(p and models),
-        "can_speed": True,
-        "need": "模型" if (p and not models) else "",
-        "howto": ("装好后 `ollama pull llama3.2:3b` 拉个模型，再回这里测速"
-                  if not models else "点「测 token/s」用已下载模型实测"),
-        "install": "curl -fsSL https://ollama.com/install.sh | sh",
-        "run_cmd": "ollama run llama3.2:3b",
-        "model_hint": "ollama 模型名，如 llama3.2:3b",
-        "note": "一站式本地大模型运行时，自带 OpenAI 兼容接口",
-    })
-
     # ---- Python 推理库 ----
     pylibs = []
     try:
@@ -851,39 +813,7 @@ def _vllm_speed(model=None, cancel=None, on_progress=None):
 
 
 def llm_speed(runtime, model=None, cancel=None, on_progress=None):
-    """实测 token/s：ollama（本地 HTTP）/ llama.cpp（llama-bench）/ vLLM（OpenAI 接口）。"""
-    if runtime == "ollama":
-        models = _ollama_models()
-        if not models:
-            return {"error": "ollama 没在运行或没有已下载模型——先 `ollama serve` 并 pull 一个模型"}
-        name = model or models[0]["name"]
-        if on_progress:
-            on_progress("向 %s 发一个固定提示，统计输出 token 速率…" % name)
-        body = json.dumps({
-            "model": name,
-            "prompt": _PROMPT,
-            "stream": False,
-            "options": {"num_predict": 200},
-        }).encode("utf-8")
-        try:
-            req = urllib.request.Request(_OLLAMA_API + "/api/generate", data=body,
-                                         headers={"Content-Type": "application/json"})
-            t0 = time.perf_counter()
-            with urllib.request.urlopen(req, timeout=180) as r:
-                d = json.loads(r.read().decode("utf-8", "replace"))
-            el = time.perf_counter() - t0
-        except Exception as e:
-            return {"error": "调用 ollama 失败：%s" % str(e)[:120]}
-        ec = d.get("eval_count") or 0
-        ed = (d.get("eval_duration") or 0) / 1e9  # ns → s
-        tps = (ec / ed) if ed > 0 else (ec / el if el > 0 else 0)
-        return {
-            "runtime": "ollama", "model": name, "tokens": ec,
-            "tokens_per_s": round(tps, 2),
-            "gen_s": round(ed or el, 2),
-            "prompt_eval_count": d.get("prompt_eval_count"),
-        }
-
+    """实测 token/s：llama.cpp（llama-bench）/ vLLM（OpenAI 接口）。"""
     if runtime == "llama.cpp":
         return _llama_speed(model, cancel=cancel, on_progress=on_progress)
 

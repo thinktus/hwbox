@@ -1165,7 +1165,7 @@ def job_modelbench(seconds=1.0):
 
 
 def job_llm_speed(runtime, model=None):
-    """实测本地大模型 token/s；runtime 是 ollama / llama.cpp / vllm。"""
+    """实测本地大模型 token/s；runtime 是 llama.cpp / vllm。"""
     def fn(job):
         job.set(0.05, "准备测速 %s…" % runtime)
         res = MB.llm_speed(runtime, model=model, cancel=job.cancelled,
