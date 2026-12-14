@@ -695,12 +695,15 @@ def api_tools():
 #  模型测试：内置推理算力基准 + 本地大模型运行时
 # ============================================================
 def api_modelbench():
-    """给前端一次拿全：内置基准口径 + LLM 运行时探测结果。"""
+    """给前端一次拿全：内置基准口径 + LLM 运行时探测结果 + hf-mirror 模型下载清单。"""
     return {
         "info": MB.info(),
         "parts": [{"key": "single", "name": "单核推理"},
                   {"key": "multi", "name": "多核推理"}],
         "runtimes": MB.detect_llm(),
+        "downloads": MB.downloads(),
+        "hf_cli": MB.HF_CLI,
+        "hf_mirror": MB.HF_MIRROR,
     }
 
 
@@ -1162,7 +1165,7 @@ def job_modelbench(seconds=1.0):
 
 
 def job_llm_speed(runtime, model=None):
-    """实测本地大模型 token/s；runtime 是 ollama / llama.cpp。"""
+    """实测本地大模型 token/s；runtime 是 ollama / llama.cpp / vllm。"""
     def fn(job):
         job.set(0.05, "准备测速 %s…" % runtime)
         res = MB.llm_speed(runtime, model=model, cancel=job.cancelled,

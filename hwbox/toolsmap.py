@@ -143,9 +143,9 @@ GROUPS = [
 OUT_OF_SCOPE = [
     ("显示器 / 屏幕", "Web 版自带屏幕测试页",
      "纯色找坏点、坏点网格、漏光、11 级灰阶、RGB 色带、文本清晰度，六种模式，不用外部工具"),
-    ("AI 推理 / 大模型", "Web 版自带模型测试页（内置算力基准 + 运行时探测）",
+    ("AI 推理 / 大模型", "Web 版自带模型测试页（内置算力基准 + vLLM / llama.cpp / Ollama 探测与 token/s 实测）",
      "内置基准测的是 CPU 上的前向吞吐，不代表 GPU 算力或某个框架的真实性能；"
-     "要真实推理速度就用 ollama / llama-bench 实测 token/s，hwbox 不代下载模型"),
+     "真实推理速度用 vLLM / llama-bench 实测 token/s，模型按 hf-mirror.com 清单自己下，hwbox 不代下载模型"),
     ("主板 / BIOS 固件", "只读型号、版本、日期",
      "刷写走厂商工具（fwupd / afuflash / 各家的 .bin），hwbox 不做写固件这类不可逆操作"),
     ("USB / 外设", "未覆盖", "lsusb、usb-devices；需要抓包用 usbmon + Wireshark"),

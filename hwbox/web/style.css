@@ -1190,3 +1190,41 @@ pre.report {
   background: color-mix(in srgb, var(--ok) 10%, var(--sunken));
   border: 1px solid color-mix(in srgb, var(--ok) 30%, var(--line-soft));
 }
+.llm-how { font-size: 11px; color: var(--fg-mute); margin-top: 3px; line-height: 1.55; }
+.llm-need { font-size: 11px; color: var(--warn); margin-top: 3px; }
+.llm-need b { font-weight: 500; }
+
+/* 模型选择：可点选候选，也可手填路径 */
+.llm-pick { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 7px; }
+.llm-model { width: min(420px, 100%); font-family: var(--mono); font-size: 11px; padding: 5px 8px; }
+.llm-pick-hint { font-size: 10.5px; }
+
+/* ============================================================
+   模型下载（hf-mirror 清单）
+   ============================================================ */
+.dl-prep {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding: 8px 10px; border-radius: 8px; margin-bottom: 12px;
+  background: var(--sunken); border: 1px solid var(--line-soft);
+}
+.dl-prep code { font-size: 11.5px; color: var(--cyan); }
+.dl-tip { font-size: 10.5px; }
+.dl-grp-t {
+  font-size: 12px; font-weight: 600; margin: 12px 0 7px;
+  display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap;
+}
+.dl-grp-t .dim { font-weight: 400; font-size: 10.5px; }
+.dl-row {
+  display: flex; align-items: flex-start; gap: 12px;
+  padding: 9px 11px; border: 1px solid var(--line-soft);
+  border-radius: 9px; background: var(--sunken); margin-bottom: 7px;
+}
+.dl-main { min-width: 0; flex: 1; }
+.dl-t { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.dl-t b { font-size: 13px; }
+.dl-cmd {
+  margin-top: 6px; font-size: 11px; line-height: 1.5; color: var(--fg-dim);
+  word-break: break-all; user-select: all;
+}
+.dl-acts { flex: 0 0 auto; display: flex; flex-direction: column; gap: 5px; align-items: stretch; }
+.dl-acts .btn { text-align: center; text-decoration: none; }

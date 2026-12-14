@@ -2868,7 +2868,8 @@ async function pageScreen(main) {
    与 /api/job/llm，与其它长任务共用 job 轮询。
    ============================================================ */
 
-/* 已装运行时的摘要：装了哪几个、能不能测速 */
+/* 运行时的行：状态 + 模型选择（候选可点选、也可手填）+ 一键测 token/s。
+   vLLM / llama.cpp / Ollama 支持测速；Python 推理库只报状态。 */
 function llmRuntimeRows(rts) {
   if (!rts || !rts.length) return `<div class="empty">没有探测到运行时</div>`;
   return rts.map(r => {
@@ -2877,20 +2878,34 @@ function llmRuntimeRows(rts) {
       ? (r.speed_ready ? tag("可测速", "ok") : tag("已装", "blue"))
       : tag("未安装", "mute");
     const models = (r.models || []);
-    const modelLine = models.length
-      ? `<div class="dim" style="font-size:11px;margin-top:4px">
-          模型 ${models.length} 个：${models.slice(0, 3).map(m => esc(m.name)).join("、")}${
-            models.length > 3 ? " …" : ""}</div>`
-      : (r.installed && r.need ? `<div class="dim" style="font-size:11px;margin-top:4px">还缺：${esc(r.need)}</div>` : "");
+    const canSpeed = !!(r.installed && r.can_speed);
+    const opts = models.map(m => {
+      const v = m.path || m.name;
+      return `<option value="${esc(v)}">${esc(m.name)}${
+        m.size ? " · " + fmtBytes(m.size) : ""}</option>`;
+    }).join("");
+    const first = models.length ? (models[0].path || models[0].name) : "";
+    const pick = canSpeed ? `
+      <div class="llm-pick">
+        <input class="inp llm-model" id="llmModel-${esc(r.id)}" list="llmList-${esc(r.id)}"
+          value="${esc(first)}" placeholder="${esc(r.model_hint || "模型路径 / 名称")}"
+          spellcheck="false" autocomplete="off">
+        <datalist id="llmList-${esc(r.id)}">${opts}</datalist>
+        <span class="dim llm-pick-hint">${models.length
+          ? "候选 " + models.length + " 个 · 点输入框可换，也可手填路径"
+          : "没找到模型 · 手填路径，或按下面清单下载"}</span>
+      </div>` : "";
+    const needLine = (r.installed && r.need)
+      ? `<div class="llm-need">还缺：<b>${esc(r.need)}</b></div>` : "";
     const btns = [];
-    if (r.speed_ready) {
+    if (canSpeed) {
       btns.push(`<button class="btn xs primary" data-llm-speed="${esc(r.id)}"
-        title="用已下载模型实测 token/s">测 token/s</button>`);
+        title="实测生成速度（token/s）">测 token/s</button>`);
     }
-    const cmd = r.installed ? (r.howto || "") : (r.install || "");
+    const cmd = r.installed ? (r.run_cmd || r.install || "") : (r.install || "");
     if (cmd) {
       btns.push(`<button class="btn xs ghost" data-copy="${esc(cmd)}"
-        title="${r.installed ? "复制测速/使用命令" : "复制安装命令"}">${
+        title="${r.installed ? "复制运行命令" : "复制安装命令"}">${
           r.installed ? "复制命令" : "复制安装"}</button>`);
     }
     return `<div class="llm-row" id="llm-${esc(r.id)}">
@@ -2898,9 +2913,10 @@ function llmRuntimeRows(rts) {
       <div class="llm-main">
         <div class="llm-t"><b>${esc(r.name)}</b>${stateTag}
           ${r.version ? `<span class="dim mono" style="font-size:10.5px">${esc(r.version)}</span>` : ""}</div>
-        <div class="dim" style="font-size:11.5px">${esc(r.note || "")}${
-          r.installed ? " · " + esc(r.howto || "") : ""}</div>
-        ${modelLine}
+        <div class="dim" style="font-size:11.5px">${esc(r.note || "")}</div>
+        ${r.howto ? `<div class="llm-how">${esc(r.howto)}</div>` : ""}
+        ${needLine}
+        ${pick}
         <div class="llm-res" id="llmres-${esc(r.id)}"></div>
       </div>
       <div class="llm-acts">${btns.join("")}</div>
@@ -2989,24 +3005,30 @@ async function runModelBench(btn) {
 async function runLlmSpeed(id, btn) {
   const res = $("#llmres-" + id);
   if (!res) return;
+  const inp = $("#llmModel-" + id);
+  const model = inp ? (inp.value || "").trim() : "";
   btn.disabled = true; const old = btn.textContent; btn.textContent = "测速中…";
   res.innerHTML = `<div class="row" style="gap:6px;margin-top:4px"><span class="spin"></span>
-    <span class="dim" style="font-size:11px">加载模型并生成 200 token，可能要几十秒…</span></div>`;
+    <span class="dim" style="font-size:11px" id="llmStep-${esc(id)}">准备中…</span></div>`;
   try {
     const r = await api("/api/job/llm", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ runtime: id }),
+      body: JSON.stringify({ runtime: id, model: model || null }),
     });
-    const snap = await pollJob(r.job.id, null, 1000);
+    const snap = await pollJob(r.job.id, s => {
+      const step = $("#llmStep-" + id);
+      if (step && s.message) step.textContent = s.message;
+    }, 1000);
     if (snap.state !== "done") {
       res.innerHTML = `<div class="dim" style="font-size:11px;color:var(--bad);margin-top:4px">
         失败：${esc(snap.error || "已取消")}</div>`;
     } else {
       const d = snap.result || {};
-      res.innerHTML = `<div class="llm-speed" style="margin-top:6px">
+      res.innerHTML = `<div class="llm-speed" style="margin-top:6px;flex-wrap:wrap">
         <b style="color:var(--ok);font-size:16px">${esc(String(d.tokens_per_s))}</b>
         <span class="dim" style="font-size:11px">token/s · ${esc(d.model || "")}${
-          d.tokens ? " · 生成 " + d.tokens + " token" : ""}</span></div>`;
+          d.tokens ? " · 生成 " + d.tokens + " token" : ""}${
+          d.mode ? " · " + esc(d.mode) : ""}</span></div>`;
       toast(esc(d.model || id) + "：" + d.tokens_per_s + " token/s");
     }
   } catch (e) {
@@ -3045,12 +3067,56 @@ function modelRtCard(d) {
     { cls: "model-card" });
 }
 
+/* 推荐模型的一行：名字 / 档位 / 体积 / 说明 / 现成下载命令 + 外链与复制 */
+function downloadRows(list) {
+  if (!list || !list.length) return `<div class="empty">暂无推荐</div>`;
+  return list.map(m => `
+    <div class="dl-row">
+      <div class="dl-main">
+        <div class="dl-t"><b>${esc(m.name)}</b>
+          <span class="tag blue">${esc(m.runtime)}</span>
+          ${m.tier ? `<span class="tag">${esc(m.tier)}</span>` : ""}
+          <span class="dim" style="font-size:11px">${esc(m.size || "")}</span></div>
+        <div class="dim" style="font-size:11.5px">${esc(m.note || "")}</div>
+        <div class="mono dl-cmd" title="点右边「复制命令」直接粘贴到终端">${esc(m.cmd || "")}</div>
+      </div>
+      <div class="dl-acts">
+        <a class="btn xs" href="${esc(m.url)}" target="_blank" rel="noopener"
+           title="在 hf-mirror 打开这个仓库">hf-mirror ↗</a>
+        <button class="btn xs ghost" data-copy="${esc(m.cmd || "")}">复制命令</button>
+      </div>
+    </div>`).join("");
+}
+
+function modelDlCard(d) {
+  const list = (d && d.downloads) || [];
+  const gguf = list.filter(m => m.runtime === "llama.cpp");
+  const full = list.filter(m => m.runtime === "vLLM");
+  const hf = (d && d.hf_cli) || 'pip install -U "huggingface_hub[cli]"';
+  return card("", `
+    <div class="dl-prep">
+      <span class="dim">下载工具只需装一次：</span>
+      <code class="mono">${esc(hf)}</code>
+      <button class="btn xs ghost" data-copy="${esc(hf)}">复制</button>
+      <span class="dim dl-tip">旧版 huggingface_hub 命令名是 <code>huggingface-cli</code>；
+        也可点「hf-mirror ↗」进网页手动下</span>
+    </div>
+    <div class="dl-grp-t">给 llama.cpp · GGUF 量化单文件
+      <span class="dim">下到 ~/models 后，上面 llama.cpp 行会自动认出来</span></div>
+    ${downloadRows(gguf)}
+    <div class="dl-grp-t">给 vLLM · safetensors 全精度
+      <span class="dim">下到 ~/models/&lt;名字&gt; 后，把路径填进上面 vLLM 的模型框</span></div>
+    ${downloadRows(full)}`,
+    { cls: "model-card" });
+}
+
 async function pageModelTest(main) {
   main.innerHTML = `
     <div class="page-head">
       <div><h1 class="page-title">模型测试</h1>
         <p class="page-desc">这台机器跑 AI 推理有多快。上半段是内置算力基准，不依赖任何第三方库，
-          装了 python3 就能跑；下半段认本机已有的大模型运行时，模型就绪就能实测 token/s。</p></div>
+          装了 python3 就能跑；下半段认本机的 vLLM / llama.cpp / Ollama，模型就绪就能实测 token/s。
+          模型不随 hwbox 分发，按下方 hf-mirror 清单自己下。</p></div>
       <div class="actions"><button class="btn" id="btnModelRescan">重新探测</button></div>
     </div>
 
@@ -3061,13 +3127,19 @@ async function pageModelTest(main) {
     </section>
 
     <section class="sec">
-      ${secHead(2, "本地大模型", "ollama / llama.cpp / Python 推理库 · 装了且模型就绪才能测",
+      ${secHead(2, "本地大模型", "vLLM / llama.cpp / Ollama / Python 推理库 · 装了且模型就绪才能测",
                 `<span class="ro-tag" id="modelRtTag">探测中</span>`)}
       <div id="modelRtHost">${loading("探测运行环境…")}</div>
     </section>
 
     <section class="sec">
-      ${secHead(3, "这些数字怎么读", "口径、单位，以及它不能说明什么")}
+      ${secHead(3, "模型下载", "hwbox 不代下载模型 · 链接与命令都走 hf-mirror.com（国内直连）",
+                `<span class="ro-tag">hf-mirror</span>`)}
+      <div id="modelDlHost">${loading("读取推荐模型清单…")}</div>
+    </section>
+
+    <section class="sec">
+      ${secHead(4, "这些数字怎么读", "口径、单位，以及它不能说明什么")}
       ${card("", kvRows([
         ["总分", '单核 40% + 多核 60%，按参考机归一化到 1000 分；参考机为 '
                  + '<b id="mbRefSingle">480</b> 样本/秒（单核）、<b id="mbRefMulti">4500</b> 样本/秒（多核），'
@@ -3077,10 +3149,14 @@ async function pageModelTest(main) {
         ["单样本延迟", "单核吞吐的倒数，代表单次前向要多久；CPU 降频、后台抢核都会让它变差"],
         ["折算算力", "多核吞吐 × 单样本乘加 × 2。纯 Python 的解释器开销占大头，"
                     + "数值远低于硬件理论峰值，只适合同一台机器前后对比、或同架构横向比"],
-        ["不能说明什么", "这不是 GPU 算力测试，也不等于某个框架（PyTorch / llama.cpp）的真实吞吐。"
-                        + "要看真实推理速度，看下半段的 token/s"],
-        ["token/s", "大模型逐 token 生成的速度，和模型大小、量化方式、上下文长度强相关；"
-                   + "换模型、换量化就不可比，只做「这台机器能不能实时出字」的判断"],
+        ["运行时怎么选", "vLLM：GPU 上起 OpenAI 兼容服务，吞吐最高，适合服务化 / 批量；"
+                       + "llama.cpp：GGUF 单文件，CPU 或消费级显卡都能跑，最省事；"
+                       + "Ollama：一条命令拉模型，上手最快"],
+        ["token/s", "llama.cpp 用 llama-bench 测 tg128；vLLM 复用已运行的服务，"
+                   + "或临时起一个 vllm serve（测完自动关）；Ollama 打本地接口。"
+                   + "和模型大小、量化方式、上下文长度强相关，换模型 / 换量化就不可比"],
+        ["不能说明什么", "内置基准只测 CPU 前向，不是 GPU 算力测试；GPU 真实吞吐看上面 "
+                        + "vLLM / llama.cpp 的 token/s"],
       ]), { flush: true })}
     </section>
   `;
@@ -3091,6 +3167,7 @@ async function pageModelTest(main) {
     catch (e) {
       $("#modelBenchHost").innerHTML = note("读不到基准信息：" + esc(e.message), "bad");
       $("#modelRtHost").innerHTML = note("探测失败：" + esc(e.message), "bad");
+      $("#modelDlHost").innerHTML = note("读不到模型清单：" + esc(e.message), "bad");
       return;
     }
     const bh = $("#modelBenchHost");
@@ -3109,11 +3186,17 @@ async function pageModelTest(main) {
       bindLlmRows(rh);
       const rts = d.runtimes || [];
       const ready = rts.filter(r => r.speed_ready).length;
+      const inst = rts.filter(r => r.installed).length;
       const rtTag = $("#modelRtTag");
       if (rtTag) {
         rtTag.textContent = ready ? ready + " 个可测速"
-          : (rts.filter(r => r.installed).length ? "已装，缺模型" : "都没装");
+          : (inst ? "已装 " + inst + " 个，还没就绪" : "都没装");
       }
+    }
+    const dh = $("#modelDlHost");
+    if (dh) {
+      dh.innerHTML = modelDlCard(d);
+      bindLlmRows(dh);
     }
   };
 
