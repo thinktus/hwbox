@@ -1,21 +1,26 @@
-"""模型测试：内置零依赖 AI 推理算力基准 + 本地大模型运行时探测。
+"""模型测试：内置零依赖 AI 推理算力基准 / 压力测试 + 本地大模型运行时探测。
 
-分两块，各管一件事：
+分三块：
 
-1. **内置推理算力基准**（开箱即用，不依赖 numpy / torch）
+1. **内置推理算力基准与模型压力测试**（开箱即用，不依赖 numpy / torch）
    用纯 Python 手写一个小多层感知机（MLP）的前向传播当负载，反复跑
-   固定大小的矩阵乘加，测：
-     单核吞吐（样本/秒）、多核吞吐、单样本延迟、折算 GFLOPS
-   同一套参考基准归一化成 1000 分，和「综合跑分」一个口径。为什么不用
-   numpy —— 装了 numpy 的机器跑出来的分不能和没装的比，而且 hwbox 的
-   原则是「有 python3 就能跑」。纯 Python 的绝对值低（受解释器开销限制），
-   但它测的是「这台机器算推理有多快」的相对量，横向对比同一负载仍然有意义。
+   固定大小的矩阵乘加：
+     · 短跑基准：单核吞吐（样本/秒）、多核吞吐、单样本延迟、折算 GFLOPS，
+       同一套参考基准归一化成 1000 分，和「综合跑分」一个口径
+     · 长跑压测：所有核心持续满载推理若干秒，逐秒采样吞吐、温度与占用，
+       看长时间满载下会不会因散热/供电而降频、吞吐掉多少
+   为什么不用 numpy —— 装了 numpy 的机器跑出来的分不能和没装的比，而且
+   hwbox 的原则是「有 python3 就能跑」。纯 Python 的绝对值低（受解释器
+   开销限制），但它测的是「这台机器算推理有多快」的相对量，横向对比同一
+   负载仍然有意义。
 
 2. **本地大模型运行时探测 + 测速**
    看这台机器有没有 vLLM / llama.cpp / Python 推理库，有就给一条能
    真跑的 token/s 测速，没有就列出安装方式。真跑大模型要模型文件、要
    显存/内存、耗时不可控，所以只在「装了运行时 + 有可用模型」时才提供
    一键测速，其余情况只做探测和指路。
+
+3. **推荐模型清单**：全部指向 hf-mirror.com，只给链接与下载命令，不代下载。
 """
 
 import json
@@ -200,6 +205,193 @@ def info():
         "ref_single": REF_SINGLE,
         "ref_multi": REF_MULTI,
         "cores": os.cpu_count() or 1,
+    }
+
+
+def _stress_worker(counter, stop):
+    """压测子进程：持续跑前向，每 16 次把计数合并进共享计数器。"""
+    weights, inp = _ensure_model()
+    n = 0
+    while not stop.is_set():
+        for _ in range(16):
+            if stop.is_set():
+                break
+            _forward(weights, inp)
+            n += 1
+        if n:
+            with counter.get_lock():
+                counter.value += n
+            n = 0
+
+
+def stress(seconds=30, workers=None, cancel=None, on_update=None):
+    """模型压力测试：多进程持续满载推理，逐秒采样吞吐 / 温度 / 占用。
+
+    和 bench_multi 的区别是「持续」：跑满用户给的时长，每秒采一格，
+    看末段吞吐相对前段掉没掉（热降频 / 供电墙 / 后台抢占），而不是只取
+    一个平均吞吐。结果里 samples 是逐秒序列，方便前端画曲线。
+    """
+    from . import collect as COL
+
+    seconds = max(5, min(600, int(seconds or 30)))
+    cores = os.cpu_count() or 1
+    workers = int(workers or min(32, cores))
+    workers = max(1, min(workers, cores))
+    _ensure_model()  # fork 前先建好权重，子进程直接继承，避免每个进程重复构造
+
+    samples = []
+    counter = stop = None
+    procs = []
+    t0 = time.time()
+    cancelled = False
+
+    def emit(live=None, partial=True):
+        res = {
+            "partial": partial, "seconds": seconds, "workers": workers,
+            "samples": samples, "live": live or {},
+        }
+        if partial and on_update:
+            try:
+                on_update(res)
+            except Exception:
+                pass
+        return res
+
+    try:
+        import multiprocessing as mp
+        try:
+            ctx = mp.get_context("fork")
+        except ValueError:
+            ctx = mp.get_context()
+        counter = ctx.Value("Q", 0)
+        stop = ctx.Event()
+        for _ in range(workers):
+            p = ctx.Process(target=_stress_worker, args=(counter, stop))
+            p.daemon = True
+            p.start()
+            procs.append(p)
+    except Exception as e:
+        raise RuntimeError("无法启动模型压力测试进程：%s" % str(e)[:120])
+
+    try:
+        last_t = 0.0
+        last_cnt = 0
+        next_tick = 1.0
+        emit({"elapsed": 0.0, "sps": 0.0, "temp": COL.cpu_temp(),
+              "usage": None, "total": 0})
+        while True:
+            if cancel and cancel():
+                cancelled = True
+                break
+            el = time.time() - t0
+            if el >= seconds:
+                break
+            time.sleep(min(0.2, max(0.02, seconds - el)))
+            el = time.time() - t0
+            if el + 0.02 < next_tick:
+                continue
+            cnt = int(counter.value)
+            dt = max(1e-6, el - last_t)
+            sps = (cnt - last_cnt) / dt
+            temp = COL.cpu_temp()
+            usage = COL.cpu_usage()
+            rec = {
+                "t": round(el, 1),
+                "sps": round(sps, 1),
+                "temp": round(temp, 1) if temp else None,
+                "usage": round(usage, 1) if usage is not None else None,
+            }
+            samples.append(rec)
+            last_t, last_cnt = el, cnt
+            next_tick += 1.0
+            emit({"elapsed": round(el, 1), "sps": rec["sps"],
+                  "temp": rec["temp"], "usage": rec["usage"], "total": cnt})
+    finally:
+        try:
+            if stop is not None:
+                stop.set()
+        except Exception:
+            pass
+        for p in procs:
+            try:
+                p.join(timeout=2)
+                if p.is_alive():
+                    p.terminate()
+            except Exception:
+                pass
+        for p in procs:
+            try:
+                p.join(timeout=1)
+            except Exception:
+                pass
+
+    elapsed = max(0.1, time.time() - t0)
+    total = int(counter.value) if counter is not None else 0
+
+    # 去掉第 1 秒的爬坡样本再算统计，否则进程刚起来那一格会把均值拉低
+    body = samples[1:] if len(samples) >= 3 else list(samples)
+    vals = [s["sps"] for s in body if s["sps"] > 0]
+    if len(vals) < 2:
+        vals = [s["sps"] for s in samples if s["sps"] > 0]
+    sps_avg = sum(vals) / len(vals) if vals else 0.0
+    sps_peak = max(vals) if vals else 0.0
+    sps_min = min(vals) if vals else 0.0
+
+    first_avg = last_avg = None
+    retention = None
+    if len(vals) >= 4:
+        mid = len(vals) // 2
+        first_avg = sum(vals[:mid]) / mid
+        last_avg = sum(vals[mid:]) / (len(vals) - mid)
+        if first_avg > 0:
+            retention = round(last_avg / first_avg * 100.0, 1)
+
+    temps = [s["temp"] for s in samples if s.get("temp")]
+    temp_max = round(max(temps), 1) if temps else None
+    temp_avg = round(sum(temps) / len(temps), 1) if temps else None
+    usages = [s["usage"] for s in samples if s.get("usage") is not None]
+    usage_avg = round(sum(usages) / len(usages), 1) if usages else None
+
+    # 结论：先看温度墙，再看末段吞吐保持率，最后看整体波动
+    if not vals:
+        level, verdict = "mute", "还没采到有效吞吐，压测时间太短或全部被取消了"
+    elif temp_max is not None and temp_max >= 90:
+        level = "bad"
+        verdict = "最高温度 %.0f°C，已经踩到过热降频线" % temp_max
+        if retention is not None:
+            verdict += "；末段吞吐保持 %.0f%%" % retention
+        verdict += "，散热/供电余量不足"
+    elif retention is not None and retention < 88:
+        level = "warn"
+        verdict = ("末段吞吐只剩前段的 %.0f%%（%.0f → %.0f 样本/s），"
+                   "可能有热降频或后台抢占" % (retention, first_avg, last_avg))
+    elif temp_max is not None and temp_max >= 80:
+        level = "warn"
+        verdict = "最高温度 %.0f°C，偏高" % temp_max
+        if retention is not None:
+            verdict += "；吞吐保持 %.0f%%" % retention
+    else:
+        jitter = ((sps_peak - sps_min) / sps_avg * 100.0) if sps_avg > 0 else 0.0
+        level = "ok"
+        verdict = "吞吐稳定（波动 %.0f%%）" % jitter
+        if retention is not None:
+            verdict += "，末段保持 %.0f%%" % retention
+        if temp_max is not None:
+            verdict += "，最高温度 %.0f°C" % temp_max
+        else:
+            verdict += "；未读到温度传感器"
+
+    return {
+        "seconds": round(elapsed, 1), "workers": workers,
+        "samples": samples, "total_samples": total,
+        "sps_avg": round(sps_avg, 1), "sps_peak": round(sps_peak, 1),
+        "sps_min": round(sps_min, 1), "sps_first": round(first_avg or 0, 1),
+        "sps_last": round(last_avg or 0, 1),
+        "retention": retention,
+        "temp_max": temp_max, "temp_avg": temp_avg,
+        "usage_avg": usage_avg,
+        "verdict": verdict, "level": level,
+        "cancelled": cancelled,
     }
 
 

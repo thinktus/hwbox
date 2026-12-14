@@ -1061,8 +1061,8 @@ pre.report {
   background: var(--panel); border: 1px solid var(--line-soft);
   border-radius: var(--r); padding: 12px 14px;
 }
-.ops-grp { display: flex; align-items: center; gap: 9px; }
-.ops-k { font-size: 11px; color: var(--fg-faint); letter-spacing: .04em; }
+.ops-grp { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
+.ops-k { font-size: 11px; color: var(--fg-faint); letter-spacing: .04em; white-space: nowrap; }
 .ops-act { margin-left: auto; display: flex; align-items: center; gap: 9px; }
 .btn.lg { padding: 8px 20px; font-size: 12.5px; font-weight: 650; }
 .inp {
@@ -1076,8 +1076,8 @@ pre.report {
   border: 1px dashed var(--line); border-radius: var(--r); }
 .deep .adv { display: block; }
 
-/* 分组操作卡（处理器 / 内存 / 磁盘 / 显卡 各一张） */
-.op-grid { display: grid; grid-template-columns: 1.25fr 1fr 1fr 1fr; gap: 12px; }
+/* 分组操作卡（处理器 / 内存 / 磁盘 / 显卡 / 模型 各一张） */
+.op-grid { display: grid; grid-template-columns: 1.45fr repeat(4, minmax(0, 1fr)); gap: 12px; }
 @media (max-width: 1240px) { .op-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 .op-card {
   background: var(--panel); border: 1px solid var(--line-soft);
@@ -1228,3 +1228,14 @@ pre.report {
 }
 .dl-acts { flex: 0 0 auto; display: flex; flex-direction: column; gap: 5px; align-items: stretch; }
 .dl-acts .btn { text-align: center; text-decoration: none; }
+
+
+/* ============================================================
+   模型压力测试（模型测试页）
+   ============================================================ */
+.ms-chart-t {
+  display: flex; justify-content: space-between; align-items: baseline;
+  gap: 8px; flex-wrap: wrap; margin-bottom: 4px;
+  font-size: 11.5px; font-weight: 600; color: var(--fg-dim);
+}
+.ms-chart-t > span:last-child { font-weight: 400; font-size: 10.5px; white-space: nowrap; }

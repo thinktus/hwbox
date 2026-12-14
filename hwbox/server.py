@@ -704,6 +704,8 @@ def api_modelbench():
         "downloads": MB.downloads(),
         "hf_cli": MB.HF_CLI,
         "hf_mirror": MB.HF_MIRROR,
+        "stress": {"workers": min(32, os.cpu_count() or 1),
+                   "max_seconds": 600},
     }
 
 
@@ -1164,6 +1166,28 @@ def job_modelbench(seconds=1.0):
     return JOBS.start("modelbench", "模型算力基准", fn)
 
 
+def job_modelstress(seconds=30):
+    """模型压力测试：多进程持续满载推理，逐秒采样吞吐 / 温度 / 占用。"""
+    def fn(job):
+        job.set(0.01, "准备启动推理进程…")
+
+        def on_update(res):
+            live = res.get("live") or {}
+            el = live.get("elapsed") or 0.0
+            job.result = res
+            temp = live.get("temp")
+            job.set(min(0.99, el / max(1, int(seconds))),
+                    "满载 %d 秒 / 共 %d 秒 · %.0f 样本/s · 温度 %s" % (
+                        int(el), int(seconds), live.get("sps") or 0.0,
+                        ("%.0f°C" % temp) if temp else "—"))
+
+        res = MB.stress(seconds=seconds, cancel=job.cancelled,
+                        on_update=on_update)
+        job.set(1.0, "完成")
+        return res
+    return JOBS.start("modelstress", "模型压力测试", fn)
+
+
 def job_llm_speed(runtime, model=None):
     """实测本地大模型 token/s；runtime 是 llama.cpp / vllm。"""
     def fn(job):
@@ -1438,6 +1462,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"job": job.snapshot()})
             if u.path == "/api/job/modelbench":
                 job = job_modelbench(float(body.get("seconds") or 1.0))
+                return self._json({"job": job.snapshot()})
+            if u.path == "/api/job/modelstress":
+                job = job_modelstress(int(body.get("seconds") or 30))
                 return self._json({"job": job.snapshot()})
             if u.path == "/api/job/llm":
                 rt = (body.get("runtime") or "").strip()

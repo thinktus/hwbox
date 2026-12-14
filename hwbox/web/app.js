@@ -2202,6 +2202,12 @@ async function pageStress(main) {
           <p>gpu-burn 要驱动就绪，按显卡页的「一键就绪」三步走。</p>
           <div class="foot"><button class="btn" data-gopage="gpu">去显卡页</button></div>
         </div>
+
+        <div class="op-card">
+          <h4>模型</h4>
+          <p>内置网络多进程持续推理，逐秒看吞吐与温度，在模型测试页单独跑。</p>
+          <div class="foot"><button class="btn" data-gopage="modeltest">去模型测试页</button></div>
+        </div>
       </div>
     </section>
 
@@ -3110,12 +3116,160 @@ function modelDlCard(d) {
     { cls: "model-card" });
 }
 
+/* ---------- 模型压力测试：持续满载推理 + 逐秒采样 ---------- */
+function modelStressIdle(workers) {
+  return `<div class="rs" style="color:var(--fg-mute)">点「开始压力测试」：${workers} 个进程同时跑内置网络推理，
+    每秒记录吞吐、温度和占用；跑完给出平均 / 峰值吞吐、末段保持率和最高温度，
+    用来看长时间满载会不会因散热或供电而降频。</div>`;
+}
+
+function modelStressCard(d) {
+  const st = (d && d.stress) || {};
+  const workers = st.workers || Math.min(32, (d.info && d.info.cores) || 1);
+  return card("", `
+    <div class="mono model-arch">${workers} 进程持续满载推理 · 逐秒采样吞吐 / 温度 / 占用 · 最长 ${
+      st.max_seconds || 600} 秒</div>
+    <div class="ops-act" style="margin-top:10px;flex-wrap:wrap">
+      <span class="ops-k">时长</span>
+      <div class="seg" id="msSeg">
+        <button data-s="15">15s</button>
+        <button data-s="30" class="on">30s</button>
+        <button data-s="60">60s</button>
+        <button data-s="180">3min</button>
+      </div>
+      <button class="btn primary" id="msRun">开始压力测试</button>
+      <button class="btn danger" id="msStop" style="display:none">停止</button>
+      <span class="dim" style="font-size:11.5px">期间整机响应会变慢；建议先跑上面的短基准再压测对比</span>
+    </div>
+    <div id="msOut" style="margin-top:12px">${modelStressIdle(workers)}</div>
+    <div id="msCharts" style="display:none;margin-top:14px">
+      <div class="grid g2" style="gap:14px">
+        <div>
+          <div class="ms-chart-t">吞吐（样本/s）
+            <span style="color:${tone("cyan")}">■ 逐秒吞吐</span></div>
+          <div id="msSpsChart"></div>
+        </div>
+        <div>
+          <div class="ms-chart-t">温度 / 占用
+            <span><span style="color:${tone("warn")}">■ 温度 °C</span>
+            &nbsp;<span style="color:${tone("cyan")}">■ 占用 %</span></span></div>
+          <div id="msTempChart"></div>
+        </div>
+      </div>
+    </div>`,
+    { cls: "model-card" });
+}
+
+function modelStressReport(d) {
+  const lvl = d.level || "ok";
+  const ret = d.retention != null ? d.retention : null;
+  return `<div class="grid g4" style="gap:10px">
+      ${stat("平均吞吐", fmtNum(Math.round(d.sps_avg || 0)), "样本/s",
+             "峰值 " + fmtNum(Math.round(d.sps_peak || 0)) + " · " + (d.workers || "?") + " 进程")}
+      ${stat("末段保持率", ret != null ? ret + "%" : "—", "",
+             ret != null ? "末段 " + fmtNum(Math.round(d.sps_last)) + " / 前段 "
+               + fmtNum(Math.round(d.sps_first)) : "时长太短未算",
+             ret != null ? (ret >= 95 ? "ok" : ret >= 88 ? "" : "warn") : "")}
+      ${stat("最高温度", d.temp_max != null ? d.temp_max.toFixed(0) : "—",
+             d.temp_max != null ? "°C" : "",
+             d.temp_avg != null ? "平均 " + d.temp_avg.toFixed(1) + "°C" : "无温度传感器",
+             d.temp_max != null ? tone(tempKind(d.temp_max)) : "")}
+      ${stat("平均占用", d.usage_avg != null ? d.usage_avg.toFixed(0) : "—",
+             d.usage_avg != null ? "%" : "",
+             "全程 · 共 " + fmtNum(d.total_samples || 0) + " 样本")}
+    </div>
+    <div style="margin-top:12px">${note(esc(d.verdict || ""),
+      lvl === "bad" ? "bad" : lvl === "warn" ? "warn" : "")}</div>`;
+}
+
+function msDrawCharts(samples) {
+  if (!samples || !samples.length) return;
+  const sps = samples.map(s => s.sps || 0);
+  const hi = Math.max.apply(null, sps.concat([1]));
+  const lo = Math.min.apply(null, sps);
+  const pad = Math.max((hi - lo) * 0.15, hi * 0.03, 1);
+  const yMax = Math.max(Math.ceil(hi + pad), 1);
+  const yMin = Math.max(0, Math.floor(lo - pad));
+  const lastT = samples[samples.length - 1].t || samples.length;
+  const xm = Math.round(lastT / 2) + "s";
+  const spsHost = $("#msSpsChart");
+  if (spsHost) spsHost.innerHTML = sparkChart(
+    [{ data: sps, color: tone("cyan"), fill: true }],
+    { yMin: yMin, yMax: yMax, x0: "0s", xm: xm });
+  const tempHost = $("#msTempChart");
+  if (tempHost) tempHost.innerHTML = sparkChart([
+    { data: samples.map(s => s.temp || 0), color: tone("warn") },
+    { data: samples.map(s => s.usage || 0), color: tone("cyan") },
+  ], { yMin: 0, yMax: 100, x0: "0s", xm: xm });
+}
+
+async function runModelStress(btn) {
+  const out = $("#msOut"), stop = $("#msStop"), charts = $("#msCharts");
+  const on = document.querySelector("#msSeg button.on");
+  const dur = Number((on && on.dataset.s) || 30);
+  btn.disabled = true; btn.textContent = "压力测试中…";
+  if (stop) { stop.style.display = ""; stop.disabled = false; }
+  if (charts) charts.style.display = "";
+  if (out) out.innerHTML = `<div class="row"><span class="spin"></span>
+    <span class="dim" style="font-size:12px" id="msStep">启动推理进程…</span></div>`;
+  try {
+    const r = await api("/api/job/modelstress", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ seconds: dur }),
+    });
+    const j = r.job;
+    if (stop) stop.onclick = () => {
+      api("/api/job/cancel", { method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: j.id }) });
+      stop.disabled = true;
+    };
+    let lastN = -1;
+    const snap = await pollJob(j.id, s => {
+      const step = $("#msStep");
+      if (step && s.message) step.textContent = s.message;
+      const res = s.result || {};
+      const list = res.samples || [];
+      if (!list.length) return;
+      if (list.length !== lastN) {
+        lastN = list.length;
+        const last = list[list.length - 1];
+        if (out) out.innerHTML = `<div class="grid g4" style="gap:10px">
+          ${stat("已跑", Math.round(last.t), "s", "共 " + dur + " 秒")}
+          ${stat("当前吞吐", fmtNum(Math.round(last.sps)), "样本/s",
+                 (res.workers || "?") + " 进程")}
+          ${stat("当前温度", last.temp != null ? last.temp.toFixed(0) : "—",
+                 last.temp != null ? "°C" : "", "实时",
+                 last.temp != null ? tone(tempKind(last.temp)) : "")}
+          ${stat("当前占用", last.usage != null ? last.usage.toFixed(0) : "—",
+                 last.usage != null ? "%" : "", "全部线程")}
+        </div>`;
+        msDrawCharts(list);
+      }
+    }, 1000);
+    if (snap.state !== "done" || (snap.result || {}).cancelled) {
+      if (out) out.innerHTML = note("这次没跑完：" + esc(snap.error || "已取消") + "。", "warn");
+    } else {
+      const d = snap.result || {};
+      if (d.samples) msDrawCharts(d.samples);
+      if (out) out.innerHTML = modelStressReport(d);
+      toast("模型压力测试：" + (d.level === "ok" ? "吞吐稳定"
+        : d.level === "bad" ? "温度过热" : "已完成，留意结果"));
+    }
+  } catch (e) {
+    if (out) out.innerHTML = note("压力测试失败：" + esc(e.message), "bad");
+  } finally {
+    btn.disabled = false; btn.textContent = "再压一次";
+    if (stop) { stop.style.display = "none"; stop.disabled = false; }
+  }
+}
+
 async function pageModelTest(main) {
   main.innerHTML = `
     <div class="page-head">
       <div><h1 class="page-title">模型测试</h1>
-        <p class="page-desc">这台机器跑 AI 推理有多快。上半段是内置算力基准，不依赖任何第三方库，
-          装了 python3 就能跑；下半段认本机的 vLLM / llama.cpp，模型就绪就能实测 token/s。
+        <p class="page-desc">这台机器跑 AI 推理有多快、扛不扛得住持续满载。内置算力基准和模型压力测试
+          不依赖任何第三方库，装了 python3 就能跑；本机装了 vLLM / llama.cpp 且模型就绪，还能实测 token/s。
           模型不随 hwbox 分发，按下方 hf-mirror 清单自己下。</p></div>
       <div class="actions"><button class="btn" id="btnModelRescan">重新探测</button></div>
     </div>
@@ -3127,19 +3281,25 @@ async function pageModelTest(main) {
     </section>
 
     <section class="sec">
-      ${secHead(2, "本地大模型", "vLLM / llama.cpp / Python 推理库 · 装了且模型就绪才能测",
+      ${secHead(2, "模型压力测试", "持续满载推理 · 逐秒采样吞吐、温度与占用，看长时间会不会降频",
+                `<span class="ro-tag">零依赖 · 可反复跑</span>`)}
+      <div id="modelStressHost">${loading("准备压力测试…")}</div>
+    </section>
+
+    <section class="sec">
+      ${secHead(3, "本地大模型", "vLLM / llama.cpp / Python 推理库 · 装了且模型就绪才能测",
                 `<span class="ro-tag" id="modelRtTag">探测中</span>`)}
       <div id="modelRtHost">${loading("探测运行环境…")}</div>
     </section>
 
     <section class="sec">
-      ${secHead(3, "模型下载", "hwbox 不代下载模型 · 链接与命令都走 hf-mirror.com（国内直连）",
+      ${secHead(4, "模型下载", "hwbox 不代下载模型 · 链接与命令都走 hf-mirror.com（国内直连）",
                 `<span class="ro-tag">hf-mirror</span>`)}
       <div id="modelDlHost">${loading("读取推荐模型清单…")}</div>
     </section>
 
     <section class="sec">
-      ${secHead(4, "这些数字怎么读", "口径、单位，以及它不能说明什么")}
+      ${secHead(5, "这些数字怎么读", "口径、单位，以及它不能说明什么")}
       ${card("", kvRows([
         ["总分", '单核 40% + 多核 60%，按参考机归一化到 1000 分；参考机为 '
                  + '<b id="mbRefSingle">480</b> 样本/秒（单核）、<b id="mbRefMulti">4500</b> 样本/秒（多核），'
@@ -3151,6 +3311,10 @@ async function pageModelTest(main) {
                     + "数值远低于硬件理论峰值，只适合同一台机器前后对比、或同架构横向比"],
         ["运行时怎么选", "vLLM：GPU 上起 OpenAI 兼容服务，吞吐最高，适合服务化 / 批量；"
                        + "llama.cpp：GGUF 单文件，CPU 或消费级显卡都能跑，最省事"],
+        ["压力测试看什么", "和上面的短基准同一份网络负载，但按秒持续跑满所选时长："
+                        + "「末段保持率」是后段平均吞吐 ÷ 前段平均吞吐，掉到 88% 以下通常意味着"
+                        + "热降频、供电墙或后台在抢核；最高温度 ≥90°C 直接判过热。"
+                        + "压测结果只和同一台机器的短基准对照有意义"],
         ["token/s", "llama.cpp 用 llama-bench 测 tg128；vLLM 复用已运行的服务，"
                    + "或临时起一个 vllm serve（测完自动关）。"
                    + "和模型大小、量化方式、上下文长度强相关，换模型 / 换量化就不可比"],
@@ -3179,6 +3343,16 @@ async function pageModelTest(main) {
     const rs = $("#mbRefSingle"), rm = $("#mbRefMulti");
     if (rs && info.ref_single) rs.textContent = info.ref_single;
     if (rm && info.ref_multi) rm.textContent = info.ref_multi;
+    const sh = $("#modelStressHost");
+    const msRunning = !!($("#msRun") && $("#msRun").disabled);
+    if (sh && !msRunning) {
+      sh.innerHTML = modelStressCard(d);
+      $$("#msSeg button").forEach(b => {
+        b.onclick = () => $$("#msSeg button").forEach(x => x.classList.toggle("on", x === b));
+      });
+      const srun = $("#msRun");
+      if (srun) srun.onclick = () => runModelStress(srun);
+    }
     const rh = $("#modelRtHost");
     if (rh) {
       rh.innerHTML = modelRtCard(d);
