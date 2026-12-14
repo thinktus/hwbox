@@ -2941,7 +2941,7 @@ function modelBenchIdle(info) {
       <div class="rs">点「测推理算力」，约 3 秒：用零依赖的小神经网络前向跑单核 + ${cores} 线程多核，
         给出样本吞吐、延迟和折算算力。和「综合跑分」同一套 1000 分口径。</div>
       ${py ? `<div class="mono" style="font-size:10.5px;color:var(--fg-faint);margin-top:6px">
-        解释器 ${esc(py.impl)} ${esc(py.version)}${py.bundled ? " · 随包自带" : " · 系统"}</div>` : ""}
+        解释器 ${esc(py.impl)} ${esc(py.version)}${py.bundled ? " · 随包自带" : " · 系统 Python"}</div>` : ""}
     </div></div>`;
 }
 
@@ -3273,7 +3273,7 @@ async function pageModelTest(main) {
     <div class="page-head">
       <div><h1 class="page-title">模型测试</h1>
         <p class="page-desc">这台机器跑 AI 推理有多快、扛不扛得住持续满载。内置算力基准和模型压力测试
-          不依赖任何第三方库，装了 python3 就能跑；本机装了 vLLM / llama.cpp 且模型就绪，还能实测 token/s。
+          不依赖任何第三方库，用包里自带的解释器就能跑；本机装了 vLLM / llama.cpp 且模型就绪，还能实测 token/s。
           模型不随 hwbox 分发，按下方 hf-mirror 清单自己下。</p></div>
       <div class="actions"><button class="btn" id="btnModelRescan">重新探测</button></div>
     </div>

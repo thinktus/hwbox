@@ -198,13 +198,14 @@ def grade(total, parts=None):
 
 def pyenv():
     """跑基准的解释器是哪一份 —— 自带的和系统的，分数不可直接混比。"""
-    exe = os.path.normpath(sys.executable or "")
-    rt = os.path.normpath(os.path.join(
-        os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "runtime"))
+    # 装在 hwbox 自己目录下的解释器就是随包那份（deb: /usr/lib/hwbox/runtime，
+    # 源码树: packaging/cache/python-runtime）；其余都算系统里装的那份。
+    home = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    prefix = os.path.normpath(sys.prefix or "")
     return {
         "impl": platform.python_implementation(),
         "version": platform.python_version(),
-        "bundled": exe.startswith(rt + os.sep),
+        "bundled": prefix.startswith(os.path.normpath(home) + os.sep),
     }
 
 
