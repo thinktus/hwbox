@@ -489,6 +489,7 @@ const ICON = {
   bench: '<path d="M2 13V7M6 13V3M10 13V6M14 13V9"/>',
   stress: '<path d="M8 1.5 2 12.5h12L8 1.5z"/><path d="M8 6v3.5"/>',
   screen: '<rect x="1.2" y="2.5" width="12.6" height="9" rx="1.4"/><path d="M5.2 14h4.6M7.5 11.5V14"/>',
+  modeltest: '<circle cx="3.4" cy="8" r="1.4"/><circle cx="8.4" cy="3.4" r="1.4"/><circle cx="8.4" cy="12.6" r="1.4"/><circle cx="12.8" cy="8" r="1.4"/><path d="M4.6 7.3 7.2 4.5M4.6 8.7l2.6 2.8M9.6 4.5l2.1 2.7M9.6 11.5l2.1-2.7"/>',
   tools: '<rect x="2" y="5.5" width="12" height="8.5" rx="1.6"/><path d="M6 5.5V4a1.5 1.5 0 0 1 1.5-1.5h1A1.5 1.5 0 0 1 10 4v1.5"/><path d="M2 9h12"/>',
   report: '<path d="M3.5 1.5h6l3 3v9h-9z"/><path d="M9.5 1.5v3h3"/><path d="M5.5 7.5h4M5.5 10h4"/>',
 };
@@ -507,6 +508,7 @@ const NAV = [
   { id: "bench", name: "综合跑分" },
   { id: "stress", name: "压力测试" },
   { id: "screen", name: "屏幕测试" },
+  { id: "modeltest", name: "模型测试" },
   { id: "suite", name: "综合测试" },
   { sec: "输出" },
   { id: "report", name: "检测报告" },
@@ -2859,13 +2861,12 @@ async function pageScreen(main) {
 }
 
 /* ============================================================
-   模型测试（综合测试页顶部，独立于外部工具清单）
-   - 内置推理算力基准：零依赖纯 Python MLP 前向，单核/多核吞吐 → 1000 分口径
-   - 本地大模型运行时：ollama / llama.cpp / Python 库探测，能测的给 token/s
+   页面：模型测试（独立一页，排在「屏幕测试」与「综合测试」之间）
+   - 推理算力：零依赖纯 Python MLP 前向，单核/多核吞吐 → 1000 分口径
+   - 本地大模型：ollama / llama.cpp / Python 库探测，能测的给 token/s
    后端 /api/modelbench 一次给全 info + 探测结果；运行走 /api/job/modelbench
    与 /api/job/llm，与其它长任务共用 job 轮询。
    ============================================================ */
-let _modelInfo = null;
 
 /* 已装运行时的摘要：装了哪几个、能不能测速 */
 function llmRuntimeRows(rts) {
@@ -2909,8 +2910,8 @@ function llmRuntimeRows(rts) {
 
 function modelBenchIdle(info) {
   const cores = (info && info.cores) || "?";
-  return `<div class="row" style="gap:16px;align-items:flex-start">
-    ${ring(0, "#2a3446", 96)}
+  return `<div class="row" style="gap:18px">
+    ${ring(0, "#2a3446", 104)}
     <div style="min-width:0;flex:1">
       <div class="rt" style="color:var(--fg-mute)">尚未测推理算力</div>
       <div class="rs">点「测推理算力」，约 3 秒：用零依赖的小神经网络前向跑单核 + ${cores} 线程多核，
@@ -3016,31 +3017,113 @@ async function runLlmSpeed(id, btn) {
   }
 }
 
-async function mountModelTest() {
-  const host = $("#modelTestBody");
-  if (!host) return;
-  let d;
-  try { d = await api("/api/modelbench"); }
-  catch (e) { host.innerHTML = note("读不到模型测试环境：" + esc(e.message), "bad"); return; }
-  _modelInfo = d.info;
-  const cores = (d.info && d.info.cores) || "?";
-  host.innerHTML = `<div class="grid g2" style="gap:12px">
-    ${card("内置推理算力基准", `
-      <p class="page-desc" style="margin:0 0 10px">纯 Python 小 MLP 前向（${(d.info && d.info.layers || []).join("→")}），
-        不依赖 numpy / torch，任何装了 python3 的机器都能跑。测单核与 ${cores} 线程多核的样本吞吐。</p>
-      <div class="ops-act"><button class="btn primary" id="modelBenchRun">测推理算力</button>
-        <button class="btn danger" id="modelBenchStop" style="display:none">停止</button></div>
-      <div id="modelBenchOut" style="margin-top:12px">${modelBenchIdle(d.info)}</div>`,
-      { cls: "model-card" })}
-    ${card("本地大模型运行时", `
-      <p class="page-desc" style="margin:0 0 10px">探测 ollama / llama.cpp / Python 推理库。
-        装了且模型就绪的可一键实测 token/s；没装的给安装方式。hwbox 不代下载模型。</p>
-      <div class="llm-list">${llmRuntimeRows(d.runtimes)}</div>`,
-      { cls: "model-card" })}
-  </div>`;
+/* 基准的静态描述：网络结构、单样本乘加量、线程数 */
+function modelArchLine(info) {
+  const l = (info && info.layers) || [];
+  const macs = (info && info.macs) || 0;
+  const cores = (info && info.cores) || "?";
+  return `网络 ${l.join(" → ") || "MLP"} · 单样本 ${fmtNum(macs)} 次乘加
+    （${(macs * 2 / 1e6).toFixed(2)} MFLOPs）· ${cores} 线程并行 · 纯 Python 前向`;
+}
 
-  const run = $("#modelBenchRun");
-  if (run) run.onclick = () => runModelBench(run);
+function modelBenchCard(info) {
+  const cores = (info && info.cores) || "?";
+  return card("", `
+      <div class="mono model-arch">${modelArchLine(info)}</div>
+      <div class="ops-act" style="margin-top:10px">
+        <button class="btn primary" id="modelBenchRun">测推理算力</button>
+        <button class="btn danger" id="modelBenchStop" style="display:none">停止</button>
+        <span class="dim" style="font-size:11.5px;margin-left:4px">
+          约 3 秒 · 单核先跑，再开 ${cores} 进程满载跑同一段时间</span>
+      </div>
+      <div id="modelBenchOut" style="margin-top:12px">${modelBenchIdle(info)}</div>`,
+    { cls: "model-card" });
+}
+
+function modelRtCard(d) {
+  return card("", `<div class="llm-list">${llmRuntimeRows((d && d.runtimes) || [])}</div>`,
+    { cls: "model-card" });
+}
+
+async function pageModelTest(main) {
+  main.innerHTML = `
+    <div class="page-head">
+      <div><h1 class="page-title">模型测试</h1>
+        <p class="page-desc">这台机器跑 AI 推理有多快。上半段是内置算力基准，不依赖任何第三方库，
+          装了 python3 就能跑；下半段认本机已有的大模型运行时，模型就绪就能实测 token/s。</p></div>
+      <div class="actions"><button class="btn" id="btnModelRescan">重新探测</button></div>
+    </div>
+
+    <section class="sec">
+      ${secHead(1, "推理算力", "内置基准 · 单核 + 多核样本吞吐，折算成同一套 1000 分口径",
+                `<span class="ro-tag">零依赖 · 可反复跑</span>`)}
+      <div id="modelBenchHost">${loading("读取基准信息…")}</div>
+    </section>
+
+    <section class="sec">
+      ${secHead(2, "本地大模型", "ollama / llama.cpp / Python 推理库 · 装了且模型就绪才能测",
+                `<span class="ro-tag" id="modelRtTag">探测中</span>`)}
+      <div id="modelRtHost">${loading("探测运行环境…")}</div>
+    </section>
+
+    <section class="sec">
+      ${secHead(3, "这些数字怎么读", "口径、单位，以及它不能说明什么")}
+      ${card("", kvRows([
+        ["总分", '单核 40% + 多核 60%，按参考机归一化到 1000 分；参考机为 '
+                 + '<b id="mbRefSingle">480</b> 样本/秒（单核）、<b id="mbRefMulti">4500</b> 样本/秒（多核），'
+                 + "与「综合跑分」同一台参考口径"],
+        ["单核 / 多核", "在固定时长内连续跑前向，用总次数 ÷ 总时间算吞吐，不取瞬时值；"
+                       + "多核是按 CPU 线程数开进程真并行，不是超线程估算"],
+        ["单样本延迟", "单核吞吐的倒数，代表单次前向要多久；CPU 降频、后台抢核都会让它变差"],
+        ["折算算力", "多核吞吐 × 单样本乘加 × 2。纯 Python 的解释器开销占大头，"
+                    + "数值远低于硬件理论峰值，只适合同一台机器前后对比、或同架构横向比"],
+        ["不能说明什么", "这不是 GPU 算力测试，也不等于某个框架（PyTorch / llama.cpp）的真实吞吐。"
+                        + "要看真实推理速度，看下半段的 token/s"],
+        ["token/s", "大模型逐 token 生成的速度，和模型大小、量化方式、上下文长度强相关；"
+                   + "换模型、换量化就不可比，只做「这台机器能不能实时出字」的判断"],
+      ]), { flush: true })}
+    </section>
+  `;
+
+  const fill = async () => {
+    let d;
+    try { d = await api("/api/modelbench"); }
+    catch (e) {
+      $("#modelBenchHost").innerHTML = note("读不到基准信息：" + esc(e.message), "bad");
+      $("#modelRtHost").innerHTML = note("探测失败：" + esc(e.message), "bad");
+      return;
+    }
+    const bh = $("#modelBenchHost");
+    if (bh) {
+      bh.innerHTML = modelBenchCard(d.info);
+      $("#modelBenchRun").onclick = () => runModelBench($("#modelBenchRun"));
+    }
+    // 参考机数值以后端常量为准，别让说明文字和评分口径对不上
+    const info = d.info || {};
+    const rs = $("#mbRefSingle"), rm = $("#mbRefMulti");
+    if (rs && info.ref_single) rs.textContent = info.ref_single;
+    if (rm && info.ref_multi) rm.textContent = info.ref_multi;
+    const rh = $("#modelRtHost");
+    if (rh) {
+      rh.innerHTML = modelRtCard(d);
+      bindLlmRows(rh);
+      const rts = d.runtimes || [];
+      const ready = rts.filter(r => r.speed_ready).length;
+      const rtTag = $("#modelRtTag");
+      if (rtTag) {
+        rtTag.textContent = ready ? ready + " 个可测速"
+          : (rts.filter(r => r.installed).length ? "已装，缺模型" : "都没装");
+      }
+    }
+  };
+
+  await fill();
+  const re = $("#btnModelRescan");
+  if (re) re.onclick = async () => { re.disabled = true; await fill(); re.disabled = false; };
+}
+
+/* 行内按钮绑定：测 token/s、复制命令 */
+function bindLlmRows(host) {
   $$("button[data-llm-speed]", host).forEach(b => {
     b.onclick = () => runLlmSpeed(b.dataset.llmSpeed, b);
   });
@@ -3227,12 +3310,6 @@ async function pageSuite(main) {
       </div>
     </div>
 
-    <section class="sec" id="modelTestSec">
-      ${secHead("M", "模型测试", "内置推理算力基准（零依赖，开箱即用）+ 本地大模型运行时",
-                `<span class="ro-tag">独立于下方外部工具</span>`)}
-      <div id="modelTestBody">${loading("读取模型测试环境…")}</div>
-    </section>
-
     ${!s.root ? note(
       s.can_install
         ? (s.elevate === "pkexec"
@@ -3306,7 +3383,6 @@ async function pageSuite(main) {
     `;
     bind(s, installable.map(x => x.name));
     if (toolLog) showLog(toolLogTitle, toolLog, toolLogState);
-    mountModelTest();
 
     $$("[data-gopage]").forEach(el => {
       el.onclick = ev => { if (!ev.target.closest("button")) go(el.dataset.gopage); };
@@ -3491,6 +3567,7 @@ const PAGES = {
   bench: pageBench,
   stress: pageStress,
   screen: pageScreen,
+  modeltest: pageModelTest,
   suite: pageSuite,
   tools: pageSuite,     // 老链接 #tools 仍然可用：外部工具已拆到各部件页
   report: pageReport,

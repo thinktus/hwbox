@@ -1154,11 +1154,17 @@ pre.report {
 .flow i { font-style: normal; font-size: 9.5px; color: var(--fg-faint); }
 
 /* ============================================================
-   模型测试（综合测试页顶部）
+   模型测试（独立页：屏幕测试 → 模型测试 → 综合测试）
    ============================================================ */
 .model-card .card-body { padding: 14px 16px; }
-/* 两个模型卡片在窄屏时竖排；宽屏并排由 .g2 控制 */
 .model-card { min-width: 0; }
+
+/* 基准的静态描述：网络结构 / 单样本乘加 / 线程数 */
+.model-arch {
+  font-size: 11px; line-height: 1.6; color: var(--fg-mute);
+  padding: 7px 10px; border-radius: 7px;
+  background: var(--sunken); border: 1px solid var(--line-soft);
+}
 
 /* 本地大模型运行时列表 */
 .llm-list { display: flex; flex-direction: column; gap: 8px; }
