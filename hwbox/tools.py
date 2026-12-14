@@ -983,6 +983,10 @@ _GUI_RAW = {
     "sysbench":   (["sysbench", "cpu", "--threads={cpus}", "--time=10", "run"], 60),
     "cyclictest": (["cyclictest", "-t", "{cpus}", "-p", "80", "-i", "1000", "-l", "10000", "-q"], 120),
     "nbench":     (["nbench"], 180),
+    # lmbench 套件本身带一个交互式菜单，但清单用的是 lat_mem_rd 这个单次跑完的
+    # 子程序（固定参数、一次性出内存延迟结果），不是菜单——可以一键跑。
+    # lat_mem_rd 常在 /usr/lib/lmbench/bin/<arch>/ 不在 PATH，见 gui_argv 特判。
+    "lmbench":    (["lat_mem_rd", "64m", "128"], 120),
     "x86info":    (["x86info", "-a"], 20),
     "memtester":  (["memtester", "256M", "1"], 150),
     "mbw":        (["mbw", "-n", "3", "256"], 60),
@@ -1065,6 +1069,15 @@ _RUN_FAIL_PAT = {
         ("no cuda-capable device",
          "没有可用的 NVIDIA 设备：先确认驱动正常、/dev/nvidia* 存在"),
     ],
+    "mtr": [
+        ("failure to open",
+         "mtr 发探测包要 raw socket 权限：物理机上给 mtr-packet 设了 cap_net_raw "
+         "即可（sudo setcap cap_net_raw+ep $(which mtr-packet)）；容器 / 沙箱里"
+         "这个能力常被内核挡掉，只能在宿主机上跑。或按提示改用 sudo 运行 hwbox"),
+        ("permission denied",
+         "权限不足：mtr 需要 raw socket。给 mtr-packet 设 cap_net_raw，"
+         "或改用 sudo 运行 hwbox；容器里则需在宿主机上跑"),
+    ],
 }
 
 # 报告型工具（CPU-X --dump）会把诊断信息也打到 stdout，混在正式报告前头：
@@ -1146,6 +1159,14 @@ def gui_argv(name):
         if not nvcc:
             return None, 0
         return [nvcc, "--version"], 30
+    if name == "lmbench":
+        # lat_mem_rd 常被 dpkg 装在 /usr/lib/lmbench/bin/<arch>/，不在 PATH；
+        # 直接跑 argv[0]="lat_mem_rd" 会 FileNotFoundError。detect() 已把全路径
+        # 记在 path 里，这里从包文件清单再找一次，保证一键运行和「复制命令」一致。
+        exe = shutil.which("lat_mem_rd") or _find_pkg_file("lmbench", {"lat_mem_rd"})
+        if not exe:
+            return None, 0
+        return [exe, "64m", "128"], 120
     if name == "bonnie++":
         # bonnie++ 以 root 跑时必须显式 -u root，普通用户则不能带 -u
         argv = ["bonnie++", "-d", "/tmp", "-s", "2g"]
