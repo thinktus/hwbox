@@ -1538,11 +1538,13 @@ function sensorBodyHtml(s) {
       ${stat("电压 / 功耗", `${volts.length} / ${pows.length}`, "路", "hwmon 采集")}
     </div>
 
-    <div class="grid g2 top">
-      ${card("温度", rowsHtml(temps, num1, "°C"))}
-      ${card("风扇转速", rowsHtml(fans, num0, "RPM"))}
-      ${card("电压", rowsHtml(volts, num3, "V"))}
-      ${card("功耗", rowsHtml(pows, num1, "W"))}
+    <div class="grid g2 top sensor-grid">
+      <div>${card("温度", `<div class="sensor-scroll">${rowsHtml(temps, num1, "°C")}</div>`)}</div>
+      <div>
+        ${card("风扇转速", rowsHtml(fans, num0, "RPM"))}
+        ${card("电压", rowsHtml(volts, num3, "V"))}
+        ${card("功耗", rowsHtml(pows, num1, "W"))}
+      </div>
     </div>`;
 }
 
@@ -1567,7 +1569,13 @@ async function pageSensors(main) {
   $("#btnRefresh").onclick = () => render(true);
   mountPoll(() => api("/api/sensors"), dd => {
     const box = $("#sensorBody");
-    if (box) box.innerHTML = sensorBodyHtml(dd);
+    if (!box) return;
+    // 重画会重建 DOM，滚动条会回顶；先记住位置，画完再放回去
+    const sc = box.querySelector(".sensor-scroll");
+    const top = sc ? sc.scrollTop : 0;
+    box.innerHTML = sensorBodyHtml(dd);
+    const ns = box.querySelector(".sensor-scroll");
+    if (ns) ns.scrollTop = top;
   });
 }
 
