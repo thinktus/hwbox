@@ -2858,6 +2858,200 @@ async function pageScreen(main) {
   $$(".scr-mode").forEach(el => el.onclick = () => scrEnter(el.dataset.mode));
 }
 
+/* ============================================================
+   模型测试（综合测试页顶部，独立于外部工具清单）
+   - 内置推理算力基准：零依赖纯 Python MLP 前向，单核/多核吞吐 → 1000 分口径
+   - 本地大模型运行时：ollama / llama.cpp / Python 库探测，能测的给 token/s
+   后端 /api/modelbench 一次给全 info + 探测结果；运行走 /api/job/modelbench
+   与 /api/job/llm，与其它长任务共用 job 轮询。
+   ============================================================ */
+let _modelInfo = null;
+
+/* 已装运行时的摘要：装了哪几个、能不能测速 */
+function llmRuntimeRows(rts) {
+  if (!rts || !rts.length) return `<div class="empty">没有探测到运行时</div>`;
+  return rts.map(r => {
+    const dot = r.installed ? (r.speed_ready ? "ok" : "warn") : "mute";
+    const stateTag = r.installed
+      ? (r.speed_ready ? tag("可测速", "ok") : tag("已装", "blue"))
+      : tag("未安装", "mute");
+    const models = (r.models || []);
+    const modelLine = models.length
+      ? `<div class="dim" style="font-size:11px;margin-top:4px">
+          模型 ${models.length} 个：${models.slice(0, 3).map(m => esc(m.name)).join("、")}${
+            models.length > 3 ? " …" : ""}</div>`
+      : (r.installed && r.need ? `<div class="dim" style="font-size:11px;margin-top:4px">还缺：${esc(r.need)}</div>` : "");
+    const btns = [];
+    if (r.speed_ready) {
+      btns.push(`<button class="btn xs primary" data-llm-speed="${esc(r.id)}"
+        title="用已下载模型实测 token/s">测 token/s</button>`);
+    }
+    const cmd = r.installed ? (r.howto || "") : (r.install || "");
+    if (cmd) {
+      btns.push(`<button class="btn xs ghost" data-copy="${esc(cmd)}"
+        title="${r.installed ? "复制测速/使用命令" : "复制安装命令"}">${
+          r.installed ? "复制命令" : "复制安装"}</button>`);
+    }
+    return `<div class="llm-row" id="llm-${esc(r.id)}">
+      <span class="llm-dot ${dot}"></span>
+      <div class="llm-main">
+        <div class="llm-t"><b>${esc(r.name)}</b>${stateTag}
+          ${r.version ? `<span class="dim mono" style="font-size:10.5px">${esc(r.version)}</span>` : ""}</div>
+        <div class="dim" style="font-size:11.5px">${esc(r.note || "")}${
+          r.installed ? " · " + esc(r.howto || "") : ""}</div>
+        ${modelLine}
+        <div class="llm-res" id="llmres-${esc(r.id)}"></div>
+      </div>
+      <div class="llm-acts">${btns.join("")}</div>
+    </div>`;
+  }).join("");
+}
+
+function modelBenchIdle(info) {
+  const cores = (info && info.cores) || "?";
+  return `<div class="row" style="gap:16px;align-items:flex-start">
+    ${ring(0, "#2a3446", 96)}
+    <div style="min-width:0;flex:1">
+      <div class="rt" style="color:var(--fg-mute)">尚未测推理算力</div>
+      <div class="rs">点「测推理算力」，约 3 秒：用零依赖的小神经网络前向跑单核 + ${cores} 线程多核，
+        给出样本吞吐、延迟和折算算力。和「综合跑分」同一套 1000 分口径。</div>
+    </div></div>`;
+}
+
+function modelBenchReport(d, elapsed) {
+  const max = Math.max(...d.parts.map(p => p.score), 1);
+  const raw = d.raw || {};
+  return `<div class="row" style="gap:18px;align-items:flex-start">
+      ${ring(d.total, tone(d.level), 100)}
+      <div style="min-width:0;flex:1">
+        <div class="rt" style="color:${tone(d.level)}">${esc(d.grade)} · ${d.total} 分</div>
+        <div class="rs">${esc(d.desc || "")}</div>
+        <div class="mono" style="font-size:10.5px;color:var(--fg-faint);margin-top:6px">
+          用时 ${elapsed}s · ${esc(raw.mode || "")} · 单样本 ${raw.latency_ms} ms</div>
+      </div>
+    </div>
+    <div class="grid g4" style="gap:10px;margin-top:14px">
+      ${stat("单核推理", fmtNum(Math.round(raw.single)), "样本/s", "单线程前向")}
+      ${stat("多核推理", fmtNum(Math.round(raw.multi)), "样本/s", (raw.cores || "") + " 线程并行")}
+      ${stat("单样本延迟", raw.latency_ms, "ms", "越小越快")}
+      ${stat("折算算力", raw.gflops_multi, "GFLOPS", "多核 · 纯 Python")}
+    </div>
+    <div style="margin-top:12px;padding-top:10px;border-top:1px solid var(--line-soft)">
+      ${d.parts.map(p => barRow(p.name, p.score / max * 100, p.score + " 分",
+          p.score >= 1200 ? "ok" : p.score >= 800 ? "" : "warn")).join("")}
+    </div>`;
+}
+
+async function runModelBench(btn) {
+  const out = $("#modelBenchOut");
+  if (!out) return;
+  const stop = $("#modelBenchStop");
+  btn.disabled = true; btn.textContent = "测速中…";
+  if (stop) stop.style.display = "";
+  out.innerHTML = `<div class="row"><span class="spin"></span>
+    <span class="dim" style="font-size:12px" id="mbStep">准备中…</span>
+    <span class="mono" id="mbPct" style="margin-left:auto;font-size:11px;color:var(--fg-mute)">0%</span></div>
+    <div id="mbProg" style="margin-top:10px">${bar(0, "")}</div>`;
+  let jid = "";
+  try {
+    const r = await api("/api/job/modelbench", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ seconds: 1.0 }),
+    });
+    const j = r.job;
+    jid = j.id;
+    if (stop) stop.onclick = () => {
+      api("/api/job/cancel", { method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: j.id }) });
+      stop.disabled = true;
+    };
+    const snap = await pollJob(j.id, s => {
+      const step = $("#mbStep"), pct = $("#mbPct"), prog = $("#mbProg");
+      if (step && s.message) step.textContent = s.message;
+      if (pct) pct.textContent = Math.round((s.progress || 0) * 100) + "%";
+      if (prog) prog.innerHTML = bar((s.progress || 0) * 100, "");
+    });
+    if (snap.state !== "done") {
+      out.innerHTML = note("这次没跑完：" + esc(snap.error || "已取消") + "，可重试。", "warn");
+    } else {
+      out.innerHTML = modelBenchReport(snap.result, snap.elapsed);
+      toast("推理算力：" + snap.result.total + " 分（" + snap.result.grade + "）");
+    }
+  } catch (e) {
+    out.innerHTML = note("基准失败：" + esc(e.message), "bad");
+  } finally {
+    btn.disabled = false; btn.textContent = "重测";
+    if (stop) { stop.style.display = "none"; stop.disabled = false; }
+  }
+}
+
+async function runLlmSpeed(id, btn) {
+  const res = $("#llmres-" + id);
+  if (!res) return;
+  btn.disabled = true; const old = btn.textContent; btn.textContent = "测速中…";
+  res.innerHTML = `<div class="row" style="gap:6px;margin-top:4px"><span class="spin"></span>
+    <span class="dim" style="font-size:11px">加载模型并生成 200 token，可能要几十秒…</span></div>`;
+  try {
+    const r = await api("/api/job/llm", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ runtime: id }),
+    });
+    const snap = await pollJob(r.job.id, null, 1000);
+    if (snap.state !== "done") {
+      res.innerHTML = `<div class="dim" style="font-size:11px;color:var(--bad);margin-top:4px">
+        失败：${esc(snap.error || "已取消")}</div>`;
+    } else {
+      const d = snap.result || {};
+      res.innerHTML = `<div class="llm-speed" style="margin-top:6px">
+        <b style="color:var(--ok);font-size:16px">${esc(String(d.tokens_per_s))}</b>
+        <span class="dim" style="font-size:11px">token/s · ${esc(d.model || "")}${
+          d.tokens ? " · 生成 " + d.tokens + " token" : ""}</span></div>`;
+      toast(esc(d.model || id) + "：" + d.tokens_per_s + " token/s");
+    }
+  } catch (e) {
+    res.innerHTML = `<div class="dim" style="font-size:11px;color:var(--bad);margin-top:4px">
+      失败：${esc(e.message)}</div>`;
+  } finally {
+    btn.disabled = false; btn.textContent = old;
+  }
+}
+
+async function mountModelTest() {
+  const host = $("#modelTestBody");
+  if (!host) return;
+  let d;
+  try { d = await api("/api/modelbench"); }
+  catch (e) { host.innerHTML = note("读不到模型测试环境：" + esc(e.message), "bad"); return; }
+  _modelInfo = d.info;
+  const cores = (d.info && d.info.cores) || "?";
+  host.innerHTML = `<div class="grid g2" style="gap:12px">
+    ${card("内置推理算力基准", `
+      <p class="page-desc" style="margin:0 0 10px">纯 Python 小 MLP 前向（${(d.info && d.info.layers || []).join("→")}），
+        不依赖 numpy / torch，任何装了 python3 的机器都能跑。测单核与 ${cores} 线程多核的样本吞吐。</p>
+      <div class="ops-act"><button class="btn primary" id="modelBenchRun">测推理算力</button>
+        <button class="btn danger" id="modelBenchStop" style="display:none">停止</button></div>
+      <div id="modelBenchOut" style="margin-top:12px">${modelBenchIdle(d.info)}</div>`,
+      { cls: "model-card" })}
+    ${card("本地大模型运行时", `
+      <p class="page-desc" style="margin:0 0 10px">探测 ollama / llama.cpp / Python 推理库。
+        装了且模型就绪的可一键实测 token/s；没装的给安装方式。hwbox 不代下载模型。</p>
+      <div class="llm-list">${llmRuntimeRows(d.runtimes)}</div>`,
+      { cls: "model-card" })}
+  </div>`;
+
+  const run = $("#modelBenchRun");
+  if (run) run.onclick = () => runModelBench(run);
+  $$("button[data-llm-speed]", host).forEach(b => {
+    b.onclick = () => runLlmSpeed(b.dataset.llmSpeed, b);
+  });
+  $$("button[data-copy]", host).forEach(b => {
+    b.onclick = async () => {
+      const ok = await copyToClipboard(b.dataset.copy);
+      toast(ok ? "已复制" : "复制失败：请手动选中", ok ? "" : "bad");
+    };
+  });
+}
+
 /* 工具归属的页面 key（后端口径：cpu / memory / disk / gpu / net / suite）
    与前端路由 id 不完全同名 —— 磁盘页在网页里叫 storage。 */
 const PAGE_ROUTE = { cpu: "cpu", memory: "memory", disk: "storage",
@@ -3033,6 +3227,12 @@ async function pageSuite(main) {
       </div>
     </div>
 
+    <section class="sec" id="modelTestSec">
+      ${secHead("M", "模型测试", "内置推理算力基准（零依赖，开箱即用）+ 本地大模型运行时",
+                `<span class="ro-tag">独立于下方外部工具</span>`)}
+      <div id="modelTestBody">${loading("读取模型测试环境…")}</div>
+    </section>
+
     ${!s.root ? note(
       s.can_install
         ? (s.elevate === "pkexec"
@@ -3106,6 +3306,7 @@ async function pageSuite(main) {
     `;
     bind(s, installable.map(x => x.name));
     if (toolLog) showLog(toolLogTitle, toolLog, toolLogState);
+    mountModelTest();
 
     $$("[data-gopage]").forEach(el => {
       el.onclick = ev => { if (!ev.target.closest("button")) go(el.dataset.gopage); };

@@ -47,6 +47,7 @@ LAYOUT = {
     "hwbox/demo.py": "usr/lib/hwbox/hwbox/demo.py",
     "hwbox/disk.py": "usr/lib/hwbox/hwbox/disk.py",
     "hwbox/health.py": "usr/lib/hwbox/hwbox/health.py",
+    "hwbox/modelbench.py": "usr/lib/hwbox/hwbox/modelbench.py",
     "hwbox/pages.py": "usr/lib/hwbox/hwbox/pages.py",
     "hwbox/priv.py": "usr/lib/hwbox/hwbox/priv.py",
     "hwbox/report.py": "usr/lib/hwbox/hwbox/report.py",

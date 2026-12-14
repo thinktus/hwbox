@@ -1152,3 +1152,35 @@ pre.report {
 .flow { display: inline-flex; flex-direction: column; align-items: flex-end; line-height: 1.3; }
 .flow b { font: 600 11.5px var(--mono); color: var(--cyan); font-variant-numeric: tabular-nums; }
 .flow i { font-style: normal; font-size: 9.5px; color: var(--fg-faint); }
+
+/* ============================================================
+   模型测试（综合测试页顶部）
+   ============================================================ */
+.model-card .card-body { padding: 14px 16px; }
+/* 两个模型卡片在窄屏时竖排；宽屏并排由 .g2 控制 */
+.model-card { min-width: 0; }
+
+/* 本地大模型运行时列表 */
+.llm-list { display: flex; flex-direction: column; gap: 8px; }
+.llm-row {
+  display: flex; align-items: flex-start; gap: 10px;
+  padding: 9px 11px; border: 1px solid var(--line-soft);
+  border-radius: 9px; background: var(--sunken);
+}
+.llm-dot {
+  flex: 0 0 auto; width: 8px; height: 8px; border-radius: 50%;
+  margin-top: 5px; background: var(--fg-faint);
+}
+.llm-dot.ok   { background: var(--ok);   box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 22%, transparent); }
+.llm-dot.warn { background: var(--warn); box-shadow: 0 0 0 3px color-mix(in srgb, var(--warn) 22%, transparent); }
+.llm-dot.mute { background: var(--fg-faint); }
+.llm-main { min-width: 0; flex: 1; }
+.llm-t { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.llm-t b { font-size: 13px; }
+.llm-acts { flex: 0 0 auto; display: flex; gap: 6px; align-items: center; }
+.llm-speed {
+  display: inline-flex; align-items: baseline; gap: 6px;
+  padding: 5px 10px; border-radius: 7px;
+  background: color-mix(in srgb, var(--ok) 10%, var(--sunken));
+  border: 1px solid color-mix(in srgb, var(--ok) 30%, var(--line-soft));
+}

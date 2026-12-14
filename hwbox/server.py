@@ -26,6 +26,7 @@ from . import bench as B
 from . import collect as COL
 from . import disk as DK
 from . import health as HEALTH
+from . import modelbench as MB
 from . import priv as PRIV
 from . import report as R
 from . import report_html as RH
@@ -691,6 +692,19 @@ def api_tools():
 
 
 # ============================================================
+#  模型测试：内置推理算力基准 + 本地大模型运行时
+# ============================================================
+def api_modelbench():
+    """给前端一次拿全：内置基准口径 + LLM 运行时探测结果。"""
+    return {
+        "info": MB.info(),
+        "parts": [{"key": "single", "name": "单核推理"},
+                  {"key": "multi", "name": "多核推理"}],
+        "runtimes": MB.detect_llm(),
+    }
+
+
+# ============================================================
 #  外部工具：真装、真跑
 # ============================================================
 def _is_root():
@@ -1121,6 +1135,45 @@ def _bench_mount():
     return "/tmp"
 
 
+def job_modelbench(seconds=1.0):
+    """内置推理算力基准：单核 + 多核，归一化打分。"""
+    def fn(job):
+        job.set(0.05, "单核推理吞吐…")
+        sps, lat = MB.bench_single(max(0.4, seconds * 0.6), cancel=job.cancelled)
+        if job.cancelled():
+            return {"cancelled": True}
+        job.set(0.45, "多核推理吞吐…")
+        multi, minfo = MB.bench_multi(seconds, cancel=job.cancelled)
+        job.set(1.0, "完成")
+        sc = MB.score(sps, multi)
+        grade, desc, lvl = MB.grade(sc["model"])
+        macs = MB._macs()
+        return {
+            "raw": {"single": round(sps, 1), "multi": round(multi, 1),
+                    "latency_ms": round(lat, 2),
+                    "gflops_single": round(sps * macs * 2 / 1e9, 3),
+                    "gflops_multi": round(multi * macs * 2 / 1e9, 3),
+                    "mode": minfo.get("mode", ""), "cores": MB.info()["cores"]},
+            "parts": [{"name": "单核推理", "score": sc["single"]},
+                      {"name": "多核推理", "score": sc["multi"]}],
+            "total": sc["model"], "grade": grade, "desc": desc, "level": lvl,
+        }
+    return JOBS.start("modelbench", "模型算力基准", fn)
+
+
+def job_llm_speed(runtime, model=None):
+    """实测本地大模型 token/s；runtime 是 ollama / llama.cpp。"""
+    def fn(job):
+        job.set(0.05, "准备测速 %s…" % runtime)
+        res = MB.llm_speed(runtime, model=model, cancel=job.cancelled,
+                           on_progress=lambda m: job.set(0.3, m))
+        job.set(1.0, "完成")
+        if res.get("error"):
+            raise RuntimeError(res["error"])
+        return res
+    return JOBS.start("llm-speed", "大模型测速 · %s" % runtime, fn)
+
+
 def job_stress(seconds=30):
     def fn(job):
         import multiprocessing as mp
@@ -1309,6 +1362,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(api_net())
             if path == "/api/tools":
                 return self._json(api_tools())
+            if path == "/api/modelbench":
+                return self._json(api_modelbench())
             if path == "/api/live":
                 return self._json(api_live())
             if path == "/api/priv":
@@ -1377,6 +1432,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"job": job.snapshot()})
             if u.path == "/api/job/mem":
                 job = job_mem(float(body.get("seconds") or 1.0))
+                return self._json({"job": job.snapshot()})
+            if u.path == "/api/job/modelbench":
+                job = job_modelbench(float(body.get("seconds") or 1.0))
+                return self._json({"job": job.snapshot()})
+            if u.path == "/api/job/llm":
+                rt = (body.get("runtime") or "").strip()
+                if not rt:
+                    return self._err("缺少运行时名")
+                job = job_llm_speed(rt, model=(body.get("model") or None))
                 return self._json({"job": job.snapshot()})
             if u.path == "/api/job/stress":
                 job = job_stress(int(body.get("seconds") or 30))
