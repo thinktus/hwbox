@@ -30,12 +30,17 @@ NAV = [
     ("gpu", "显卡", False),
     ("net", "网络", True),
     ("sensor", "传感器", True),
+    ("pcie", "PCIe 拓扑", False),
     ("section", "测试"),
     ("bench", "跑分", False),
     ("stress", "压力测试", False),
+    ("model", "模型测试", False),
     ("suite", "综合测试", False),
+    ("acceptance", "一键验收", False),
+    ("screen", "屏幕测试", False),
     ("section", "输出"),
     ("report", "导出报告", False),
+    ("alerts", "告警审计", False),
 ]
 
 PAGE_KEYS = [x[0] for x in NAV if x[0] != "section"]
@@ -43,6 +48,40 @@ PAGE_KEYS = [x[0] for x in NAV if x[0] != "section"]
 
 class _Cancelled(Exception):
     """后台任务被用户按 x 终止。"""
+
+
+class _TaskJob(object):
+    """把 TUI 的 task 字典包成与网页端 Job 相同的接口，供 accept.run_acceptance 等复用。"""
+
+    def __init__(self, task):
+        self.task = task
+
+    @property
+    def progress(self):
+        try:
+            return float(self.task.get("pct") or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def cancelled(self):
+        return bool(self.task and self.task.get("cancel"))
+
+    def set(self, pct=None, msg=None):
+        if pct is not None:
+            try:
+                self.task["pct"] = max(0.0, min(1.0, float(pct)))
+            except (TypeError, ValueError):
+                pass
+        if msg is not None:
+            self.task["progress"] = str(msg)
+
+    def out(self, line):
+        buf = self.task.setdefault("log", [])
+        s = str(line).rstrip("\r\n")
+        if s:
+            buf.append(s)
+            if len(buf) > 120:
+                del buf[:60]
 
 
 def _terminate_proc(p):
@@ -295,6 +334,13 @@ class App(object):
         self.task_thread = None
         self._cache = {}
         self._cache_ts = {}
+        # 模型页状态：hf-mirror 搜索结果 / 下载输入
+        self.mstate = None
+        self._hf_searching = False
+        # 报告页：最近一次导出的文件路径
+        self.report_info = {}
+        # 后台线程（如模型搜索）完成后置 True，让主循环重绘
+        self.dirty = False
 
     # ── 页面调度 ──
     def page_key(self):
@@ -326,21 +372,31 @@ class App(object):
         if key == "memory":
             return P.memory(w)
         if key == "disk":
-            return P.disk(w, self.disk_sel)
+            return P.disk(w, self.disk_sel, self.task)
         if key == "gpu":
             return P.gpu(w)
         if key == "net":
-            return P.net(w)
+            return P.net(w, self.task)
         if key == "sensor":
             return P.sensor(w)
+        if key == "pcie":
+            return P.pcie_page(w)
         if key == "bench":
             return P.bench_page(w, self.task)
         if key == "stress":
             return P.stress_page(w, self.task)
+        if key == "model":
+            return P.model_page(w, self.task, self.mstate)
         if key == "suite":
             return P.suite_page(w)
+        if key == "acceptance":
+            return P.acceptance_page(w, self.task)
+        if key == "screen":
+            return P.screen_page(w)
+        if key == "alerts":
+            return P.alerts_page(w)
         if key == "report":
-            return P.report_page(w)
+            return P.report_page(w, self.task, self.report_info)
         return [paint("未知页面", T.mute)]
 
     # ── 绘制 ──
@@ -378,13 +434,25 @@ class App(object):
             else:
                 hint = " ↑↓ 选条目  Enter 执行  x 终止  Esc/q 返回 "
         elif key == "disk":
-            hint = " ↑↓ 切换页  ←→ 换设备  PgUp/PgDn 滚动  t 磁盘工具  q 退出 "
+            hint = " ↑↓ 切换页  ←→ 换设备  Enter 测速  PgUp/PgDn 滚动  t 磁盘工具  q 退出 "
+        elif key == "net":
+            hint = " ↑↓ 切换页  PgUp/PgDn 滚动  Enter 网卡测速  t 工具  q 退出 "
         elif key == "suite":
             hint = " ↑↓ 切换页  PgUp/PgDn 滚动  Enter 进入操作  q 退出 "
-        elif key in ("bench", "stress"):
+        elif key == "bench":
             hint = " ↑↓ 切换页  PgUp/PgDn 滚动  Enter 开始测试  q 退出 "
+        elif key == "stress":
+            hint = " ↑↓ 切换页  PgUp/PgDn 滚动  Enter CPU 压测  g GPU 烤机  q 退出 "
+        elif key == "model":
+            hint = " ↑↓ 切页  PgDn 滚动  Enter 基准 s 压测 l 测速 / 搜索 d 下载 q 退出 "
+        elif key == "acceptance":
+            hint = " ↑↓ 切换页  PgUp/PgDn 滚动  Enter 开始验收  q 退出 "
+        elif key == "screen":
+            hint = " ↑↓ 切换页  Enter 进入全屏屏幕测试  q 退出 "
+        elif key == "alerts":
+            hint = " ↑↓ 切换页  PgUp/PgDn 滚动  a 确认告警  q 退出 "
         elif key == "report":
-            hint = " ↑↓ 切换页  PgUp/PgDn 滚动  Enter 导出报告  q 退出 "
+            hint = " ↑↓ 切换页  Enter 文本  h HTML  p PDF  q 退出 "
         elif TL.cats_of_page(key):
             hint = " ↑↓ 切换页  PgUp/PgDn 滚动  t 工具装/跑  q 退出 "
         self.screen.render(self.page_title(), "", NAV, self.nav_idx,
@@ -517,6 +585,32 @@ class App(object):
             else:
                 self.notify("这一页没有专属工具，去「综合测试」页看看")
             return
+        key = self.page_key()
+        if key == "model":
+            if k in ("s", "S"):
+                self.start_modelstress()
+                return
+            if k in ("l", "L"):
+                self.start_llm_speed()
+                return
+            if k == "/":
+                self.start_hf_search()
+                return
+            if k in ("d", "D"):
+                self.start_download()
+                return
+        if key == "stress" and k in ("g", "G"):
+            self.start_gpustress()
+            return
+        if key == "alerts" and k in ("a", "A"):
+            self.ack_alert()
+            return
+        if key == "report" and k in ("h", "H"):
+            self.export_report("html")
+            return
+        if key == "report" and k in ("p", "P"):
+            self.export_report("pdf")
+            return
         if k in ("\r", "\n", " "):
             self.activate()
             return
@@ -533,8 +627,18 @@ class App(object):
             self.start_bench()
         elif key == "stress":
             self.start_stress()
+        elif key == "disk":
+            self.start_disk_speed()
+        elif key == "net":
+            self.start_nic()
+        elif key == "model":
+            self.start_modelbench()
+        elif key == "acceptance":
+            self.start_acceptance()
+        elif key == "screen":
+            self.run_screen_test()
         elif key == "report":
-            self.export_report()
+            self.export_report("txt")
         elif key == "suite":
             self.open_tools_actions("suite")
 
@@ -569,16 +673,16 @@ class App(object):
                 acts.append({"name": t["name"], "kind": "blocked",
                              "label": "等「%s」就绪" % t["blocked_by"],
                              "reason": t.get("why_not") or ""})
+            elif not t.get("installed") and TL.recipe_for(t["name"]):
+                # 有一键配方的（驱动 / CUDA / DCGM / STREAM / UnixBench…）优先走配方，
+                # 跟网页端一致：源里的包可能只是壳或版本太旧，甚至源里根本没有
+                miss = TL.recipe_need_missing(t["name"])
+                acts.append({"name": t["name"], "kind": "recipe",
+                             "label": TL.recipe_label(t["name"], miss)})
             elif not t.get("installed") and t.get("pkg_here") and t.get("bulk"):
                 acts.append({"name": t["name"], "kind": "install",
                              "pkgs": [t["pkg_here"]],
                              "label": "安装 %s" % t["pkg_here"]})
-            elif not t.get("installed") and TL.recipe_for(t["name"]):
-                # 源里没有、但能拉源码编译的（STREAM / UnixBench / cuda_memtest…）：
-                # SSH 场景下没有网页界面，这里不给入口就只能自己去 clone + make
-                miss = TL.recipe_need_missing(t["name"])
-                acts.append({"name": t["name"], "kind": "recipe",
-                             "label": TL.recipe_label(t["name"], miss)})
         self.tool_acts = acts
         self.tool_idx = 0
         self.tool_show_log = False
@@ -801,6 +905,28 @@ class App(object):
             if term:
                 term.resume()
         return (pw or "").strip()
+
+    def ask_line(self, prompt=""):
+        """暂停界面读一行普通文本（网卡对端、模型搜索 / 下载）。取消返回 None。"""
+        term = getattr(self, "_term", None)
+        out = sys.stdout
+        if term:
+            term.pause()
+        try:
+            out.write("\x1b[2J\x1b[H")
+            out.write(" " + prompt)
+            out.flush()
+            line = sys.stdin.readline()
+            if line == "":
+                return None
+            return line.strip()
+        except (KeyboardInterrupt, EOFError):
+            return None
+        except Exception:
+            return None
+        finally:
+            if term:
+                term.resume()
 
     def _task_log(self, line):
         """任务输出：留最近 120 行给操作页实时显示。"""
@@ -1062,14 +1188,605 @@ class App(object):
                 self.task["running"] = False
         self._run_task("压力测试", work, kind="stress")
 
-    def export_report(self):
+    # ── 磁盘测速 ──
+    def start_disk_speed(self):
+        if self.task and self.task.get("running"):
+            self.notify("已有任务在跑，等它结束")
+            return
+        try:
+            disks = DK.list_disks()
+        except Exception:
+            disks = []
+        if not disks:
+            self.notify("未检测到物理磁盘", 4)
+            return
+        d = disks[min(self.disk_sel, len(disks) - 1)]
+        node = d["node"]
+        work, mount = DK.writable_dir(node)
+        if not work:
+            self.notify("%s 挂载在 %s，当前用户不可写；换一块盘或用 sudo hwbox" %
+                        (node, mount or "?"), 6)
+            return
+        title = "磁盘测速 · " + node
+
+        def fn():
+            task = self.task
+            job = _TaskJob(task)
+            try:
+                job.set(0.0, "顺序写入 64 MB…")
+                seq = B.disk_seq(work, size_mb=64, cancel=job.cancelled,
+                                 on_progress=lambda what, p: job.set(p * 0.7, "%s中…" % what))
+                if job.cancelled():
+                    task["cancelled"] = True
+                    return
+                job.set(0.72, "4K 随机读写…")
+                rnd = B.disk_rand(work, size_mb=32, cancel=job.cancelled)
+                if job.cancelled():
+                    task["cancelled"] = True
+                    return
+                job.set(1.0, "完成")
+                res = {"node": node, "mount": mount, "dir": work, "seq": seq, "rand": rnd,
+                       "score": B.score_disk(seq.get("write"), seq.get("read"))}
+                task["result"] = res
+                try:
+                    from . import state as ST
+                    ST.record_result("speed", title, res)
+                except Exception:
+                    pass
+            except KeyboardInterrupt:
+                task["cancelled"] = True
+            except Exception as e:
+                task["error"] = str(e)
+            finally:
+                task["running"] = False
+        self._run_task(title, fn, kind="speed")
+
+    # ── 网卡打流测速 ──
+    def start_nic(self):
+        if self.task and self.task.get("running"):
+            self.notify("已有任务在跑，等它结束")
+            return
+        from . import netbench as NB
+        spec = self.ask_line("对端地址 host[:port]（另一台机器先运行 hwbox --bw-server）：")
+        if spec is None:
+            self.notify("已取消网卡测速")
+            return
+        spec = spec.strip()
+        if not spec:
+            self.notify("已取消网卡测速")
+            return
+        host, port = spec, NB.DEFAULT_PORT
+        if ":" in spec:
+            h, _, p = spec.rpartition(":")
+            host = h.strip()
+            try:
+                port = int(p)
+            except (TypeError, ValueError):
+                self.notify("端口不合法：%s" % p, 4)
+                return
+        if not host:
+            self.notify("缺少对端地址", 4)
+            return
+        if not (1 <= port <= 65535):
+            self.notify("端口必须在 1~65535", 4)
+            return
+        title = "网卡测速 → %s:%d" % (host, port)
+
+        def fn():
+            task = self.task
+            job = _TaskJob(task)
+            try:
+                res = NB.run_client(host, port=port, seconds=5.0, iface="",
+                                    on_progress=lambda m: job.set(None, m),
+                                    cancel=job.cancelled)
+                if res.get("cancelled") or job.cancelled():
+                    task["cancelled"] = True
+                    return
+                if res.get("error"):
+                    task["error"] = res["error"]
+                    return
+                job.set(1.0, "完成：%.2f Gbps（%.0f MB/s）" % (
+                    float(res.get("gbps") or 0), float(res.get("mb_s") or 0)))
+                task["result"] = res
+                try:
+                    from . import state as ST
+                    ST.record_result("nic", title, res)
+                except Exception:
+                    pass
+            except Exception as e:
+                task["error"] = str(e)
+            finally:
+                task["running"] = False
+        self._run_task(title, fn, kind="nic")
+
+    # ── GPU 烤机（内嵌 gpustress） ──
+    def start_gpustress(self):
+        if self.task and self.task.get("running"):
+            self.notify("已有任务在跑，等它结束")
+            return
+        from . import gpustress as GP
+        try:
+            gi = GP.info()
+        except Exception as e:
+            self.notify("读取 gpustress 状态失败：%s" % str(e)[:50], 5)
+            return
+        if not gi.get("available"):
+            self.notify(gi.get("ready_reason") or "缺少内置 gpustress 二进制", 6)
+            return
+        if not gi.get("ready"):
+            self.notify("NVIDIA 驱动未就绪：%s" %
+                        (gi.get("driver_reason") or "nvidia-smi 连不上显卡"), 8)
+            return
+        try:
+            opts = GP.parse_opts({"mode": "stress", "seconds": 60})
+        except ValueError as e:
+            self.notify(str(e), 4)
+            return
+        title = "GPU 烤机 · %s · %d 秒" % (GP.mode_name(opts["mode"]), opts["seconds"])
+
+        def fn():
+            task = self.task
+            job = _TaskJob(task)
+            workdir = tempfile.mkdtemp(prefix="hwbox-gpustress-")
+            proc = None
+            try:
+                jpath = os.path.join(workdir, "result.json")
+                argv = GP.build_argv(opts, jpath)
+                job.set(0.01, "启动 gpustress：%s，%d 秒" % (
+                    GP.mode_name(opts["mode"]), opts["seconds"]))
+                t0 = time.time()
+                proc = subprocess.Popen(
+                    argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT, text=True, errors="replace",
+                    bufsize=1, start_new_session=(os.name == "posix"))
+                task["proc"] = proc
+
+                def pump():
+                    try:
+                        for line in proc.stdout:
+                            self._task_log(line.rstrip("\n"))
+                    except Exception:
+                        pass
+
+                th = threading.Thread(target=pump, daemon=True)
+                th.start()
+                limit = opts["seconds"] + 180
+                while proc.poll() is None:
+                    if task.get("cancel"):
+                        _terminate_proc(proc)
+                        task["cancelled"] = True
+                        break
+                    el = time.time() - t0
+                    if el > limit:
+                        _terminate_proc(proc)
+                        task["error"] = "gpustress 超时（%d 秒）" % limit
+                        break
+                    job.set(min(0.99, el / max(1, opts["seconds"])),
+                            "GPU 烤机中 %d 秒 / 共 %d 秒" % (int(el), opts["seconds"]))
+                    time.sleep(0.2)
+                code = proc.wait()
+                th.join(timeout=1.0)
+                if task.get("cancelled") or task.get("cancel"):
+                    task["cancelled"] = True
+                    return
+                if task.get("error"):
+                    return
+                res = GP.read_result(jpath)
+                if not res:
+                    reason = GP.fail_reason("\n".join(task.get("log") or []))
+                    if code != 0:
+                        task["error"] = reason or ("gpustress 退出码 %d" % code)
+                    else:
+                        task["error"] = "gpustress 结束但没有产出结果 JSON（退出码 0）"
+                    return
+                gpus = res.get("gpus") or []
+                failed = [g for g in gpus
+                          if str(g.get("verdict") or "").upper() != "PASS"]
+                ok = code == 0 and not failed
+                out = {
+                    "code": code, "mode": opts["mode"],
+                    "mode_name": GP.mode_name(opts["mode"]),
+                    "seconds": opts["seconds"],
+                    "options": dict({k: v for k, v in opts.items() if k != "loads"},
+                                    loads=opts["loads"]),
+                    "elapsed": round(time.time() - t0, 1),
+                    "gpus": gpus, "ok": ok,
+                }
+                job.set(1.0, "完成：%s" % ("全部 PASS" if ok
+                                          else "有 FAIL / 异常（退出码 %d）" % code))
+                task["result"] = out
+                try:
+                    from . import state as ST
+                    ST.record_result("gpustress", title, out)
+                except Exception:
+                    pass
+            except Exception as e:
+                task["error"] = str(e)
+            finally:
+                task["running"] = False
+                shutil.rmtree(workdir, ignore_errors=True)
+        self._run_task(title, fn, kind="gpustress")
+
+    # ── 一键验收 ──
+    def start_acceptance(self):
+        if self.task and self.task.get("running"):
+            self.notify("已有任务在跑，等它结束")
+            return
+
+        def fn():
+            task = self.task
+            job = _TaskJob(task)
+            try:
+                from . import accept as ACCEPT
+                try:
+                    res = ACCEPT.run_acceptance(job, {})
+                except ACCEPT.Cancelled:
+                    res = {"cancelled": True}
+                if res.get("cancelled") or task.get("cancel") or job.cancelled():
+                    task["cancelled"] = True
+                    return
+                job.set(1.0, "验收完成")
+                task["result"] = res
+            except Exception as e:
+                task["error"] = str(e) or e.__class__.__name__
+            finally:
+                task["running"] = False
+        self._run_task("一键验收", fn, kind="acceptance")
+
+    # ── 模型测试 ──
+    def start_modelbench(self):
+        if self.task and self.task.get("running"):
+            self.notify("已有任务在跑，等它结束")
+            return
+
+        def fn():
+            task = self.task
+            job = _TaskJob(task)
+            try:
+                from . import modelbench as MB
+                job.set(0.05, "单核推理吞吐…")
+                sps, lat = MB.bench_single(0.6, cancel=job.cancelled)
+                if job.cancelled():
+                    task["cancelled"] = True
+                    return
+                job.set(0.45, "多核推理吞吐…")
+                multi, minfo = MB.bench_multi(1.0, cancel=job.cancelled)
+                if job.cancelled():
+                    task["cancelled"] = True
+                    return
+                sc = MB.score(sps, multi)
+                grade, desc, lvl = MB.grade(sc["model"])
+                macs = MB._macs()
+                out = {
+                    "raw": {"single": round(sps, 1), "multi": round(multi, 1),
+                            "latency_ms": round(lat, 2),
+                            "gflops_single": round(sps * macs * 2 / 1e9, 3),
+                            "gflops_multi": round(multi * macs * 2 / 1e9, 3),
+                            "mode": minfo.get("mode", ""), "cores": MB.info()["cores"]},
+                    "parts": [{"name": "单核推理", "score": sc["single"]},
+                              {"name": "多核推理", "score": sc["multi"]}],
+                    "total": sc["model"], "grade": grade, "desc": desc, "level": lvl,
+                }
+                job.set(1.0, "完成")
+                task["result"] = out
+                try:
+                    from . import state as ST
+                    ST.record_result("modelbench", "模型算力基准", out)
+                except Exception:
+                    pass
+            except Exception as e:
+                task["error"] = str(e)
+            finally:
+                task["running"] = False
+        self._run_task("模型算力基准", fn, kind="modelbench")
+
+    def start_modelstress(self, seconds=30):
+        if self.task and self.task.get("running"):
+            self.notify("已有任务在跑，等它结束")
+            return
+        seconds = int(seconds)
+
+        def fn():
+            task = self.task
+            job = _TaskJob(task)
+            try:
+                from . import modelbench as MB
+                job.set(0.01, "准备启动推理进程…")
+
+                def on_update(res):
+                    live = res.get("live") or {}
+                    el = live.get("elapsed") or 0.0
+                    temp = live.get("temp")
+                    task["model_live"] = live
+                    job.set(min(0.99, el / max(1, seconds)),
+                            "满载 %d 秒 / 共 %d 秒 · %.0f 样本/s · 温度 %s" % (
+                                int(el), seconds, live.get("sps") or 0.0,
+                                ("%.0f°C" % temp) if temp else "—"))
+
+                res = MB.stress(seconds=seconds, cancel=job.cancelled,
+                                on_update=on_update)
+                if job.cancelled() or res.get("cancelled"):
+                    task["cancelled"] = True
+                    return
+                job.set(1.0, "完成")
+                task["result"] = res
+                try:
+                    from . import state as ST
+                    ST.record_result("modelstress", "模型压力测试", res)
+                except Exception:
+                    pass
+            except Exception as e:
+                task["error"] = str(e)
+            finally:
+                task["running"] = False
+        self._run_task("模型压力测试", fn, kind="modelstress")
+
+    def start_llm_speed(self):
+        if self.task and self.task.get("running"):
+            self.notify("已有任务在跑，等它结束")
+            return
+        try:
+            rts = P._model_runtimes()
+        except Exception:
+            rts = []
+        ready = [r for r in (rts or []) if r.get("speed_ready")]
+        if not ready:
+            self.notify("没有可测速的本地大模型运行时（需装 llama.cpp / vLLM 并备好模型）", 6)
+            return
+        rt = ready[0]
+        rid = rt.get("id")
+        rname = rt.get("name") or rid
+        title = "大模型测速 · %s" % rname
+
+        def fn():
+            task = self.task
+            job = _TaskJob(task)
+            try:
+                from . import modelbench as MB
+                job.set(0.05, "准备测速 %s…" % rname)
+                res = MB.llm_speed(rid, model=None, cancel=job.cancelled,
+                                   on_progress=lambda m: job.set(0.3, m))
+                if job.cancelled():
+                    task["cancelled"] = True
+                    return
+                if not isinstance(res, dict):
+                    task["error"] = "测速没有返回结果"
+                    return
+                if res.get("error"):
+                    task["error"] = str(res["error"])
+                    return
+                job.set(1.0, "完成")
+                task["result"] = res
+                try:
+                    from . import state as ST
+                    ST.record_result("llm-speed", title, res)
+                except Exception:
+                    pass
+            except Exception as e:
+                task["error"] = str(e)
+            finally:
+                task["running"] = False
+        self._run_task(title, fn, kind="llm-speed")
+
+    def start_hf_search(self):
+        if self._hf_searching:
+            self.notify("正在搜索，稍等…")
+            return
+        q = self.ask_line("搜索 hf-mirror 模型（留空列出热门模型）：")
+        if q is None:
+            self.notify("已取消搜索")
+            return
+        self._hf_searching = True
+        self.notify("正在搜索 hf-mirror：%s" % (q or "热门模型"), 3)
+
+        def work():
+            try:
+                from . import modelbench as MB
+                res = MB.hf_search(q, limit=24)
+                self.mstate = {"query": res.get("query") or q,
+                               "items": res.get("items") or [], "error": None}
+                self.notify("搜索完成：%d 个结果（按 d 下载）" % len(self.mstate["items"]), 4)
+            except Exception as e:
+                self.mstate = {"query": q, "items": [], "error": str(e)[:200]}
+                self.notify("搜索失败：%s" % str(e)[:60], 5)
+            finally:
+                self._hf_searching = False
+                self.dirty = True
+        threading.Thread(target=work, daemon=True).start()
+
+    def start_download(self):
+        if self.task and self.task.get("running"):
+            self.notify("已有任务在跑，等它结束")
+            return
+        spec = self.ask_line("下载模型 owner/name [文件名 ...]（不写文件名下整个仓库）：")
+        if spec is None or not spec.strip():
+            self.notify("已取消下载")
+            return
+        parts = spec.split()
+        repo_in = parts[0]
+        files = parts[1:] or None
+        try:
+            from . import modelbench as MB
+            repo = MB.check_repo(repo_in)
+        except Exception as e:
+            self.notify("仓库名不合法：%s" % str(e)[:60], 5)
+            return
+        title = "模型下载 · %s" % repo.split("/", 1)[-1]
+
+        def fn():
+            task = self.task
+            job = _TaskJob(task)
+            try:
+                from . import modelbench as MB
+                job.set(0.0, "连接 hf-mirror 读取文件列表…")
+
+                def on_prog(p):
+                    total = p.get("total") or 0
+                    done = p.get("done") or 0
+                    spd = p.get("speed") or 0
+                    pct = (float(done) / total) if total else 0.0
+                    job.set(min(0.999, pct), "下载 %s（%d/%d）· %s / %s · %s/s" % (
+                        p.get("file") or "", p.get("index") or 0,
+                        p.get("count") or 0, U.fmt_bytes(done), U.fmt_bytes(total),
+                        U.fmt_bytes(spd) if spd else "—"))
+
+                res = MB.download(repo, files=files, cancel=job.cancelled,
+                                  on_progress=on_prog)
+                if job.cancelled() or (isinstance(res, dict) and res.get("cancelled")):
+                    task["cancelled"] = True
+                    return
+                job.set(1.0, "完成：%s · %d 个文件 · %s" % (
+                    res.get("path") or "", res.get("count") or 0,
+                    U.fmt_bytes(res.get("bytes") or 0)))
+                task["result"] = res
+                try:
+                    P.invalidate_model_cache()
+                except Exception:
+                    pass
+            except Exception as e:
+                task["error"] = str(e)
+            finally:
+                task["running"] = False
+        self._run_task(title, fn, kind="download")
+
+    # ── 告警确认 ──
+    def ack_alert(self):
+        try:
+            from . import alerts as AL
+            cfg = AL.load_config()
+            active = AL.cached_current(cfg)
+        except Exception as e:
+            self.notify("读取告警失败：%s" % str(e)[:50], 4)
+            return
+        unacked = [a for a in active if not a.get("acked")]
+        if not unacked:
+            self.notify("没有未确认的告警")
+            return
+        a = unacked[0]
+        try:
+            AL.acknowledge(a.get("id"))
+        except Exception as e:
+            self.notify("确认失败：%s" % str(e)[:50], 4)
+            return
+        self.notify("已确认告警：%s" % (a.get("title") or a.get("id")), 4)
+
+    # ── 报告导出 ──
+    def export_report(self, fmt="txt"):
+        if fmt == "pdf":
+            self.start_report_pdf()
+            return
+        if fmt == "html":
+            path = os.path.expanduser("~/hwbox-report.html")
+            try:
+                from . import report_html as RH
+                RH.build(path)
+                self.report_info["html"] = path
+                self.report_info.pop("error", None)
+                self.notify("已保存 HTML 到 " + path, 5)
+            except Exception as e:
+                self.report_info["error"] = str(e)
+                self.notify("导出 HTML 失败：" + str(e)[:60], 4)
+            return
         path = os.path.expanduser("~/hwbox-report.txt")
         try:
             from . import report as R
             R.build(path)
+            self.report_info["txt"] = path
+            self.report_info.pop("error", None)
             self.notify("已保存到 " + path, 5)
         except Exception as e:
-            self.notify("导出失败：" + str(e), 4)
+            self.report_info["error"] = str(e)
+            self.notify("导出失败：" + str(e)[:60], 4)
+
+    def start_report_pdf(self):
+        if self.task and self.task.get("running"):
+            self.notify("已有任务在跑，等它结束")
+            return
+
+        def fn():
+            task = self.task
+            job = _TaskJob(task)
+            html_path = os.path.expanduser("~/hwbox-report.html")
+            pdf_path = os.path.expanduser("~/hwbox-report.pdf")
+            try:
+                from . import report_html as RH
+                job.set(0.15, "生成 HTML 报告…")
+                RH.build(html_path)
+                self.report_info["html"] = html_path
+                job.set(0.45, "调用浏览器打印 PDF…")
+                ok, why = RH.to_pdf(html_path, pdf_path, timeout=90)
+                if not ok:
+                    raise RuntimeError(why)
+                job.set(1.0, "完成")
+                task["result"] = {"pdf": pdf_path, "html": html_path}
+                self.report_info["pdf"] = pdf_path
+                self.report_info.pop("error", None)
+            except Exception as e:
+                task["error"] = str(e)
+                self.report_info["error"] = str(e)
+            finally:
+                task["running"] = False
+        self._run_task("导出 PDF 报告", fn, kind="report")
+
+    # ── 屏幕测试（终端全屏纯色 / 灰阶 / 彩条） ──
+    def run_screen_test(self):
+        if not (sys.stdin.isatty() and sys.stdout.isatty()):
+            self.notify("屏幕测试需要在交互式终端里运行")
+            return
+        try:
+            cols, rows = shutil.get_terminal_size((80, 24))
+        except Exception:
+            cols, rows = 80, 24
+        cols = max(20, cols)
+        rows = max(8, rows)
+        out = sys.stdout
+        frames = [
+            ("纯白", "solid", (255, 255, 255)),
+            ("纯黑", "solid", (0, 0, 0)),
+            ("红", "solid", (255, 0, 0)),
+            ("绿", "solid", (0, 255, 0)),
+            ("蓝", "solid", (0, 0, 255)),
+            ("灰阶", "gray", None),
+            ("RGB 彩条", "bars", None),
+        ]
+        bars = [(255, 0, 0), (0, 255, 0), (0, 0, 255), (0, 255, 255),
+                (255, 0, 255), (255, 255, 0), (255, 255, 255)]
+        try:
+            out.write("\x1b[?25l")
+            for i, (name, kind, rgb) in enumerate(frames):
+                out.write("\x1b[0m\x1b[2J")
+                if kind == "solid":
+                    out.write("\x1b[48;2;%d;%d;%dm" % rgb)
+                    out.write((" " * cols + "\n") * rows)
+                elif kind == "gray":
+                    for y in range(rows):
+                        v = int(round(y * 255.0 / max(1, rows - 1)))
+                        out.write("\x1b[48;2;%d;%d;%dm" % (v, v, v))
+                        out.write(" " * cols + "\n")
+                else:
+                    for _y in range(rows):
+                        line = []
+                        for x in range(cols):
+                            j = min(len(bars) - 1, int(x * len(bars) / cols))
+                            r, g, b = bars[j]
+                            line.append("\x1b[48;2;%d;%d;%dm " % (r, g, b))
+                        out.write("".join(line) + "\n")
+                out.write("\x1b[0m\x1b[1;1H\x1b[7m %s（%d/%d） 任意键下一个 · q/Esc 退出 \x1b[0m" % (
+                    name, i + 1, len(frames)))
+                out.flush()
+                while True:
+                    k = read_key(0.5)
+                    if k is not None:
+                        break
+                    if not self.running:
+                        k = "q"
+                        break
+                if k in ("q", "Q", "\x1b", "\x03"):
+                    break
+        finally:
+            out.write("\x1b[0m\x1b[2J\x1b[H")
+            out.flush()
+        self.notify("已退出屏幕测试", 3)
 
     # ── 主循环 ──
     def run(self):
@@ -1112,7 +1829,8 @@ class App(object):
                             break
                         self.draw()
                         continue
-                    if live:
+                    if live or self.dirty:
+                        self.dirty = False
                         self.draw()
                     elif self._msg_shown and not (self.message
                                                   and time.time() < self.msg_until):

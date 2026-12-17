@@ -271,6 +271,18 @@ def cpu(w):
         if missing:
             note += "；缺 " + " ".join(missing)
         L.append(paint(note, T.dim))
+    try:
+        procs = COL.top_procs(8)
+    except Exception:
+        procs = []
+    if procs:
+        L += _gap()
+        L += [section("占用最高的进程", w)]
+        rows = [[str(p.get("pid") or "—"), "%s%%" % p.get("cpu", "—"),
+                 "%s%%" % p.get("mem", "—"),
+                 U.dtrunc(str(p.get("name") or ""), max(8, w - 30))] for p in procs]
+        L += table([Col("PID", "r", minw=7), Col("CPU", "r", minw=6),
+                    Col("内存", "r", minw=6), Col("名称", flex=True)], rows, w)
     L += related_tools("cpu", w)
     return L
 
@@ -364,7 +376,7 @@ def memory(w):
 # ============================================================
 #  磁盘
 # ============================================================
-def disk(w, sel=0):
+def disk(w, sel=0, task=None):
     L = []
     disks = DK.list_disks()
     if not disks:
@@ -499,8 +511,75 @@ def disk(w, sel=0):
                     Col("挂载点", flex=True)], rows, w)
     else:
         L.append(paint("  没有分区表", T.mute))
+    L += _gap()
+
+    # 内置磁盘测速（顺序读写 + 4K 随机），跟网页版磁盘页同一套 bench 口径
+    L += [section("磁盘测速（%s）" % dev, w)]
+    mine = bool(task and task.get("kind") == "speed")
+    if mine and task.get("running"):
+        pct = task.get("pct")
+        L.append(paint(" ● 测速中：", T.warn) +
+                 paint(str(task.get("progress") or "准备中…"), T.head))
+        if pct is not None:
+            L.append(" " + bar(max(0.0, min(1.0, float(pct))) * 100,
+                               max(18, min(46, w - 18))) +
+                     paint("  %d%%" % int(float(pct) * 100), T.head))
+        L.append(paint(" 按 x 可终止", T.dim))
+    elif mine and task.get("error"):
+        L.append(paint(" 测速失败：" + str(task["error"]), T.bad))
+        L.append(paint(" 按 Enter 重试", T.head))
+    elif mine and task.get("cancelled"):
+        L.append(paint(" ■ 已终止测速（未跑完）", T.warn))
+        L.append(paint(" 按 Enter 重试", T.head))
+    elif mine and isinstance(task.get("result"), dict):
+        _disk_speed_block(L, task["result"], w)
+    else:
+        try:
+            from . import state as ST
+            last = ST.result_for("speed")
+        except Exception:
+            last = None
+        if last and isinstance(last.get("data"), dict):
+            L.append(paint(" 最近一次测速（%s）：" % (last.get("time") or ""), T.mute))
+            _disk_speed_block(L, last["data"], w, compact=True)
+        else:
+            L.append(paint(" 按 Enter 对选中磁盘做测速（顺序 64 MB + 4K 随机 32 MB，只写临时文件）",
+                           T.mute))
+        L.append(paint(" 测速会在选定磁盘的可写目录写临时文件，测完自动清理", T.dim))
     L += related_tools("disk", w)
     return L
+
+
+def _disk_speed_block(L, res, w, compact=False):
+    """磁盘测速结果：顺序读写 MB/s、4K 随机读写 IOPS、得分。"""
+    seq = res.get("seq") or {}
+    rnd = res.get("rand") or {}
+    if res.get("node") and not compact:
+        L.append(paint(" 设备 %s  挂载 %s  目录 %s" % (
+            res.get("node") or "—", res.get("mount") or "—", res.get("dir") or "—"), T.dim))
+    err = seq.get("error") or rnd.get("error")
+    if err:
+        L.append(paint(" 测速错误：" + str(err), T.bad))
+    pairs = [
+        ("顺序读", "%.0f MB/s" % seq["read"] if seq.get("read") else "—"),
+        ("顺序写", "%.0f MB/s" % seq["write"] if seq.get("write") else "—"),
+        ("4K 随机读", "%.0f IOPS" % rnd["read_iops"] if rnd.get("read_iops") else "—"),
+        ("4K 随机写", "%.0f IOPS" % rnd["write_iops"] if rnd.get("write_iops") else "—"),
+    ]
+    if res.get("score") is not None:
+        pairs.append(("得分", "%s 分" % res["score"]))
+    # 两列排开，窄屏单列
+    if w >= 68:
+        for i in range(0, len(pairs), 2):
+            left = pairs[i]
+            right = pairs[i + 1] if i + 1 < len(pairs) else None
+            line = paint(" " + U.dfit(left[0], 10), T.mute) + paint(left[1], T.head)
+            if right:
+                line += paint("    " + U.dfit(right[0], 10), T.mute) + paint(right[1], T.head)
+            L.append(line)
+    else:
+        for k, v in pairs:
+            L.append(paint(" " + U.dfit(k, 10), T.mute) + paint(v, T.head))
 
 
 # ============================================================
@@ -547,6 +626,95 @@ def gpu(w):
     else:
         L += [section("驱动", w)]
         L.append(paint(" 未检测到 NVIDIA 驱动（nvidia-smi 不可用）", T.mute))
+
+    # ── DCGM 指标 / 内置 NVML 直采 ──
+    try:
+        from . import dcgm as DCGM
+        dc = DCGM.sample()
+    except Exception as e:
+        dc = {"installed": False, "ready": False, "error": str(e), "gpus": []}
+    L += _gap()
+    if dc.get("installed") and dc.get("ready") and dc.get("gpus"):
+        L += [section("DCGM 指标 / NVML 直采（%d 块）" % len(dc["gpus"]), w)]
+        drow = []
+        warn_notes = []
+        for i, g in enumerate(dc["gpus"]):
+            gid = g.get("gpu", i)
+            temp, power, util = g.get("temp"), g.get("power"), g.get("gpu_util")
+            used, total = g.get("mem_used"), g.get("mem_total")
+            mem = ("%.1f / %.1f GB" % (used / 1024.0, total / 1024.0)
+                   if used is not None and total is not None else "—")
+            replay = g.get("replay")
+            lg, lw = g.get("link_gen"), g.get("link_width")
+            mlg, mlw = g.get("max_link_gen"), g.get("max_link_width")
+            if lg and lw:
+                link_txt = "Gen%s x%s" % (lg, lw)
+                if mlw and lw < mlw:
+                    warn_notes.append("GPU%s PCIe 链路宽度 x%s < 上限 x%s" % (gid, lw, mlw))
+                    link = (link_txt, T.warn)
+                elif mlg and lg < mlg:
+                    link = (link_txt, T.warn)
+                else:
+                    link = (link_txt, T.ok)
+            else:
+                link = ("—", T.mute)
+            if replay is not None and replay > 0:
+                warn_notes.append("GPU%s PCIe Replay 计数为 %s（持续增长需查链路）" % (gid, replay))
+            rep_cell = ("—", T.mute)
+            if replay is not None:
+                rep_cell = (str(replay), T.warn if replay else None)
+            drow.append([
+                str(gid),
+                ("%s °C" % temp) if temp is not None else "—",
+                ("%.0f W" % power) if power is not None else "—",
+                ("%s %%" % util) if util is not None else "—",
+                mem, rep_cell, link,
+            ])
+        L += table([Col("#", "r", minw=2), Col("温度", "r", minw=7),
+                    Col("功耗", "r", minw=7), Col("利用率", "r", minw=7),
+                    Col("显存 用/总", "r", minw=15), Col("Replay", "r", minw=7),
+                    Col("链路", minw=9)], drow, w)
+        src = dc.get("source") or "dcgmi"
+        note = " 数据源：%s" % src
+        if dc.get("dcgm_error"):
+            note += "（DCGM 未就绪：%s）" % dc["dcgm_error"]
+        L.append(paint(note, T.dim))
+        for msg in warn_notes[:4]:
+            L.append(paint(" ! " + msg, T.warn))
+    else:
+        L += [section("DCGM / NVML", w)]
+        L += _para(dc.get("error") or "未安装 DCGM，且内置 NVML 直采不可用", w, T.mute)
+
+    # ── GPU PCIe 链路（sysfs，不依赖 DCGM） ──
+    try:
+        from . import pcie as PCIE
+        gl = PCIE.topology().get("gpus") or []
+    except Exception:
+        gl = []
+    if gl:
+        L += _gap()
+        L += [section("GPU PCIe 链路（%d）" % len(gl), w)]
+        prow = []
+        for d in gl:
+            cur = "%s / x%s" % (d.get("link_speed") or "—", d.get("link_width") or "—")
+            mx = "%s / x%s" % (d.get("max_speed") or "—", d.get("max_width") or "—")
+            if d.get("degraded"):
+                st = ("降级", T.bad)
+            elif d.get("speed_reduced"):
+                st = ("速率低（可能省电）", T.warn)
+            elif d.get("has_link"):
+                st = ("正常", T.ok)
+            else:
+                st = ("—", T.mute)
+            rep = d.get("replay_timeout")
+            rep_cell = ("—", T.mute)
+            if rep is not None:
+                rep_cell = (str(rep), T.warn if rep else None)
+            prow.append([d.get("short") or d.get("bdf"), U.dtrunc(d.get("name") or "", 26),
+                         cur, mx, rep_cell, st])
+        L += table([Col("BDF", minw=8), Col("名称", flex=True),
+                    Col("当前链路", minw=12), Col("上限", minw=12),
+                    Col("AER Replay", "r", minw=6), Col("状态", minw=6)], prow, w)
     L += related_tools("gpu", w)
     return L
 
@@ -554,7 +722,7 @@ def gpu(w):
 # ============================================================
 #  网络
 # ============================================================
-def net(w):
+def net(w, task=None):
     L = []
     ifaces = COL.net_ifaces()
     addrs = COL.net_addrs()
@@ -579,8 +747,92 @@ def net(w):
                 Col("累计 收/发", "r", minw=18)], rows, w)
     L += _gap()
     L += _para("说明：速率仅对有线网卡有效；虚拟接口无速率信息", w, T.dim)
+
+    # 网卡 PCIe 链路
+    try:
+        from . import pcie as PCIE
+        topo = PCIE.topology()
+        pmap = PCIE.iface_pci_map()
+        by_bdf = {x["bdf"]: x for x in topo.get("devices") or []}
+    except Exception:
+        pmap, by_bdf = {}, {}
+    links = []
+    for i in ifaces:
+        bdf = pmap.get(i["name"], "")
+        d = by_bdf.get(bdf)
+        if not d:
+            continue
+        if d.get("degraded"):
+            st = ("降级", T.bad)
+        elif d.get("speed_reduced"):
+            st = ("速率低", T.warn)
+        else:
+            st = ("正常", T.ok)
+        links.append([i["name"], bdf,
+                      "%s / x%s" % (d.get("link_speed") or "—", d.get("link_width") or "—"),
+                      "%s / x%s" % (d.get("max_speed") or "—", d.get("max_width") or "—"), st])
+    if links:
+        L += _gap()
+        L += [section("网卡 PCIe 链路（%d）" % len(links), w)]
+        L += table([Col("接口", minw=8), Col("BDF", minw=8), Col("当前链路", minw=12),
+                    Col("上限", minw=12), Col("状态", minw=6)], links, w)
+
+    # 内置网卡打流测速
+    L += _gap()
+    L += [section("内置网卡测速（TCP 打流）", w)]
+    mine = bool(task and task.get("kind") == "nic")
+    if mine and task.get("running"):
+        L.append(paint(" ● 测速中：", T.warn) +
+                 paint(str(task.get("progress") or "连接对端…"), T.head))
+        L.append(paint(" 按 x 可终止（对端需运行 hwbox --bw-server）", T.dim))
+    elif mine and task.get("error"):
+        L.append(paint(" 测速失败：" + str(task["error"]), T.bad))
+        L.append(paint(" 请确认对端已运行 hwbox --bw-server，端口未被防火墙拦截", T.dim))
+    elif mine and task.get("cancelled"):
+        L.append(paint(" ■ 已终止测速（未跑完）", T.warn))
+    elif mine and isinstance(task.get("result"), dict):
+        _nic_result_block(L, task["result"], w)
+    else:
+        try:
+            from . import state as ST
+            last = ST.result_for("nic")
+        except Exception:
+            last = None
+        if last and isinstance(last.get("data"), dict):
+            L.append(paint(" 最近一次测速（%s）：" % (last.get("time") or ""), T.mute))
+            _nic_result_block(L, last["data"], w)
+        else:
+            L.append(paint(" 按 Enter 输入对端 host[:port] 开始测速（另需一台机器运行 hwbox --bw-server）",
+                           T.head))
+            L.append(paint(" 同机可输入 127.0.0.1 测回环（不代表物理链路性能）", T.dim))
     L += related_tools("net", w)
     return L
+
+
+def _nic_result_block(L, res, w):
+    """内置网卡测速结果。"""
+    if res.get("error") and not res.get("gbps"):
+        L.append(paint(" 测速失败：" + str(res["error"]), T.bad))
+        return
+    pairs = [
+        ("吞吐", "%.2f Gbps" % float(res.get("gbps") or 0)),
+        ("发送速率", "%.0f MB/s" % float(res.get("mb_s") or 0)),
+        ("发送量", U.fmt_bytes(res.get("bytes") or 0)),
+        ("时长", "%s 秒" % res.get("seconds", "—")),
+        ("对端", "%s:%s" % (res.get("host", "—"), res.get("port", "—"))),
+        ("连接耗时", "%s ms" % (res.get("connect_ms", "—"))),
+    ]
+    for i in range(0, len(pairs), 2):
+        left = pairs[i]
+        right = pairs[i + 1] if i + 1 < len(pairs) else None
+        line = paint(" " + U.dfit(left[0], 8), T.mute) + paint(left[1], T.head)
+        if right:
+            line += paint("    " + U.dfit(right[0], 8), T.mute) + paint(right[1], T.head)
+        L.append(line)
+    if res.get("error"):
+        L.append(paint(" 中断：" + str(res["error"]), T.warn))
+    if str(res.get("host") or "") in ("127.0.0.1", "localhost", "::1"):
+        L.append(paint(" 注：对端是本机，测的是回环吞吐，不代表物理网卡/链路性能", T.dim))
 
 
 # ============================================================
@@ -735,9 +987,7 @@ def stress_page(w, task=None):
             L.append(paint(" 检测到频率下降，可能触及温度墙或功耗墙", T.warn))
         L.append("")
         L.append(paint(" 按 x 可提前终止", T.dim))
-        return L
-
-    if mine and task.get("cancelled"):
+    elif mine and task.get("cancelled"):
         L.append(paint(" ■ 已终止压力测试（未跑完）", T.warn))
         L.append("")
         if st.get("elapsed"):
@@ -748,14 +998,11 @@ def stress_page(w, task=None):
                      paint("%.0f °C" % st["temp_peak"], T.head))
         L.append("")
         L.append(paint(" 按 Enter 重新测试", T.head))
-        return L
-    if mine and task.get("error"):
+    elif mine and task.get("error"):
         L.append(paint(" 测试失败：" + str(task["error"]), T.bad))
         L.append("")
         L.append(paint(" 按 Enter 重新测试", T.head))
-        return L
-
-    if st.get("done"):
+    elif st.get("done"):
         L.append(paint(" ✓ 测试完成", T.ok))
         L.append("")
         rows = [("满载时长", "%.0f 秒" % st.get("seconds", 0)),
@@ -772,38 +1019,758 @@ def stress_page(w, task=None):
             L.append(paint(" " + mk + " ", mc) + paint(txt, mc))
         L.append("")
         L.append(paint(" 再按 Enter 重新测试", T.dim))
+    else:
+        L.append(paint(" 按 Enter 开始 60 秒 CPU 满载测试", T.head))
+        L.append("")
+        L.append(paint(" 说明：", T.mute))
+        L += _para("· 会让所有核心跑满，期间机器会变慢，生产环境慎用", w, T.warn, indent="   ")
+        L += _para("· 只跑本地计算，不写磁盘，不占网络", w, T.mute, indent="   ")
+        L += _para("· 建议先看一眼传感器页，确认温度起点正常", w, T.mute, indent="   ")
+
+    # ── GPU 烤机（内嵌 gpustress） ──
+    L += _gap()
+    L += [section("GPU 烤机（内嵌 gpustress）", w)]
+    try:
+        from . import gpustress as GP
+        gi = GP.info()
+    except Exception as e:
+        gi = {"available": False, "ready": False, "ready_reason": str(e), "gpus": []}
+    gm = bool(task and task.get("kind") == "gpustress")
+    gr = task if gm else None
+    if gr and gr.get("running"):
+        pct = gr.get("pct")
+        L.append(paint(" ● GPU 烤机中：", T.warn) +
+                 paint(str(gr.get("progress") or "运行中…"), T.head))
+        if pct is not None:
+            L.append(" " + bar(max(0.0, min(1.0, float(pct))) * 100,
+                               max(18, min(46, w - 18))) +
+                     paint("  %d%%" % int(float(pct) * 100), T.head))
+        tail = (gr.get("log") or [])[-3:]
+        for line in tail:
+            L.append(paint("   " + U.dtrunc(str(line), max(10, w - 4)), T.mute))
+        L.append(paint(" 按 x 可提前终止", T.dim))
+    elif gr and gr.get("error"):
+        L.append(paint(" GPU 烤机失败：" + str(gr["error"]), T.bad))
+        L.append(paint(" 按 g 重试（需 NVIDIA 驱动就绪）", T.head))
+    elif gr and gr.get("cancelled"):
+        L.append(paint(" ■ 已终止 GPU 烤机（未跑完）", T.warn))
+    elif gr and isinstance(gr.get("result"), dict):
+        _gpustress_block(L, gr["result"], w)
+    else:
+        try:
+            from . import state as ST
+            last = ST.result_for("gpustress")
+        except Exception:
+            last = None
+        if last and isinstance(last.get("data"), dict):
+            L.append(paint(" 最近一次（%s）：" % (last.get("time") or ""), T.mute))
+            _gpustress_block(L, last["data"], w, compact=True)
+        elif not gi.get("available"):
+            L.append(paint(" " + (gi.get("ready_reason") or "缺少内置 gpustress 二进制"), T.warn))
+        elif not gi.get("ready"):
+            L.append(paint(" 驱动未就绪：" + (gi.get("driver_reason") or "NVIDIA 驱动不可用"), T.warn))
+        else:
+            names = "、".join(g.get("name") or ("GPU %s" % g.get("index")) for g in (gi.get("gpus") or []))
+            L.append(paint(" 内嵌 gpustress 已就绪" + ("：" + names if names else ""), T.ok))
+            L.append(paint(" 按 g 运行 60 秒算力稳定性烤机（FP32/INT64/低精度 + 逐位校验）", T.head))
+            L.append(paint(" 显存坏块 / 带宽 / 跑分等完整模式在网页版压力测试页或显卡页外部工具",
+                           T.dim))
+    return L
+
+
+def _gpustress_block(L, res, w, compact=False):
+    """gpustress 结果：每卡温度/算力/带宽/校验结论。"""
+    mode = res.get("mode_name") or res.get("mode") or "gpustress"
+    head = " %s · %s 秒 · %s" % (mode, res.get("elapsed", "—"),
+                                 "全部 PASS" if res.get("ok") else "有 FAIL / 异常")
+    L.append(paint(head, T.ok if res.get("ok") else T.bad))
+    rows = []
+    for i, g in enumerate(res.get("gpus") or []):
+        def _num(k):
+            v = g.get(k)
+            if v in (None, -1, -1.0, ""):
+                return "—"
+            try:
+                return "%.2f" % float(v)
+            except (TypeError, ValueError):
+                return str(v)
+        verdict = str(g.get("verdict") or "")
+        try:
+            temp = "%.0f °C" % float(g.get("temp_max")) if g.get("temp_max") not in (None, "", -1) else "—"
+        except (TypeError, ValueError):
+            temp = str(g.get("temp_max") or "—")
+        rows.append([
+            str(g.get("gpu", g.get("index", i))),
+            temp,
+            _num("tflops_fp32") if g.get("tflops_fp32") not in (None, -1, -1.0) else _num("tflops_fp8"),
+            ("%.1f GB/s" % float(g["bw_gbs"])) if g.get("bw_gbs") not in (None, "", -1) else "—",
+            (verdict, T.ok if verdict.upper() == "PASS" else T.bad) if verdict else "—",
+        ])
+    if rows:
+        L.append("")
+        L += table([Col("#", "r", minw=2), Col("峰值温度", "r", minw=8),
+                    Col("FP32/FP8 TFLOPS", "r", minw=15), Col("显存带宽", "r", minw=10),
+                    Col("结论", minw=5)], rows, w)
+
+
+# ============================================================
+#  PCIe 拓扑
+# ============================================================
+def pcie_page(w):
+    try:
+        from . import pcie as PCIE
+        topo = PCIE.topology()
+    except Exception as e:
+        return [paint(" 读取 PCIe 拓扑失败：" + str(e), T.bad)]
+    devs = topo.get("devices") or []
+    sm = topo.get("summary") or {}
+    L = [section("PCIe 拓扑", w)]
+    if not devs:
+        L += _para("没有读到 PCIe 设备（需要 /sys/bus/pci/devices 与 pciutils；容器里可能被屏蔽）",
+                   w, T.mute)
+        return L
+    deg = sm.get("degraded") or 0
+    L.append(paint(" 设备 %d 个   带链路 %d 个   显卡/网卡 %d/%d   链路降级 " % (
+        sm.get("total", len(devs)), sm.get("with_link", 0), sm.get("gpus", 0),
+        sm.get("nics", 0)), T.mute) +
+        paint(str(deg), T.bad if deg else T.ok) +
+        paint("   速率低于上限 %d 个（可能空闲省电）" % (sm.get("speed_reduced") or 0), T.mute))
+    dl = sm.get("degraded_list") or []
+    if dl:
+        L.append("")
+        for x in dl[:6]:
+            L.append(paint(" ! 链路降级：%s %s（%s；当前 %s，上限 %s）" % (
+                x.get("bdf"), U.dtrunc(x.get("name") or "", 28),
+                x.get("reason") or "降级", x.get("current") or "—",
+                x.get("max") or "—"), T.bad))
+        if len(dl) > 6:
+            L.append(paint("   …另有 %d 个降级设备" % (len(dl) - 6), T.warn))
+    L.append("")
+
+    rows = []
+    for d in devs:
+        depth = min(int(d.get("depth") or 0), 4)
+        nm = ("  " * depth) + U.dtrunc(d.get("name") or "未知设备", 28)
+        if d.get("driver"):
+            nm = ("  " * depth) + "[" + d["driver"] + "] " + U.dtrunc(d.get("name") or "未知设备", 24)
+        if d.get("has_link"):
+            cur = "%s x%s" % (d.get("link_speed") or "—", d.get("link_width") or "—")
+            mx = "%s x%s" % (d.get("max_speed") or "—", d.get("max_width") or "—")
+        else:
+            cur, mx = "—", "—"
+        if d.get("degraded"):
+            st = ("降级", T.bad)
+        elif d.get("speed_reduced"):
+            st = ("速率低", T.warn)
+        elif d.get("has_link"):
+            st = ("正常", T.ok)
+        else:
+            st = ("—", T.mute)
+        rep = d.get("replay_timeout")
+        rep_cell = ("—", T.mute)
+        if rep is not None:
+            rep_cell = (str(rep), T.warn if rep else None)
+        rows.append([d.get("short") or d.get("bdf"), U.dtrunc(d.get("category_name") or d.get("category") or "—", 8),
+                     nm, cur, mx, rep_cell, st])
+    L += table([Col("BDF", minw=8), Col("类别", minw=6), Col("名称 / 驱动", flex=True),
+                Col("当前链路", minw=12), Col("最大链路", minw=12),
+                Col("AER Replay", "r", minw=6), Col("状态", minw=6)], rows, w)
+    L += _gap()
+    L += _para("「最大链路」取自设备 max_link_speed / max_link_width；协商宽度低于最大值标为降级，"
+               "速率低于上限只提示（PCIe 空闲省电会降速）。AER Replay 来自 "
+               "aer_dev_correctable 的 Replay Timer Timeout 计数。", w, T.dim)
+    try:
+        from . import pcie as PCIE
+        ifaces = PCIE.iface_pci_map()
+    except Exception:
+        ifaces = {}
+    if ifaces:
+        L += _gap()
+        L += [section("网卡接口 → PCI 地址", w)]
+        line = " "
+        for name in sorted(ifaces):
+            piece = "%s → %s   " % (name, ifaces[name] or "—")
+            if swidth(line + piece) > w - 1:
+                L.append(paint(line, T.mute))
+                line = " "
+            line += piece
+        if line.strip():
+            L.append(paint(line, T.mute))
+    return L
+
+
+# ============================================================
+#  一键验收
+# ============================================================
+_ACCEPT_STATUS = {
+    "pass": ("通过", T.ok), "warn": ("注意", T.warn),
+    "fail": ("失败", T.bad), "skip": ("跳过", T.mute),
+    "incomplete": ("部分完成", T.warn),
+}
+
+
+def acceptance_page(w, task=None):
+    try:
+        from . import state as ST
+    except Exception:
+        ST = None
+    mine = bool(task and task.get("kind") == "acceptance")
+    running = bool(mine and task.get("running"))
+    res = task.get("result") if (mine and isinstance(task.get("result"), dict)) else None
+    if not res and not running and ST:
+        try:
+            res = ST.latest_acceptance()
+        except Exception:
+            res = None
+    L = [section("一键验收", w)]
+    L += _para("按 CPU → 内存 → 硬盘 → GPU → PCIe → DCGM → 网卡 顺序跑一遍，自动生成文本与 HTML "
+               "验收报告并保存记录；全程约十几秒到几十秒，按 x 可终止。", w, T.mute)
+    L.append("")
+
+    if running:
+        pct = task.get("pct")
+        L.append(paint(" ● 正在验收：", T.warn) +
+                 paint(str(task.get("progress") or "准备中…"), T.head))
+        if pct is not None:
+            L.append(" " + bar(max(0.0, min(1.0, float(pct))) * 100,
+                               max(20, min(50, w - 20))) +
+                     paint("  %d%%" % int(float(pct) * 100), T.head))
+        L.append("")
+        for line in (task.get("log") or [])[-4:]:
+            L.append(paint("   " + U.dtrunc(str(line), max(10, w - 4)), T.mute))
+        L.append("")
+        L.append(paint(" 按 x 终止本次验收", T.dim))
+        return L
+    if mine and task.get("error"):
+        L.append(paint(" 验收失败：" + str(task["error"]), T.bad))
+        L.append("")
+        L.append(paint(" 按 Enter 重新验收", T.head))
+        return L
+    if mine and task.get("cancelled"):
+        L.append(paint(" ■ 已终止本次验收（未完成）", T.warn))
+        L.append("")
+        L.append(paint(" 按 Enter 重新验收", T.head))
         return L
 
-    L.append(paint(" 按 Enter 开始 60 秒 CPU 满载测试", T.head))
-    L.append("")
-    L.append(paint(" 说明：", T.mute))
-    L += _para("· 会让所有核心跑满，期间机器会变慢，生产环境慎用", w, T.warn, indent="   ")
-    L += _para("· 只跑本地计算，不写磁盘，不占网络", w, T.mute, indent="   ")
-    L += _para("· 建议先看一眼传感器页，确认温度起点正常", w, T.mute, indent="   ")
+    if not res:
+        L.append(paint(" 按 Enter 开始一键验收", T.head))
+        L.append("")
+        L.append(paint(" 验收会跑 CPU 跑分、内存带宽、硬盘 64MB 读写、GPU、PCIe、DCGM 与网卡；"
+                       "没硬件或没配对端的项目会标为跳过", T.dim))
+    else:
+        ov = res.get("overall") or "pass"
+        label, color = _ACCEPT_STATUS.get(ov, (ov, T.val))
+        L.append(paint(" 总体结果  ", T.mute) + paint(label, color) +
+                 paint("   " + str(res.get("summary") or ""), T.head))
+        meta = []
+        if res.get("time"):
+            meta.append(str(res["time"]))
+        if res.get("elapsed") is not None:
+            meta.append("用时 %s 秒" % res["elapsed"])
+        if res.get("host"):
+            meta.append(str(res["host"]))
+        if meta:
+            L.append(paint(" " + " · ".join(meta), T.dim))
+        L.append("")
+        for it in res.get("items") or []:
+            st = it.get("status") or "skip"
+            sl, sc = _ACCEPT_STATUS.get(st, (st, T.val))
+            L.append(paint(" [%s] " % sl, sc) + paint(str(it.get("name") or it.get("key") or ""), T.val))
+            body = str(it.get("summary") or "")
+            segs = U.wrap_mixed(body, max(10, w - 6), indent="      ")
+            if segs:
+                L.append(paint(segs[0], T.mute))
+                for seg in segs[1:]:
+                    L.append(paint(seg, T.mute))
+            for m in it.get("metrics") or []:
+                if m.get("label") and m.get("value") is not None:
+                    L.append(paint("      · %s：%s" % (m.get("label"), m.get("value")), T.dim))
+        rp = res.get("report") or {}
+        if rp.get("txt"):
+            L.append(paint(" 文本报告：%s" % rp["txt"], T.mute))
+        if rp.get("html"):
+            L.append(paint(" HTML 报告：%s" % rp["html"], T.mute))
+        if res.get("report_error"):
+            L.append(paint(" 报告生成失败：%s" % res["report_error"], T.warn))
+        L.append("")
+        L.append(paint(" 再按 Enter 可重新验收", T.dim))
+
+    # 最近单项测试结果（跑分/压力/测速/模型基准等，写入同一份 results.json）
+    results = []
+    if ST:
+        try:
+            results = [x for x in ST.latest_results() if x.get("kind") != "acceptance"][:8]
+        except Exception:
+            results = []
+    if results:
+        L += _gap()
+        L += [section("最近单项测试", w)]
+        rows = []
+        lvmap = {"ok": ("正常", T.ok), "warn": ("注意", T.warn), "bad": ("异常", T.bad)}
+        for x in results:
+            lv, lc = lvmap.get(x.get("level"), (str(x.get("level") or "—"), T.mute))
+            rows.append([str(x.get("time") or "")[5:16], U.dtrunc(str(x.get("title") or x.get("kind") or ""), 14),
+                         (lv, lc), U.dtrunc(str(x.get("summary") or ""), max(12, w - 46))])
+        L += table([Col("时间", minw=11), Col("测试", minw=10), Col("结果", minw=4),
+                    Col("摘要", flex=True)], rows, w)
     return L
+
+
+# ============================================================
+#  屏幕测试（终端版）
+# ============================================================
+def screen_page(w):
+    L = [section("屏幕测试", w)]
+    L += _para("测的是你面前的这块显示器。终端版直接在字符界面铺满屏幕输出纯色、灰阶与彩条，"
+               "检查坏点、亮点、暗点、色偏与色阶过渡。", w, T.mute)
+    L.append("")
+    L += _para("按 Enter 进入全屏测试：任意键切下一张，q 或 Esc 退出并回到本页。", w, T.head)
+    L.append("")
+    L += [section("可测项目", w)]
+    items = [
+        ("纯白 / 纯黑", "查坏点（黑点/亮点）、背光漏光与亮度均匀性"),
+        ("红 / 绿 / 蓝", "查色点（子像素坏点）与色彩纯度"),
+        ("灰阶 11 级", "查灰阶过渡、色阶断层与亮度线性"),
+        ("RGB 彩条", "查色彩过渡、色带与偏色"),
+    ]
+    for name, desc in items:
+        L.append(paint("   · " + U.dfit(name, 14), T.val) + paint(" " + desc, T.mute))
+    L.append("")
+    L += _para("说明：终端版只能用字符单元铺色，适合快速检查纯色缺陷与色偏；坏点定位网格、"
+               "漏光诊断、多字号文本清晰度等精细测试请用网页版 / 图形版的「屏幕测试」页。",
+               w, T.dim)
+    return L
+
+
+# ============================================================
+#  模型测试
+# ============================================================
+_MODEL_RT_CACHE = {"ts": 0.0, "runtimes": None}
+
+
+def invalidate_model_cache():
+    _MODEL_RT_CACHE["ts"] = 0.0
+    _MODEL_RT_CACHE["runtimes"] = None
+
+
+def _model_runtimes():
+    now = time.time()
+    if _MODEL_RT_CACHE["runtimes"] is None or now - _MODEL_RT_CACHE["ts"] > 30:
+        try:
+            from . import modelbench as MB
+            lst = MB.detect_llm()
+        except Exception:
+            lst = []
+        _MODEL_RT_CACHE["ts"] = now
+        _MODEL_RT_CACHE["runtimes"] = lst
+    return _MODEL_RT_CACHE["runtimes"]
+
+
+def _modelbench_block(L, res, w):
+    total = res.get("total")
+    grade = res.get("grade") or ""
+    lv = res.get("level")
+    color = LEVEL_COLOR.get(lv, T.val)
+    L.append(" " + paint(" 总分  ", T.mute) + paint(str(total), color) +
+             paint("   " + grade, color) + paint("   " + str(res.get("desc") or ""), T.mute))
+    raw = res.get("raw") or {}
+    parts = {p.get("name"): p.get("score") for p in (res.get("parts") or [])}
+    rows = []
+    if raw:
+        rows.append(["单核推理", "%.1f 样本/秒" % raw.get("single", 0),
+                     "%s 分" % parts.get("单核推理", "—")])
+        rows.append(["多核推理", "%.1f 样本/秒" % raw.get("multi", 0),
+                     "%s 分" % parts.get("多核推理", "—")])
+        if raw.get("latency_ms") is not None:
+            rows.append(["单样本延迟", "%.2f ms" % raw["latency_ms"], "—"])
+        if raw.get("mode"):
+            rows.append(["并行方式", str(raw["mode"]), "—"])
+    if rows:
+        L += table([Col("项目", flex=True), Col("实测", "r"), Col("得分", "r", minw=8)], rows, w)
+
+
+def _modelstress_block(L, res, w):
+    lv = res.get("level")
+    verdict = res.get("verdict") or ""
+    color = LEVEL_COLOR.get(lv, T.mute if lv == "mute" else T.val)
+    if verdict:
+        L.append(paint(" " + verdict, color))
+    rows = [
+        ("满载时长", "%.0f 秒" % (res.get("seconds") or 0)),
+        ("进程数", str(res.get("workers") or "—")),
+        ("平均吞吐", "%s 样本/秒" % res.get("sps_avg", "—")),
+        ("峰值吞吐", "%s 样本/秒" % res.get("sps_peak", "—")),
+        ("末段保持率", ("%s%%" % res["retention"]) if res.get("retention") is not None else "—"),
+        ("最高温度", ("%s °C" % res["temp_max"]) if res.get("temp_max") is not None else "—"),
+    ]
+    L += kv_rows(rows, w)
+
+
+def model_page(w, task=None, mstate=None):
+    try:
+        from . import modelbench as MB
+        info = MB.info()
+    except Exception as e:
+        MB = None
+        info = {}
+    L = [section("模型测试", w)]
+    L += _para("这台机器跑 AI 推理有多快、扛不扛得住持续满载。内置基准与压力测试只用纯 Python，"
+               "不依赖第三方库；本机有 vLLM / llama.cpp 且模型就绪可测 token/s。", w, T.mute)
+    L.append("")
+    if info:
+        py = info.get("python") or {}
+        L.append(paint(" 基准口径：单核 40%% + 多核 60%% 归一化到 1000 分 · 参考机单核 %s / 多核 %s 样本/秒 · "
+                       "%s 核 · Python %s%s" % (
+                           info.get("ref_single"), info.get("ref_multi"), info.get("cores"),
+                           py.get("version") or "?", "（随包自带）" if py.get("bundled") else "（系统）"),
+                       T.dim))
+        L.append("")
+
+    # 1) 推理算力基准
+    L += [section("1. 推理算力（单核 + 多核）", w)]
+    m_b = bool(task and task.get("kind") == "modelbench")
+    if m_b and task.get("running"):
+        L.append(paint(" ● 基准测试中：", T.warn) +
+                 paint(str(task.get("progress") or "运行中…"), T.head))
+        L.append(paint(" 按 x 可终止", T.dim))
+    elif m_b and task.get("error"):
+        L.append(paint(" 测试失败：" + str(task["error"]), T.bad))
+    elif m_b and task.get("cancelled"):
+        L.append(paint(" ■ 已终止", T.warn))
+    elif m_b and isinstance(task.get("result"), dict):
+        _modelbench_block(L, task["result"], w)
+    else:
+        last = None
+        try:
+            from . import state as ST
+            last = ST.result_for("modelbench")
+        except Exception:
+            pass
+        if last and isinstance(last.get("data"), dict):
+            L.append(paint(" 最近一次（%s）：" % (last.get("time") or ""), T.mute))
+            _modelbench_block(L, last["data"], w)
+        else:
+            L.append(paint(" 按 Enter 开始内置推理基准（约 2 秒）", T.head))
+
+    # 2) 模型压力测试
+    L += _gap()
+    L += [section("2. 模型压力测试（持续满载推理）", w)]
+    m_s = bool(task and task.get("kind") == "modelstress")
+    if m_s and task.get("running"):
+        live = task.get("model_live") or {}
+        pct = task.get("pct")
+        L.append(paint(" ● 满载推理中：", T.warn) +
+                 paint("已跑 %.0f 秒 · %.0f 样本/秒 · 温度 %s" % (
+                     live.get("elapsed") or 0.0, live.get("sps") or 0.0,
+                     ("%.0f°C" % live["temp"]) if live.get("temp") else "—"), T.head))
+        if pct is not None:
+            L.append(" " + bar(max(0.0, min(1.0, float(pct))) * 100,
+                               max(20, min(46, w - 20))) +
+                     paint("  %d%%" % int(float(pct) * 100), T.head))
+        L.append(paint(" 按 x 可提前终止", T.dim))
+    elif m_s and task.get("error"):
+        L.append(paint(" 测试失败：" + str(task["error"]), T.bad))
+    elif m_s and task.get("cancelled"):
+        L.append(paint(" ■ 已终止模型压力测试（未跑完）", T.warn))
+    elif m_s and isinstance(task.get("result"), dict):
+        _modelstress_block(L, task["result"], w)
+    else:
+        last = None
+        try:
+            from . import state as ST
+            last = ST.result_for("modelstress")
+        except Exception:
+            pass
+        if last and isinstance(last.get("data"), dict):
+            L.append(paint(" 最近一次（%s）：" % (last.get("time") or ""), T.mute))
+            _modelstress_block(L, last["data"], w)
+        else:
+            L.append(paint(" 按 s 开始 30 秒持续推理压测（逐秒采样吞吐与温度）", T.head))
+
+    # 3) 本地大模型运行时
+    L += _gap()
+    L += [section("3. 本地大模型运行时（vLLM / llama.cpp / Python 库）", w)]
+    rts = _model_runtimes()
+    if rts:
+        rows = []
+        for r in rts:
+            if r.get("installed"):
+                st = ("可测速", T.ok) if r.get("speed_ready") else ("已装", T.warn)
+            else:
+                st = ("未安装", T.mute)
+            models = r.get("models") or []
+            ver = str(r.get("version") or "—")
+            note = str(r.get("need") or r.get("howto") or "")
+            rows.append([r.get("name") or r.get("id"), st, U.dtrunc(ver, 14),
+                         str(len(models)), U.dtrunc(note, max(10, w - 44))])
+        L += table([Col("运行时", minw=10), Col("状态", minw=6), Col("版本", minw=8),
+                    Col("模型", "r", minw=4), Col("说明", flex=True)], rows, w)
+        ready = [r for r in rts if r.get("speed_ready")]
+        if ready:
+            L.append(paint(" 按 l 对「%s」实测 token/s" % ready[0].get("name"), T.head))
+        else:
+            L.append(paint(" 没有可测速的运行时：装好运行时并下载模型后会自动识别", T.dim))
+    else:
+        L.append(paint(" 没有探测到本地大模型运行时", T.mute))
+    m_l = bool(task and task.get("kind") == "llm-speed")
+    if m_l and task.get("running"):
+        L.append(paint(" ● 测 token/s 中：", T.warn) +
+                 paint(str(task.get("progress") or "运行中…"), T.head))
+    elif m_l and task.get("error"):
+        L.append(paint(" 测速失败：" + str(task["error"]), T.bad))
+    elif m_l and task.get("cancelled"):
+        L.append(paint(" ■ 已终止测速", T.warn))
+    elif m_l and isinstance(task.get("result"), dict):
+        res = task["result"]
+        L.append(paint(" 测速结果：%s · %s · %s token/s" % (
+            res.get("runtime") or "", res.get("model") or "",
+            res.get("tokens_per_s", "—")), T.ok))
+        if res.get("gen_s") is not None:
+            L.append(paint(" 生成 %s token，用时 %s 秒" % (res.get("tokens"), res.get("gen_s")),
+                           T.dim))
+
+    # 4) 模型下载与搜索
+    L += _gap()
+    L += [section("4. 模型下载（hf-mirror.com，下到 ~/models）", w)]
+    try:
+        dls = MB.downloads() if MB else []
+    except Exception:
+        dls = []
+    for d in dls:
+        L.append(paint(" [%s] " % d.get("tier"), T.key) +
+                 paint(str(d.get("name") or ""), T.val) +
+                 paint(" · %s · %s" % (d.get("runtime") or "", d.get("size") or ""), T.mute))
+        repo_line = "      %s" % d.get("repo")
+        if d.get("file"):
+            repo_line += "  · 文件 %s" % d.get("file")
+        L.append(paint(U.dtrunc(repo_line, max(12, w - 2)), T.dim))
+    if mstate:
+        q = mstate.get("query") or ""
+        if q:
+            L += _gap()
+            L += [section("hf-mirror 搜索：%s" % q, w)]
+            if mstate.get("error"):
+                L.append(paint(" 搜索失败：" + str(mstate["error"]), T.warn))
+            items = mstate.get("items") or []
+            if items:
+                srow = []
+                for i, it in enumerate(items[:10], 1):
+                    srow.append([str(i), U.dtrunc(str(it.get("id") or ""), 34),
+                                 U.fmt_num(it.get("downloads") or 0),
+                                 str(it.get("likes") or 0),
+                                 ("GGUF", T.key) if it.get("gguf") else "—"])
+                L += table([Col("#", "r", minw=2), Col("模型仓库", flex=True),
+                            Col("下载", "r", minw=7), Col("赞", "r", minw=5),
+                            Col("格式", minw=5)], srow, w)
+            elif not mstate.get("error"):
+                L.append(paint(" 没有匹配的模型", T.mute))
+    m_d = bool(task and task.get("kind") == "download")
+    if m_d and task.get("running"):
+        pct = task.get("pct")
+        L.append("")
+        L.append(paint(" ● 下载中：", T.warn) +
+                 paint(str(task.get("progress") or "连接中…"), T.head))
+        if pct is not None:
+            L.append(" " + bar(max(0.0, min(1.0, float(pct))) * 100,
+                               max(20, min(46, w - 20))) +
+                     paint("  %d%%" % int(float(pct) * 100), T.head))
+        L.append(paint(" 按 x 可停止（已下部分保留 .part，下次可续传）", T.dim))
+    elif m_d and task.get("error"):
+        L.append("")
+        L.append(paint(" 下载失败：" + str(task["error"]), T.bad))
+    elif m_d and task.get("cancelled"):
+        L.append("")
+        L.append(paint(" ■ 已停止下载（.part 已保留，可续传）", T.warn))
+    elif m_d and isinstance(task.get("result"), dict):
+        res = task["result"]
+        L.append("")
+        L.append(paint(" 下载完成：%s · %s 个文件 · %s · 平均 %.2f MB/s（用时 %s 秒）" % (
+            res.get("path") or "", res.get("count") or 0,
+            U.fmt_bytes(res.get("bytes") or 0), float(res.get("avg_mb_s") or 0),
+            res.get("elapsed") or "—"), T.ok))
+    L.append("")
+    L += _para("按键：Enter 推理基准 · s 模型压测 · l 测 token/s · / 搜索 hf-mirror · "
+               "d 输入「owner/name [文件名]」下载（回车取消）", w, T.dim)
+    return L
+
+
+# ============================================================
+#  告警与审计
+# ============================================================
+def alerts_page(w):
+    try:
+        from . import alerts as AL
+        from . import state as ST
+    except Exception as e:
+        return [paint(" 告警模块不可用：" + str(e), T.bad)]
+    try:
+        cfg = AL.load_config()
+        active = AL.cached_current(cfg)
+    except Exception as e:
+        cfg, active = {}, []
+        L = [paint(" 读取告警失败：" + str(e), T.warn)]
+    else:
+        L = []
+    L += [section("告警与审计", w)]
+    L += _para("后台按间隔巡检温度 / 内存 / 磁盘 / SMART / PCIe 链路与 Replay；触发、升级、恢复"
+               "都记入历史并可推送 webhook，操作日志在此可查。", w, T.mute)
+    L.append("")
+    running = AL.running()
+    enabled = cfg.get("enabled", True)
+    active_n = len(active)
+    unacked = [a for a in active if not a.get("acked")]
+    L.append(paint(" 活跃告警 ", T.mute) +
+             paint(str(active_n), T.bad if any(a.get("level") == "bad" for a in active)
+                   else (T.warn if active_n else T.ok)) +
+             paint(" 项（%d 项未确认）   后台巡检 " % len(unacked), T.mute) +
+             paint("运行中" if (enabled and running) else ("未启动" if enabled else "已停用"),
+                   T.ok if (enabled and running) else T.warn) +
+             paint("   每 %s 秒" % cfg.get("interval", 30), T.mute))
+    L.append("")
+
+    # 当前活跃告警
+    L += [section("当前活跃告警（%d）" % active_n, w)]
+    if active:
+        rows = []
+        for a in active[:12]:
+            lv = a.get("level")
+            lcell = ("严重", T.bad) if lv == "bad" else (("注意", T.warn) if lv == "warn" else (lv or "—", T.mute))
+            st = ("已确认", T.mute) if a.get("acked") else ("未确认", T.warn)
+            rows.append([lcell, U.dtrunc(str(a.get("title") or a.get("id") or ""), 20),
+                         U.dtrunc(str(a.get("detail") or ""), max(12, w - 46)), st])
+        L += table([Col("级别", minw=4), Col("告警", minw=12), Col("详情", flex=True),
+                    Col("状态", minw=5)], rows, w)
+        if unacked:
+            L.append("")
+            L.append(paint(" 按 a 确认第一条未确认告警（%s）" % unacked[0].get("id"), T.head))
+        else:
+            L.append(paint(" 全部告警已确认", T.dim))
+    else:
+        L.append(paint(" 当前没有活跃告警", T.ok))
+
+    # 告警规则摘要
+    L += _gap()
+    L += [section("告警规则与通知", w)]
+    hook = cfg.get("webhook") or ""
+    rule_rows = [
+        ("启用 / 间隔", "%s · 每 %s 秒" % ("开启" if enabled else "关闭", cfg.get("interval", 30))),
+        ("CPU 温度", "注意 ≥ %s°C · 严重 ≥ %s°C" % (cfg.get("temp_warn"), cfg.get("temp_bad"))),
+        ("GPU 温度", "注意 ≥ %s°C · 严重 ≥ %s°C" % (cfg.get("gpu_temp_warn"), cfg.get("gpu_temp_bad"))),
+        ("磁盘温度", "注意 ≥ %s°C · 严重 ≥ %s°C" % (cfg.get("disk_temp_warn"), cfg.get("disk_temp_bad"))),
+        ("内存占用", "注意 ≥ %s%% · 严重 ≥ %s%%" % (cfg.get("mem_warn"), cfg.get("mem_bad"))),
+        ("磁盘使用率", "注意 ≥ %s%%" % cfg.get("disk_usage_warn")),
+        ("PCIe Replay", "注意 ≥ %s" % cfg.get("pcie_replay_warn")),
+        ("PCIe 链路降级", "开启" if cfg.get("pcie_degraded", True) else "关闭"),
+        ("Webhook", ("已配置 %s" % U.dtrunc(hook, max(12, w - 22))) if hook else "未配置（仅本页查看）"),
+    ]
+    L += kv_rows(rule_rows, w)
+    L += _para("阈值与 webhook 修改：网页版「告警与审计」页，或编辑 ~/.config/hwbox/alerts.json（重新启动后生效）",
+               w, T.dim)
+
+    # 历史事件
+    try:
+        hist = AL.history(12)
+    except Exception:
+        hist = []
+    L += _gap()
+    L += [section("告警历史（最近 %d 条）" % len(hist), w)]
+    ev_name = {"firing": "触发", "escalated": "升级", "resolved": "恢复",
+               "ack": "确认", "unack": "取消确认"}
+    if hist:
+        hrow = []
+        for e in hist[:12]:
+            ev = e.get("event") or ""
+            color = T.ok if ev == "resolved" else (
+                T.warn if ev in ("firing", "escalated") else T.key)
+            lv = e.get("level")
+            lname = ("严重", T.bad) if lv == "bad" else (("注意", T.warn) if lv == "warn" else (lv or "—", T.mute))
+            title = str(e.get("title") or "")
+            if e.get("detail"):
+                title += " · " + str(e.get("detail"))
+            hrow.append([_fmt_ts(e.get("ts")), (ev_name.get(ev, ev), color), lname,
+                         U.dtrunc(title, max(12, w - 34))])
+        L += table([Col("时间", minw=11), Col("事件", minw=4), Col("级别", minw=4),
+                    Col("告警 / 详情", flex=True)], hrow, w)
+    else:
+        L.append(paint(" 暂无告警历史", T.mute))
+
+    # 操作审计
+    try:
+        audit = ST.read_audit(12)
+    except Exception:
+        audit = []
+    L += _gap()
+    L += [section("操作审计（最近 %d 条）" % len(audit), w)]
+    if audit:
+        arow = []
+        for a in audit[:12]:
+            ts = a.get("time") or _fmt_ts(a.get("ts"))
+            okc = ("拒绝/失败", T.bad) if a.get("ok") is False else ("成功", T.ok)
+            detail = str(a.get("detail") or "")
+            if a.get("client"):
+                detail += " · " + str(a.get("client"))
+            arow.append([str(ts)[5:16], U.dtrunc(str(a.get("action") or ""), 16), okc,
+                         U.dtrunc(detail, max(12, w - 42))])
+        L += table([Col("时间", minw=11), Col("操作", minw=12), Col("结果", minw=6),
+                    Col("详情", flex=True)], arow, w)
+    else:
+        L.append(paint(" 暂无操作记录", T.mute))
+    return L
+
+
+def _fmt_ts(ts):
+    try:
+        return time.strftime("%m-%d %H:%M", time.localtime(float(ts)))
+    except Exception:
+        return "—"
 
 
 # ============================================================
 #  报告
 # ============================================================
-def report_page(w):
+def report_page(w, task=None, info=None):
     L = []
-    L += [section("导出报告", w)]
-    for _l in U.wrap(" 把当前机器的检测结果整理成纯文本报告，方便存档或贴到工单里",
-                     w - 1, indent=" "):
+    L += [section("检测报告", w)]
+    for _l in U.wrap(" 把当前机器的检测结果整理成报告：纯文本便于存档或贴工单，HTML 排版版可打印、"
+                     "也可在网页版导出 PDF", w - 1, indent=" "):
         L.append(paint(_l, T.mute))
     L.append("")
-    L.append(paint(" 按 Enter 生成并保存", T.head))
+    L.append(paint(" Enter 导出文本  ·  h 导出 HTML  ·  p 导出 PDF", T.head))
     L.append("")
-    L.append(paint(" 默认路径：~/hwbox-report.txt", T.mute))
+    L.append(paint(" 默认保存到 ~/hwbox-report.txt / .html / .pdf", T.mute))
     L.append("")
     L.append(paint(" 报告包含：", T.mute))
-    for item in ("系统与机型", "处理器规格与缓存", "内存容量与插槽",
-                 "磁盘列表、SMART 健康、分区", "显卡与驱动", "网络接口与地址",
-                 "传感器读数", "健康评估结论"):
+    for item in ("系统与机型", "处理器规格、缓存与指令集", "内存容量与插槽",
+                 "磁盘列表、SMART 健康、分区", "显卡、驱动、DCGM / NVML 指标",
+                 "PCIe 拓扑与链路状态", "网络接口、地址与 PCIe 链路",
+                 "传感器读数", "一键验收与最近测试结果", "健康评估结论"):
         L.append(paint("   · " + item, T.mute))
     L.append("")
     L += _para("不含序列号以外的敏感信息，序列号可用 --no-serial 隐藏", w, T.dim)
+
+    if task and task.get("kind") == "report":
+        L.append("")
+        if task.get("running"):
+            L.append(paint(" ● 正在导出 PDF：", T.warn) +
+                     paint(str(task.get("progress") or "生成 HTML 并调用浏览器打印…"), T.head))
+            L.append(paint(" 按 x 可终止", T.dim))
+        elif task.get("error"):
+            L.append(paint(" 导出 PDF 失败：" + str(task["error"]), T.bad))
+        elif isinstance(task.get("result"), dict):
+            res = task["result"]
+            L.append(paint(" ✓ PDF 已导出：%s" % res.get("pdf"), T.ok))
+            if res.get("html"):
+                L.append(paint("   HTML：%s" % res.get("html"), T.mute))
+
+    info = info or {}
+    if info:
+        L.append("")
+        L += [section("最近导出", w)]
+        for key, label in (("txt", "文本"), ("html", "HTML"), ("pdf", "PDF")):
+            if info.get(key):
+                L.append(paint(" %s：%s" % (label, info[key]), T.ok))
+        if info.get("error"):
+            L.append(paint(" 上次导出失败：%s" % info["error"], T.warn))
     return L
 
 

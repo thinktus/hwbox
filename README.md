@@ -110,6 +110,21 @@ PREFIX=~/.local ./install.sh     # 装到用户目录，不要 sudo
   安装/运行工具、授权、修改告警配置、验收、关机）追加到 `audit.jsonl`，在「告警与审计」页可查。
   配置文件在 `~/.config/hwbox/alerts.json`（可用 `HWBOX_CONFIG_DIR` 覆盖）
 
+## 终端界面（TUI）
+
+`hwbox` 直接起终端界面，不占端口、不开浏览器，左侧导航与网页版功能对齐：
+
+| 分组 | 页面 | 终端里能做什么 |
+|---|---|---|
+| 硬件检测 | 概览 / 处理器 / 内存 / 磁盘 / 显卡 / 网络 / 传感器 / PCIe 拓扑 | 实时读数；处理器页列出占用最高的进程；磁盘页 `←→` 选盘、`Enter` 顺序 + 4K 随机测速；显卡页含 DCGM / 内置 NVML 指标与 PCIe 链路；网络页 `Enter` 输入对端 `host[:port]` 做 TCP 打流测速（对端先运行 `hwbox --bw-server`，同机可填 `127.0.0.1` 测回环）；PCIe 拓扑页看全部设备的当前 / 最大链路、AER Replay 与网卡接口对照 |
+| 测试 | 跑分 / 压力测试 / 模型测试 / 综合测试 / 一键验收 / 屏幕测试 | `Enter` 跑综合跑分或 60 秒 CPU 压测；压力测试页按 `g` 跑 60 秒 GPU 烤机（内嵌 gpustress）；模型测试页 `Enter` 推理基准、`s` 30 秒持续压测、`l` 测本地大模型 token/s、`/` 搜索 hf-mirror、`d` 输入 `owner/name [文件名]` 下载模型；一键验收页 `Enter` 按 CPU→内存→硬盘→GPU→PCIe→DCGM→网卡跑完整套并生成文本 / HTML 报告；屏幕测试页 `Enter` 进入全屏纯色、灰阶、彩条测试（任意键下一张，`q`/`Esc` 退出） |
+| 输出 | 导出报告 / 告警审计 | 导出报告页 `Enter` 文本、`h` HTML、`p` PDF（PDF 需本机有 Chromium 内核浏览器）；告警审计页查看活跃告警、规则阈值、告警历史与操作审计，`a` 确认第一条未确认告警 |
+
+通用按键：`↑↓` / `j k` 切页，`1`~`9` 跳到前 9 个页面，`PgUp/PgDn/Home/End` 滚动，`r` 刷新，
+`x` 终止当前任务，`q` 退出；硬件页按 `t` 操作本页外部工具（`↑↓` 选、`Enter` 执行、`Esc/q` 返回），
+要 root 的会暂停界面问一次 sudo 密码。测试结果与网页版共用 `~/.local/state/hwbox/results.json`，
+验收报告写到 `~/.local/state/hwbox/reports/`。
+
 ## 外部工具（跟着部件分到各页）
 
 hwbox 自己只做「开箱即用」的那部分。压测、烤机、内核剖析、固件刷新这些专业工具不重复造，
@@ -156,7 +171,8 @@ hwbox 自己只做「开箱即用」的那部分。压测、烤机、内核剖�
   `c` 复制命令、`o` 官网；终端版 `↑↓`/`j k` 切页、`←→` 换磁盘、`PgUp/PgDn/Home/End` 滚动，
   任一硬件页按 `t` 直接操作**本页**工具（`↑↓` 选、`Enter` 执行、`x` 终止；看日志时 `Esc/q`
   回条目列表），输出实时刷在操作页里，「综合测试」页按 `Enter` 进入同一套操作；跑分 / 压测
-  页 `Enter` 开始，运行中同样可以按 `x` 提前终止
+  页 `Enter` 开始，压力测试页 `g` 跑 GPU 烤机，模型页 `Enter/s/l///d` 分别跑基准 / 压测 /
+  token/s / 搜索 / 下载，一键验收页 `Enter` 开始验收，运行中同样可以按 `x` 提前终止
 - **压满全部核心**：stress-ng / sysbench / cyclictest / stressapptest / tiobench 的参数按
   实际线程数展开（`--cpu 0` 或 `{cpus}`），32 线程机器上就是 32 个 worker，不再是写死的 4 个
 - **其余只给命令**：TUI 监控（nvtop / i7z / radeontop）、要填对端地址的（iperf3 / netperf）、
