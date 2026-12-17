@@ -12,7 +12,6 @@
 
 from __future__ import annotations
 
-import datetime
 import sys
 
 from . import tools as TL
@@ -21,7 +20,7 @@ from . import util as U
 
 def _version():
     try:
-        from .app import VERSION
+        from . import VERSION
         return VERSION
     except Exception:
         return "dev"
@@ -129,7 +128,7 @@ GROUPS = [
             "CUDA 版本、nvidia-smi 可见的多卡列表",
         ],
         "gap": "没有实时曲线（nvtop / amd-smi / intel_gpu_top）、没有数据中心级诊断（dcgmi / RVS）、"
-               "没有图形基准（glmark2 / vkmark）、没有烤机（gpu-burn / FurMark）",
+               "没有图形基准（glmark2 / vkmark）、没有图形烤机（FurMark）；算力烤机用内嵌 gpustress",
     },
     {
         "key": "net",
@@ -138,7 +137,7 @@ GROUPS = [
         "web": "网络",
         "tui": "网络",
         "builtin": [
-            "接口状态、协商速率与双工、IPv4 / IPv6、MAC、收发字节与错误包计数",
+            "接口状态、协商速率、IPv4 / IPv6、MAC、收发字节",
         ],
         "gap": "不测实际吞吐（iperf3 / netperf），不做驱动级错误计数下钻（ethtool -S）",
     },
@@ -150,7 +149,8 @@ OUT_OF_SCOPE = [
      "纯色找坏点、坏点网格、漏光、11 级灰阶、RGB 色带、文本清晰度，六种模式，不用外部工具"),
     ("AI 推理 / 大模型", "Web 版自带模型测试页（内置算力基准、模型压力测试 + vLLM / llama.cpp 探测与 token/s 实测）",
      "内置基准与压测跑的是 CPU 上的前向吞吐，不代表 GPU 算力或某个框架的真实性能；"
-     "真实推理速度用 vLLM / llama-bench 实测 token/s，模型按 hf-mirror.com 清单自己下，hwbox 不代下载模型"),
+     "真实推理速度用 vLLM / llama-bench 实测 token/s；模型可用内置 hf-mirror 搜索与"
+     "一键下载到 ~/models（断点续传）"),
     ("主板 / BIOS 固件", "只读型号、版本、日期",
      "刷写走厂商工具（fwupd / afuflash / 各家的 .bin），hwbox 不做写固件这类不可逆操作"),
     ("USB / 外设", "未覆盖", "lsusb、usb-devices；需要抓包用 usbmon + Wireshark"),
@@ -216,21 +216,15 @@ def stats():
     root = sum(1 for t in TL.TOOLS if t.get("root"))
     build = sum(1 for t in TL.TOOLS if t.get("risk") == "build")
     nopkg = sum(1 for t in TL.TOOLS if not t.get("pkg"))
-    runnable = 0
-    for t in TL.TOOLS:
-        try:
-            argv, _ = TL.gui_argv(t["name"])
-        except Exception:
-            argv = None
-        if argv:
-            runnable += 1
+    # 用静态口径统计，不探测本机装没装 / 有没有网卡 / 是不是 root，
+    # 否则同一份清单在不同机器上生成的 docs/tools-map.md 会不一样
+    runnable = sum(1 for t in TL.TOOLS if TL.static_gui_supported(t["name"]))
     return {"total": total, "cats": cats, "root": root,
             "build": build, "nopkg": nopkg, "runnable": runnable}
 
 
 def render_md():
     st = stats()
-    today = datetime.date.today().isoformat()
     L = []
     A = L.append
 
@@ -239,8 +233,8 @@ def render_md():
     A("> 由 `python3 -m hwbox.toolsmap --write docs/tools-map.md` 从 `hwbox/tools.py` 生成，"
       "**别手改**；改工具清单请改 `tools.py`，表会跟着变。")
     A(">")
-    A("> 版本 %s · 生成于 %s · %d 个外部工具 / %d 个分类"
-      % (_version(), today, st["total"], st["cats"]))
+    A("> 版本 %s · %d 个外部工具 / %d 个分类"
+      % (_version(), st["total"], st["cats"]))
     A("")
     A("怎么读：")
     A("")
@@ -260,13 +254,7 @@ def render_md():
     A("|---|---|---|---|---|---|")
     for g in GROUPS:
         items = [t for _c, lst in _items_of(g) for t in lst]
-        run_ok = 0
-        for t in items:
-            try:
-                if TL.gui_argv(t["name"])[0]:
-                    run_ok += 1
-            except Exception:
-                pass
+        run_ok = sum(1 for t in items if TL.static_gui_supported(t["name"]))
         need_root = sum(1 for t in items if t.get("root"))
         page = g["web"] if g["web"] == g["tui"] else "%s / %s" % (g["web"], g["tui"])
         A("| **%s** | %s | %d 项 | %d 个 | %d | %d |"
@@ -303,10 +291,7 @@ def render_md():
             A("| 工具 | 干什么 | 风险 | 安装 | 一键 | 运行 |")
             A("|---|---|---|---|---|---|")
             for t in items:
-                try:
-                    run_ok = bool(TL.gui_argv(t["name"])[0])
-                except Exception:
-                    run_ok = False
+                run_ok = TL.static_gui_supported(t["name"])
                 A("| %s | %s | %s | %s | %s | %s |"
                   % (_md_cell(t["name"]), _md_cell(t.get("what", "")),
                      _risk_cell(t), _install_cell(t),

@@ -209,6 +209,9 @@ def disk_seq(path, size_mb=128, cancel=None, on_progress=None):
                 # 先写一小段热身：空闲一会儿的盘第一笔写会慢一倍
                 os.write(fd, mv[:chunk])
                 os.ftruncate(fd, 0)
+                # ftruncate 只把文件截短，不重置文件偏移：不 lseek 回去，
+                # 正式写入会从 4 MiB 处开始，开头留一个 4 MiB 的稀疏洞
+                os.lseek(fd, 0, os.SEEK_SET)
                 left = size_mb * blk
                 done = 0
                 t0 = time.perf_counter()
@@ -339,9 +342,17 @@ def disk_rand(path, size_mb=64, cancel=None):
     ops_target = min(8000, total_blocks * 2)
     res = {}
     try:
-        # 先把文件铺满并落盘，随机写就不会掺进分配空间的耗时
+        # 先把文件铺满并落盘，随机写就不会掺进分配空间的耗时；
+        # 必须铺满 total_blocks：随机偏移上限就是 total_blocks，少铺的部分
+        # 会落在稀疏洞 / EOF 之后，读测试直接撞 0，IOPS 虚高。
         with open(tmp, "wb") as f:
-            f.write(buf * min(total_blocks, 4096))
+            left = total_blocks
+            step = 4096                      # 每次写 16 MiB，避免一次性拼超大 bytes
+            fill = buf * min(total_blocks, step)
+            while left > 0:
+                nb = min(left, step)
+                f.write(fill[:nb * blk])
+                left -= nb
             f.flush()
             try:
                 os.fsync(f.fileno())

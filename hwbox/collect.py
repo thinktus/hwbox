@@ -4,11 +4,29 @@ import os
 import platform
 import re
 import socket
+import threading
 import time
 
 from . import priv as PRIV
 from . import util as U
 from .util import IS_LINUX, read, read_line, read_int, read_glob, run, run_ok
+
+# 1 秒轮询场景下，同一份硬件快照会被多个接口 / 多个页面同时要：
+# lspci、nvidia-smi、ip 这类子进程调用和全量 hwmon 扫描没必要每秒重跑。
+_TTL_LOCK = threading.Lock()
+_TTL_CACHE = {}
+
+
+def _ttl_cached(key, ttl, build):
+    now = time.time()
+    with _TTL_LOCK:
+        hit = _TTL_CACHE.get(key)
+        if hit and now - hit[0] < ttl:
+            return hit[1]
+    val = build()
+    with _TTL_LOCK:
+        _TTL_CACHE[key] = (now, val)
+    return val
 
 
 # ============================================================
@@ -308,7 +326,9 @@ def cpu_caches():
     return out
 
 
-_prev_cpu = {"total": None, "idle": None, "ts": 0}
+_CPU_LOCK = threading.Lock()
+_CPU_MIN_DT = 0.2                # 两次采样至少间隔 0.2 秒，避免并发/密集调用只量到几毫秒
+_prev_cpu = {"total": None, "idle": None, "ts": 0.0, "pct": None}
 
 
 _CORE_THREADS = None
@@ -343,7 +363,11 @@ def core_threads():
 
 
 def cpu_usage():
-    """总体 CPU 使用率（0-100），基于两次采样差值。"""
+    """总体 CPU 使用率（0-100），基于两次采样差值。
+
+    多个标签页 / 接口同时来问时共用一份最新采样：间隔不足 0.2 秒的直接返回
+    上一次结果，既不重复覆盖采样点，也不会把窗口缩成几毫秒给出乱跳的值。
+    """
     if not IS_LINUX:
         return None
     txt = read("/proc/stat")
@@ -353,20 +377,25 @@ def cpu_usage():
     vals = [int(x) for x in m.group(1).split()[:8]]
     idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
     total = sum(vals)
-    # 必须先拷一份：下面 update 改的就是 _prev_cpu 本身，直接引用会让 prev 跟着变，
-    # dt 永远是 0 —— 表现就是「总占用一直 0%」，压测曲线平在 0
-    prev = dict(_prev_cpu)
-    _prev_cpu.update(total=total, idle=idle, ts=time.time())
-    if prev["total"] is None:
-        return None
-    dt = total - prev["total"]
-    di = idle - prev["idle"]
-    if dt <= 0:
-        return 0.0
-    return max(0.0, min(100.0, (1.0 - di / dt) * 100.0))
+    now = time.time()
+    with _CPU_LOCK:
+        prev = _prev_cpu
+        if prev["total"] is None:
+            _prev_cpu.update(total=total, idle=idle, ts=now, pct=None)
+            return None
+        if now - prev["ts"] < _CPU_MIN_DT:
+            return prev["pct"]
+        dt = total - prev["total"]
+        di = idle - prev["idle"]
+        pct = 0.0 if dt <= 0 else max(0.0, min(100.0, (1.0 - di / dt) * 100.0))
+        _prev_cpu.update(total=total, idle=idle, ts=now, pct=pct)
+        return pct
 
 
-_prev_cores = {}
+_CORES_LOCK = threading.Lock()
+_prev_cores = None
+_prev_cores_pct = {}
+_prev_cores_ts = 0.0
 
 
 def _cpu_snapshot():
@@ -380,26 +409,39 @@ def _cpu_snapshot():
 
 
 def per_core_usage():
-    """每个逻辑核的实时使用率（基于两次采样差值）。"""
+    """每个逻辑核的实时使用率（基于两次采样差值）。
+
+    首次调用立刻返回一排 0 并记下基准，不再在 HTTP 处理线程里 sleep(0.2)；
+    之后同样有 0.2 秒最小窗口，多个并发调用共用同一份结果。
+    """
     if not IS_LINUX:
         return []
-    global _prev_cores
-    if not _prev_cores:
-        _prev_cores = _cpu_snapshot()
-        time.sleep(0.2)
+    global _prev_cores, _prev_cores_pct, _prev_cores_ts
     cur = _cpu_snapshot()
-    out = []
-    for idx in sorted(cur):
-        total, idle = cur[idx]
-        prev = _prev_cores.get(idx)
-        if prev:
-            dt, di = total - prev[0], idle - prev[1]
-            pct = 0.0 if dt <= 0 else max(0.0, min(100.0, (1.0 - di / float(dt)) * 100.0))
-        else:
-            pct = 0.0
-        out.append(round(pct, 1))
-    _prev_cores = cur
-    return out
+    now = time.time()
+    with _CORES_LOCK:
+        order = sorted(cur)
+        if _prev_cores is None:
+            _prev_cores = cur
+            _prev_cores_ts = now
+            _prev_cores_pct = {idx: 0.0 for idx in order}
+            return [0.0] * len(order)
+        if _prev_cores_pct and now - _prev_cores_ts < _CPU_MIN_DT:
+            return [round(_prev_cores_pct.get(idx, 0.0), 1) for idx in order]
+        out = {}
+        for idx in order:
+            total, idle = cur[idx]
+            prev = _prev_cores.get(idx)
+            if prev:
+                dt, di = total - prev[0], idle - prev[1]
+                pct = 0.0 if dt <= 0 else max(0.0, min(100.0, (1.0 - di / float(dt)) * 100.0))
+            else:
+                pct = 0.0
+            out[idx] = round(pct, 1)
+        _prev_cores = cur
+        _prev_cores_pct = out
+        _prev_cores_ts = now
+        return [out[idx] for idx in order]
 
 
 def cpu_temp():
@@ -624,17 +666,18 @@ def reset_mem_cache():
 # ============================================================
 #  网络
 # ============================================================
-def _operstate(path):
-    """读 operstate，顺手把抖动的「down」抹平。
+def _operstate(path, wireless=False):
+    """读 operstate；只有无线网卡才做抖动抹平。
 
     iwlwifi 这类无线驱动在省电 / 扫描信道时会短暂 netif_carrier_off，operstate
     就在 up / down 之间来回跳 —— 实测同一块网卡连读 20 次，9 次是 down，可它
-    明明有 IP、收发计数还在涨。只读一次会把它显示成 DOWN，让人以为断网了。
-    连读几次，只要有一次 up 就算 up；真断的网卡每次都是 down，不受影响。
+    明明有 IP、收发计数还在涨。有线网卡（veth / docker / 物理口）不存在这种
+    情况，对每一块 down 的接口都 sleep 两次 15ms，接口一多每次轮询都要被拖慢
+    几百毫秒，所以只对无线做。
     """
     p = os.path.join(path, "operstate")
     st = read_line(p) or "unknown"
-    if st == "up":
+    if st == "up" or not wireless:
         return st
     for _ in range(2):
         time.sleep(0.015)
@@ -657,7 +700,10 @@ def net_ifaces():
         if name == "lo":
             continue
         p = os.path.join(base, name)
-        d = {"name": name, "state": _operstate(p),
+        wireless = (name.startswith(("wl", "ww"))
+                    or os.path.isdir(os.path.join(p, "wireless"))
+                    or os.path.isdir(os.path.join(p, "phy80211")))
+        d = {"name": name, "state": _operstate(p, wireless),
              "mac": read_line(os.path.join(p, "address")) or "",
              "speed": None, "driver": "", "rx": 0, "tx": 0}
         sp = read_int(os.path.join(p, "speed"))
@@ -673,20 +719,76 @@ def net_ifaces():
 
 
 def net_addrs():
-    """{iface: {"ipv4": [...], "ipv6": [...]}}"""
-    res = {}
+    """{iface: {"ipv4": [...], "ipv6": [...]}}（2 秒缓存，网络页每秒轮询）"""
     if not IS_LINUX:
-        return res
-    ok, out = run_ok(["ip", "-o", "addr"], timeout=3)
-    if not ok:
-        return res
-    for line in out.splitlines():
-        m = re.match(r"^\d+:\s+(\S+)\s+inet6?\s+([0-9a-fA-F:.]+)/(\d+)", line)
-        if not m:
+        return {}
+
+    def _build():
+        res = {}
+        ok, out = run_ok(["ip", "-o", "addr"], timeout=3)
+        if ok and out.strip():
+            for line in out.splitlines():
+                m = re.match(r"^\d+:\s+(\S+)\s+inet6?\s+([0-9a-fA-F:.]+)/(\d+)", line)
+                if not m:
+                    continue
+                # veth 等接口在 ip 输出里常带 @ifN 后缀（veth123@if5），
+                # 而 /sys/class/net 和 net_ifaces() 里只有 veth123，必须对齐
+                iface = m.group(1).split("@", 1)[0]
+                addr = m.group(2)
+                key = "ipv6" if ":" in addr else "ipv4"
+                res.setdefault(iface, {"ipv4": [], "ipv6": []})[key].append(addr)
+            return res
+        return _net_addrs_fallback()
+
+    return _ttl_cached("net_addrs", 2.0, _build)
+
+
+def _net_addrs_fallback():
+    """没有 iproute2 / ip 命令时的只读回退：IPv6 读 /proc/net/if_inet6，IPv4 走 SIOCGIFADDR。"""
+    res = {}
+
+    def _slot(name):
+        return res.setdefault(name, {"ipv4": [], "ipv6": []})
+
+    # IPv6：hex32 ifindex prefixlen scope flags devname
+    txt = read("/proc/net/if_inet6")
+    for line in txt.splitlines():
+        p = line.split()
+        if len(p) < 6:
             continue
-        iface, addr = m.group(1), m.group(2)
-        key = "ipv6" if ":" in addr else "ipv4"
-        res.setdefault(iface, {"ipv4": [], "ipv6": []})[key].append(addr)
+        try:
+            raw = bytes.fromhex(p[0])
+            if len(raw) != 16:
+                continue
+            addr = socket.inet_ntop(socket.AF_INET6, raw)
+        except (ValueError, OSError):
+            continue
+        _slot(p[5])["ipv6"].append(addr)
+
+    # IPv4：AF_INET ioctl(SIOCGIFADDR) 逐个接口问一遍
+    try:
+        import fcntl
+        import struct
+        names = [n for _i, n in socket.if_nameindex()]
+    except (ImportError, OSError):
+        names = []
+    SIOCGIFADDR = 0x8915
+    for name in names:
+        s = None
+        try:
+            s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            ifreq = struct.pack("256s", name.encode("utf-8", "replace")[:15])
+            out = fcntl.ioctl(s.fileno(), SIOCGIFADDR, ifreq)
+            addr = socket.inet_ntoa(out[20:24])
+        except OSError:
+            continue
+        finally:
+            if s is not None:
+                try:
+                    s.close()
+                except OSError:
+                    pass
+        _slot(name)["ipv4"].append(addr)
     return res
 
 
@@ -694,28 +796,32 @@ def net_addrs():
 #  显卡 / PCI
 # ============================================================
 def gpu_list():
-    out = []
     if not IS_LINUX or not U.have("lspci"):
+        return []
+
+    def _build():
+        out = []
+        ok, txt = run_ok(["lspci", "-nn"], timeout=4)
+        if not ok:
+            return out
+        for line in txt.splitlines():
+            low = line.lower()
+            if "vga compatible controller" in low or "3d controller" in low or "display controller" in low:
+                # 行格式：01:00.0 VGA compatible controller [0300]: NVIDIA ... [10de:28e0]
+                # PCI 地址本身带冒号，不能按冒号直接切
+                m = re.match(r"^(\S+)\s+[^:]+:\s*(.*)$", line)
+                if not m:
+                    continue
+                slot, desc = m.group(1).strip(), m.group(2).strip()
+                # 拆出厂商 PCI ID
+                mid = re.search(r"\[([0-9a-f]{4}:[0-9a-f]{4})\]", desc)
+                pid = mid.group(1) if mid else ""
+                name = re.sub(r"\(rev [0-9a-f]+\)", "", desc)
+                name = re.sub(r"\s*\[[0-9a-f]{4}:[0-9a-f]{4}\]\s*$", "", name).strip()
+                out.append({"slot": slot, "name": name, "pci_id": pid})
         return out
-    ok, txt = run_ok(["lspci", "-nn"], timeout=4)
-    if not ok:
-        return out
-    for line in txt.splitlines():
-        low = line.lower()
-        if "vga compatible controller" in low or "3d controller" in low or "display controller" in low:
-            # 行格式：01:00.0 VGA compatible controller [0300]: NVIDIA ... [10de:28e0]
-            # PCI 地址本身带冒号，不能按冒号直接切
-            m = re.match(r"^(\S+)\s+[^:]+:\s*(.*)$", line)
-            if not m:
-                continue
-            slot, desc = m.group(1).strip(), m.group(2).strip()
-            # 拆出厂商 PCI ID
-            mid = re.search(r"\[([0-9a-f]{4}:[0-9a-f]{4})\]", desc)
-            pid = mid.group(1) if mid else ""
-            name = re.sub(r"\(rev [0-9a-f]+\)", "", desc)
-            name = re.sub(r"\s*\[[0-9a-f]{4}:[0-9a-f]{4}\]\s*$", "", name).strip()
-            out.append({"slot": slot, "name": name, "pci_id": pid})
-    return out
+
+    return [dict(x) for x in _ttl_cached("gpu_list", 5.0, _build)]
 
 
 def _short_pci(v):
@@ -772,24 +878,32 @@ def _nvidia_mem_temp():
 
 
 def gpu_nvidia():
-    """所有 NVIDIA GPU 的实时状态；没有 nvidia-smi 返回 []。"""
+    """所有 NVIDIA GPU 的实时状态；没有 nvidia-smi 返回 []（2 秒缓存）。
+
+    显卡页每秒轮询 /api/gpu，告警每 5 秒也会问一次；nvidia-smi 每次要起
+    子进程、碰驱动卡住时单次就能阻塞几秒，必须做短缓存。
+    """
     if not U.have("nvidia-smi"):
         return []
-    fields = ["index,name,memory.total,driver_version,temperature.gpu,"
-              "utilization.gpu,pci.bus_id",
-              # 老驱动可能不认 pci.bus_id，退回不带槽位的查询
-              "index,name,memory.total,driver_version,temperature.gpu,utilization.gpu"]
-    for q in fields:
-        ok, out = run_ok(["nvidia-smi", "--query-gpu=" + q,
-                          "--format=csv,noheader,nounits"], timeout=6)
-        if ok:
-            gpus = _parse_nvidia_smi(out)
-            mt = _nvidia_mem_temp()
-            for g in gpus:
-                if g.get("index") in mt:
-                    g["mem_temp"] = mt[g["index"]]
-            return gpus
-    return []
+
+    def _build():
+        fields = ["index,name,memory.total,driver_version,temperature.gpu,"
+                  "utilization.gpu,pci.bus_id",
+                  # 老驱动可能不认 pci.bus_id，退回不带槽位的查询
+                  "index,name,memory.total,driver_version,temperature.gpu,utilization.gpu"]
+        for q in fields:
+            ok, out = run_ok(["nvidia-smi", "--query-gpu=" + q,
+                              "--format=csv,noheader,nounits"], timeout=6)
+            if ok:
+                gpus = _parse_nvidia_smi(out)
+                mt = _nvidia_mem_temp()
+                for g in gpus:
+                    if g.get("index") in mt:
+                        g["mem_temp"] = mt[g["index"]]
+                return gpus
+        return []
+
+    return [dict(x) for x in _ttl_cached("gpu_nvidia", 2.0, _build)]
 
 
 def gpu_driver():
@@ -844,53 +958,61 @@ def gpu_vram_temp():
 
 
 def hwmon_list():
-    """[{chip, label, value, unit, kind}]，已按类型 / 芯片 / 标签自然排序。"""
-    out = []
+    """[{chip, label, value, unit, kind}]，已按类型 / 芯片 / 标签自然排序（1 秒缓存）。"""
     if not IS_LINUX:
+        return []
+
+    def _build():
+        out = []
+        chips = read_glob("/sys/class/hwmon", r"^hwmon\d+$")
+        # 同名芯片要能分清：两块 NVMe 的 hwmon 都叫 nvme，不标设备就成对不上了
+        meta, dup = {}, {}
+        for chip in chips:
+            cname = read_line(os.path.join(chip, "name")) or os.path.basename(chip)
+            dev = os.path.basename(os.path.realpath(os.path.join(chip, "device")))
+            meta[chip] = (cname, dev)
+            dup.setdefault(cname, 0)
+            dup[cname] += 1
+        for chip in chips:
+            cname, dev = meta.get(chip, (os.path.basename(chip), ""))
+            shown = "%s(%s)" % (cname, dev) if dup.get(cname, 0) > 1 and dev else cname
+            for kind, unit, div in (("temp", "°C", 1000.0), ("fan", "RPM", 1.0),
+                                    ("in", "V", 1000.0), ("power", "W", 1e6)):
+                for f in read_glob(chip, r"^%s\d+_input$" % kind):
+                    base = os.path.basename(f)[:-6]
+                    v = read_int(f)
+                    if v is None:
+                        continue
+                    label = read_line(os.path.join(chip, base + "_label"))
+                    out.append({"chip": shown, "label": label or base,
+                                "value": v / div, "unit": unit, "kind": kind})
+        order = {"temp": 0, "fan": 1, "power": 2, "in": 3}
+        # Package 排在同芯片最前面，其余按 Core 编号自然序（Core 4 在 Core 12 前）
+        out.sort(key=lambda x: (order.get(x["kind"], 9), x["chip"],
+                                0 if x["label"].lower().startswith("package") else 1,
+                                U.natkey(x["label"])))
         return out
-    chips = read_glob("/sys/class/hwmon", r"^hwmon\d+$")
-    # 同名芯片要能分清：两块 NVMe 的 hwmon 都叫 nvme，不标设备就成对不上了
-    meta, dup = {}, {}
-    for chip in chips:
-        cname = read_line(os.path.join(chip, "name")) or os.path.basename(chip)
-        dev = os.path.basename(os.path.realpath(os.path.join(chip, "device")))
-        meta[chip] = (cname, dev)
-        dup.setdefault(cname, 0)
-        dup[cname] += 1
-    for chip in chips:
-        cname, dev = meta.get(chip, (os.path.basename(chip), ""))
-        shown = "%s(%s)" % (cname, dev) if dup.get(cname, 0) > 1 and dev else cname
-        for kind, unit, div in (("temp", "°C", 1000.0), ("fan", "RPM", 1.0),
-                                ("in", "V", 1000.0), ("power", "W", 1e6)):
-            for f in read_glob(chip, r"^%s\d+_input$" % kind):
-                base = os.path.basename(f)[:-6]
-                v = read_int(f)
-                if v is None:
-                    continue
-                label = read_line(os.path.join(chip, base + "_label"))
-                out.append({"chip": shown, "label": label or base,
-                            "value": v / div, "unit": unit, "kind": kind})
-    order = {"temp": 0, "fan": 1, "power": 2, "in": 3}
-    # Package 排在同芯片最前面，其余按 Core 编号自然序（Core 4 在 Core 12 前）
-    out.sort(key=lambda x: (order.get(x["kind"], 9), x["chip"],
-                            0 if x["label"].lower().startswith("package") else 1,
-                            U.natkey(x["label"])))
-    return out
+
+    return [dict(x) for x in _ttl_cached("hwmon_list", 1.0, _build)]
 
 
 # ============================================================
 #  服务与进程（服务器特色）
 # ============================================================
 def failed_units():
+    """systemd 启动失败的单元列表；无法判断（非 systemd 或 systemctl 执行失败）返回 None。"""
     if not IS_LINUX or not U.have("systemctl"):
-        return []
+        return None
+    if not os.path.isdir("/run/systemd/system"):
+        return None
     ok, out = run_ok(["systemctl", "--failed", "--no-legend", "--plain"], timeout=5)
+    if not ok and not out.strip():
+        return None
     res = []
-    if ok:
-        for line in out.splitlines():
-            p = line.split()
-            if p:
-                res.append(p[0])
+    for line in out.splitlines():
+        p = line.split()
+        if p:
+            res.append(p[0])
     return res
 
 

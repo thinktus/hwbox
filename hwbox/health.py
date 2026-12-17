@@ -76,21 +76,24 @@ def _check_disks(out, disks, check_smart):
 
     if bad:
         out.append({"level": "bad", "text": "磁盘故障：" + "；".join(bad)})
-    elif warn:
+    if warn:
         out.append({"level": "warn", "text": "磁盘需关注：" + "；".join(warn)})
-    elif unknown and len(unknown) == len(disks):
-        # 说清到底缺什么：工具没装 / 需要授权一次 / 盘本身不报 SMART
+    if unknown:
+        # 读不到必须单独说清：混在「正常 N 块」里会把读不到 SMART 的盘静默吞掉
         if not DK.smartctl_available():
             why = "未安装 smartmontools"
-        elif DK.smart(disks[0]["node"]).get("need_auth"):
-            why = "执行一次 hwbox --authorize 即可读取"
-        else:
+        elif DK.smart(unknown[0]).get("need_auth"):
+            why = "执行一次 hwbox --authorize（或页面上的授权按钮）即可读取"
+        elif len(unknown) == len(disks):
             why = "这些盘不提供 SMART 数据"
+        else:
+            why = "这些盘不提供 SMART 数据或读取失败"
+        shown = "、".join(unknown[:4]) + ("…" if len(unknown) > 4 else "")
         out.append({"level": "warn",
-                    "text": "无法读取 SMART（%d 块）：%s" % (len(unknown), why)})
-    else:
-        ok_n = len(disks) - len(unknown)
-        out.append({"level": "ok", "text": "磁盘 SMART 正常（%d 块）" % ok_n})
+                    "text": "无法读取 SMART（%d 块：%s）：%s"
+                            % (len(unknown), shown, why)})
+    if not (bad or warn or unknown):
+        out.append({"level": "ok", "text": "磁盘 SMART 正常（%d 块）" % len(disks)})
 
 
 def _check_capacity(out, disks):
@@ -155,11 +158,14 @@ def _check_services(out):
         bad = COL.failed_units()
     except Exception:
         return
+    if bad is None:
+        # 非 systemd 或 systemctl 执行失败：没有结论就不乱报「无失败单元」
+        return
     if bad:
         names = "、".join(str(u) for u in bad[:3])
         out.append({"level": "warn",
                     "text": "%d 个 systemd 单元启动失败：%s" % (len(bad), names)})
-    elif U.have("systemctl"):
+    else:
         out.append({"level": "ok", "text": "systemd 无失败单元"})
 
 

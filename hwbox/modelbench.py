@@ -20,20 +20,26 @@
    显存/内存、耗时不可控，所以只在「装了运行时 + 有可用模型」时才提供
    一键测速，其余情况只做探测和指路。
 
-3. **推荐模型清单**：全部指向 hf-mirror.com，只给链接与下载命令，不代下载。
+3. **推荐模型 + hf-mirror 模型搜索与一键下载**：清单和搜索结果都走 hf-mirror.com；
+   内置流式下载器（纯标准库）支持断点续传、实时速度与停止，下载到 ~/models。
 """
 
+import hashlib
 import json
 import os
 import platform
+import re
 import shutil
 import socket
 import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
+import urllib.parse
 import urllib.request
 
+from . import VERSION as _PKG_VERSION
 from .util import IS_LINUX
 
 
@@ -417,9 +423,11 @@ def stress(seconds=30, workers=None, cancel=None, on_update=None):
 # 有稳定命令行 / 本地 HTTP 接口的那两家（vLLM / llama.cpp）；
 # 其余只报「装了没 + 怎么用」。
 #
-# 模型一律不集成、不代下载：只给 hf-mirror.com 的链接与下载命令，用户自己下。
+# 模型一律不集成；下载、搜索全部直连 hf-mirror.com（国内镜像）。
+# 下载器把文件放到 ~/models/<owner>__<仓库名>/，下完本地大模型探测会自动认出来。
 _VLLM_API = os.environ.get("HWBOX_VLLM_API", "http://127.0.0.1:8000").rstrip("/")
 HF_MIRROR = "https://hf-mirror.com"
+MODEL_DIR = "~/models"
 
 
 def _run(argv, timeout=8, env_extra=None):
@@ -512,6 +520,55 @@ def _has_module(name):
         return bool(iu.find_spec(name))
     except Exception:
         return False
+
+
+_PY_LIB_PROBE = (("torch", "PyTorch"), ("transformers", "Transformers"),
+                 ("onnxruntime", "ONNX Runtime"))
+
+
+def _python_libs():
+    """探测本机 Python 推理库：当前解释器找不到时，再问系统 python3。
+
+    正式安装后 hwbox 跑在自带 CPython 上，它的 site-packages 是空的，
+    系统 pip 装的 torch / transformers / onnxruntime 在当前解释器里看不见。
+    这里只调 importlib.util.find_spec（不 import 大包），几毫秒就能问完。
+    """
+    names = set()
+    try:
+        import importlib.util as iu
+        for mod, _ in _PY_LIB_PROBE:
+            try:
+                if iu.find_spec(mod):
+                    names.add(mod)
+            except Exception:
+                pass
+    except Exception:
+        pass
+    if len(names) < len(_PY_LIB_PROBE):
+        code = ("import importlib.util as u, json;"
+                "print(json.dumps([m for m, _ in %r if u.find_spec(m)]))"
+                % (_PY_LIB_PROBE,))
+        cands = [shutil.which("python3"), "/usr/bin/python3", "/usr/local/bin/python3"]
+        seen = {os.path.realpath(sys.executable or "")}
+        for py in cands:
+            if not py:
+                continue
+            rp = os.path.realpath(py)
+            if rp in seen:
+                continue
+            seen.add(rp)
+            rc, out, _err = _run([py, "-c", code], timeout=6)
+            if rc != 0:
+                continue
+            try:
+                mods = json.loads((out or "").strip().splitlines()[-1])
+            except Exception:
+                continue
+            for mod in (mods if isinstance(mods, list) else []):
+                names.add(mod)
+            if len(names) >= len(_PY_LIB_PROBE):
+                break
+    return [label for mod, label in _PY_LIB_PROBE if mod in names]
 
 
 def _gpu_accel():
@@ -760,7 +817,7 @@ def detect_llm():
         vneed = ""
         vhowto = "点「测 token/s」会起一个临时 vllm serve 加载模型，生成 200 token 后自动关掉"
     else:
-        vneed = "模型（按下方 hf-mirror 清单下载，或手填目录 / 仓库名）"
+        vneed = "模型（在下方搜索或清单下载，或手填目录 / 仓库名）"
         vhowto = "先下模型，或在模型框里填本地目录 / HF 仓库名（仓库名会走 hf-mirror 拉取）"
     runtimes.append({
         "id": "vllm", "name": "vLLM", "installed": vinst,
@@ -771,8 +828,8 @@ def detect_llm():
         "need": vneed,
         "howto": vhowto,
         "install": "pip install vllm",
-        "run_cmd": "vllm serve ~/models/Qwen2.5-7B-Instruct --port 8000",
-        "model_hint": "模型目录或 HF 仓库名，如 ~/models/Qwen2.5-7B-Instruct",
+        "run_cmd": "vllm serve ~/models/Qwen__Qwen2.5-7B-Instruct --port 8000",
+        "model_hint": "模型目录或 HF 仓库名，如 ~/models/Qwen__Qwen2.5-7B-Instruct",
         "note": "GPU 上的高吞吐推理服务，OpenAI 兼容接口；适合批量 / 服务化",
     })
 
@@ -789,7 +846,7 @@ def detect_llm():
         lneed = "llama-bench（随 llama.cpp 一起发布，预编译包 / 完整编译才有）"
         lhowto = "已有 llama.cpp 但没找到 llama-bench，测速用不了；补装完整包即可"
     elif not gguf:
-        lneed = ".gguf 模型（按下方 hf-mirror 清单下，放到 ~/models）"
+        lneed = ".gguf 模型（在下方搜索 / 清单下载，会放到 ~/models）"
         lhowto = "把 .gguf 放到 ~/models 或 ~/Downloads 会自动认出来；也可手填绝对路径"
     else:
         lneed = ""
@@ -813,15 +870,7 @@ def detect_llm():
     })
 
     # ---- Python 推理库 ----
-    pylibs = []
-    try:
-        import importlib.util as iu
-        for mod, label in (("torch", "PyTorch"), ("transformers", "Transformers"),
-                           ("onnxruntime", "ONNX Runtime")):
-            if iu.find_spec(mod):
-                pylibs.append(label)
-    except Exception:
-        pass
+    pylibs = _python_libs()
     runtimes.append({
         "id": "python", "name": "Python 推理库", "installed": bool(pylibs),
         "path": "", "version": "、".join(pylibs) if pylibs else "",
@@ -895,7 +944,7 @@ def _llama_speed(model, cancel=None, on_progress=None):
     cands = _find_gguf()
     if not model:
         if not cands:
-            return {"error": "没有 .gguf 模型：在模型框填路径，或按下方 hf-mirror 清单下载到 ~/models"}
+            return {"error": "没有 .gguf 模型：在模型框填路径，或在下方搜索 / 清单一键下载到 ~/models"}
         m = cands[0]
     else:
         m = os.path.expanduser(model.strip())
@@ -960,7 +1009,7 @@ def _vllm_speed(model=None, cancel=None, on_progress=None):
     if not model:
         cands = _find_vllm_models()
         if not cands:
-            return {"error": "没有可用模型：在模型框填目录 / HF 仓库名，或按 hf-mirror 清单先下载"}
+            return {"error": "没有可用模型：在模型框填目录 / HF 仓库名，或在下方搜索 / 清单一键下载"}
         model = cands[0]["path"]
     model = os.path.expanduser(model.strip())
     port = _free_port()
@@ -1064,7 +1113,7 @@ def llm_speed(runtime, model=None, cancel=None, on_progress=None):
 
 
 # ============================================================
-#  三、推荐模型清单（全部指向 hf-mirror.com，hwbox 不代下载）
+#  三、推荐模型清单（全部指向 hf-mirror.com）
 # ============================================================
 HF_CLI = 'pip install -U "huggingface_hub[cli]"'
 
@@ -1072,8 +1121,8 @@ HF_CLI = 'pip install -U "huggingface_hub[cli]"'
 def downloads():
     """推荐模型：按档位给出 hf-mirror 链接与现成下载命令。
 
-    只给地址和命令，不代下也不代管 —— 模型动辄几个 GB，放哪、下哪个量化
-    由用户自己定。命令里的 HF_ENDPOINT 指向 hf-mirror.com（国内直连）。
+    界面上的「下载」按钮直接调 download() 一键下到 ~/models；cmd 字段保留给
+    终端用户复制；所有地址都指向 hf-mirror.com（国内直连）。
     """
 
     def gguf(name, repo, fname, size, note, tier):
@@ -1081,8 +1130,8 @@ def downloads():
             "runtime": "llama.cpp", "kind": "GGUF", "name": name, "repo": repo,
             "file": fname, "size": size, "note": note, "tier": tier,
             "url": "%s/%s" % (HF_MIRROR, repo),
-            "cmd": "HF_ENDPOINT=%s hf download %s %s --local-dir ~/models"
-                   % (HF_MIRROR, repo, fname),
+            "cmd": "HF_ENDPOINT=%s hf download %s %s --local-dir ~/models/%s"
+                   % (HF_MIRROR, repo, fname, repo.replace("/", "__", 1)),
         }
 
     def full(name, repo, size, note, tier):
@@ -1091,7 +1140,7 @@ def downloads():
             "file": "", "size": size, "note": note, "tier": tier,
             "url": "%s/%s" % (HF_MIRROR, repo),
             "cmd": "HF_ENDPOINT=%s hf download %s --local-dir ~/models/%s"
-                   % (HF_MIRROR, repo, name),
+                   % (HF_MIRROR, repo, repo.replace("/", "__", 1)),
         }
 
     return [
@@ -1111,3 +1160,460 @@ def downloads():
         full("Qwen2.5-14B-Instruct", "Qwen/Qwen2.5-14B-Instruct", "约 28 GB",
              "vLLM 高配档，24 GB 显存（4090 / 3090 / A5000 级）", "高配"),
     ]
+
+
+# ============================================================
+#  四、hf-mirror 搜索 + 一键下载
+# ============================================================
+# 只用标准库，不依赖 huggingface_hub / pip；搜索走 hf-mirror 的 /api/models，
+# 文件列表走 /api/models/<repo>/tree/main?recursive=true，下载走
+# https://hf-mirror.com/<repo>/resolve/main/<file>（LFS 文件支持 Range 续传）。
+_HF_UA = "hwbox/" + _PKG_VERSION
+_REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def _models_root():
+    return os.path.expanduser(MODEL_DIR)
+
+
+def _disp_path(path):
+    """家目录下显示成 ~/...，其它路径原样返回。"""
+    home = os.path.expanduser("~")
+    try:
+        rel = os.path.relpath(path, home)
+    except ValueError:
+        return path
+    if rel == ".":
+        return "~"
+    if rel.startswith(".."):
+        return path
+    return "~/" + rel.replace(os.sep, "/")
+
+
+def check_repo(repo):
+    """校验 HF 仓库名（owner/name），不合法抛 ValueError。"""
+    repo = (repo or "").strip()
+    if not _REPO_RE.match(repo):
+        raise ValueError("仓库名不合法，应为 owner/name，例如 Qwen/Qwen2.5-1.5B-Instruct")
+    return repo
+
+
+def _safe_relpath(path):
+    """校验仓库内相对路径：不能是绝对路径，不能含 ..。"""
+    if not isinstance(path, str):
+        raise ValueError("文件名必须是字符串")
+    if "\x00" in path:
+        raise ValueError("文件名含非法字符")
+    p = path.replace("\\", "/").strip()
+    if not p or p.startswith("/"):
+        raise ValueError("文件名不合法：%r" % (path,))
+    parts = p.split("/")
+    if any(x in ("", ".", "..") for x in parts):
+        raise ValueError("文件名含非法路径：%s" % path)
+    return "/".join(parts)
+
+
+def _next_link(url, headers):
+    """从 Link 响应头里取 rel="next" 的下一页地址，并限制在 hf-mirror 的 /api/ 内。"""
+    raw = (headers.get("Link") if headers else "") or ""
+    nxt = ""
+    for href, attrs in re.findall(r"<([^>]+)>([^,]*)", raw):
+        if re.search(r'rel\s*=\s*"?next"?', attrs, re.I):
+            nxt = href.strip()
+            break
+    if not nxt:
+        return ""
+    base = urllib.parse.urlparse(HF_MIRROR)
+    p = urllib.parse.urlparse(nxt)
+    if p.netloc in ("huggingface.co", "www.huggingface.co"):
+        nxt = urllib.parse.urlunparse(
+            (base.scheme, base.netloc, p.path, p.params, p.query, ""))
+        p = urllib.parse.urlparse(nxt)
+    if p.scheme != base.scheme or p.netloc != base.netloc \
+            or not p.path.startswith("/api/"):
+        return ""
+    return nxt
+
+
+def _cursor_of(url):
+    """从下一页 URL 的查询串里取 cursor；手工拆串，避免 + 被当成空格。"""
+    query = urllib.parse.urlparse(url).query
+    m = re.search(r"(?:^|&)cursor=([^&]+)", query)
+    return urllib.parse.unquote(m.group(1)) if m else ""
+
+
+def _hf_fetch(url, timeout=20, tries=3):
+    """GET JSON；对 429 / 502 / 503 与瞬时断网做短重试，返回 (数据, 响应头)。"""
+    req_headers = {"User-Agent": _HF_UA, "Accept": "application/json"}
+    last = ""
+    for attempt in range(tries):
+        req = urllib.request.Request(url, headers=req_headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                raw = r.read()
+                headers = r.headers
+            try:
+                return json.loads(raw.decode("utf-8", "replace")), headers
+            except Exception:
+                raise RuntimeError("hf-mirror 返回的不是合法 JSON")
+        except urllib.error.HTTPError as e:
+            last = "HTTP %s（%s）" % (e.code, e.reason)
+            if e.code == 404:
+                raise RuntimeError("hf-mirror 上找不到对应仓库或文件（HTTP 404）")
+            if e.code in (429, 502, 503, 504) and attempt < tries - 1:
+                delay = 1.2 * (attempt + 1)
+                ra = (e.headers.get("Retry-After") if e.headers else "") or ""
+                try:
+                    delay = max(delay, min(5.0, float(ra.strip())))
+                except ValueError:
+                    pass
+                time.sleep(delay)
+                continue
+            raise RuntimeError("hf-mirror 返回 %s" % last)
+        except urllib.error.URLError as e:
+            last = str(e.reason)
+            if attempt < tries - 1:
+                time.sleep(0.8 * (attempt + 1))
+                continue
+            raise RuntimeError("连不上 hf-mirror：%s" % last)
+        except RuntimeError:
+            raise
+        except Exception as e:
+            last = str(e)
+            if attempt < tries - 1:
+                time.sleep(0.8 * (attempt + 1))
+                continue
+            raise RuntimeError("访问 hf-mirror 失败：%s" % last)
+    raise RuntimeError("访问 hf-mirror 失败：%s" % last)
+
+
+def _hf_json(url, timeout=20, tries=3):
+    """GET JSON，只返回数据本体（不需要翻页头时用）。"""
+    data, _ = _hf_fetch(url, timeout=timeout, tries=tries)
+    return data
+
+
+def _fmt_size(n):
+    n = float(n or 0)
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return ("%.0f %s" if unit == "B" else "%.1f %s") % (n, unit)
+        n /= 1024.0
+    return "%.1f TB" % n
+
+
+def hf_search(query="", limit=24, cursor=""):
+    """搜索 hf-mirror 上的全部模型（走官方 /api/models?search=，按下载量排序）。
+
+    返回 {"query", "items", "next"}；next 非空时，把它作为 cursor 再调一次即可翻页。
+    """
+    q = (query or "").strip()[:120]
+    try:
+        limit = int(limit or 24)
+    except (TypeError, ValueError):
+        raise ValueError("limit 必须是整数")
+    limit = max(1, min(50, limit))
+    cursor = (cursor or "").strip()
+    if len(cursor) > 4096 or any(ord(c) < 32 for c in cursor):
+        raise ValueError("cursor 不合法")
+    params = {"limit": limit, "sort": "downloads", "direction": -1}
+    if q:
+        params["search"] = q
+    if cursor:
+        params["cursor"] = cursor
+    url = HF_MIRROR + "/api/models?" + urllib.parse.urlencode(params)
+    arr, headers = _hf_fetch(url)
+    if not isinstance(arr, list):
+        raise RuntimeError("hf-mirror 搜索结果格式异常")
+    items = []
+    for m in arr:
+        if not isinstance(m, dict) or not m.get("id"):
+            continue
+        tags = [t for t in (m.get("tags") or []) if isinstance(t, str)]
+        items.append({
+            "id": m["id"],
+            "downloads": int(m.get("downloads") or 0),
+            "likes": int(m.get("likes") or 0),
+            "pipeline_tag": m.get("pipeline_tag") or m.get("library_name") or "",
+            "tags": tags[:8],
+            "gguf": any(t.lower() == "gguf" for t in tags),
+            "url": "%s/%s" % (HF_MIRROR, urllib.parse.quote(m["id"], safe="/")),
+        })
+    nxt = _next_link(url, headers)
+    return {"query": q, "items": items, "next": _cursor_of(nxt) if nxt else ""}
+
+
+_HF_FILES_CACHE = {}
+_HF_FILES_TTL = 300.0
+_HF_TREE_MAX_PAGES = 50
+
+
+def hf_files(repo, fresh=False):
+    """列出仓库 main 分支的全部文件与大小（按体积从大到小）。"""
+    repo = check_repo(repo)
+    now = time.time()
+    hit = _HF_FILES_CACHE.get(repo)
+    if hit and not fresh and now - hit[0] < _HF_FILES_TTL:
+        return hit[1]
+    url = "%s/api/models/%s/tree/main?recursive=true&limit=1000" % (
+        HF_MIRROR, urllib.parse.quote(repo, safe="/"))
+    files = []
+    seen_pages = 0
+    while url:
+        seen_pages += 1
+        if seen_pages > _HF_TREE_MAX_PAGES:
+            raise RuntimeError("仓库文件太多（超过 %d 页），超出可处理上限"
+                               % _HF_TREE_MAX_PAGES)
+        arr, headers = _hf_fetch(url)
+        if isinstance(arr, list):
+            for e in arr:
+                if not isinstance(e, dict) or e.get("type") not in (None, "file"):
+                    continue
+                p = e.get("path") or e.get("rfilename")
+                if not p or p == ".gitattributes":
+                    continue
+                lfs = e.get("lfs") if isinstance(e.get("lfs"), dict) else None
+                size = e.get("size")
+                if size is None and lfs:
+                    size = lfs.get("size")
+                try:
+                    size = int(size or 0)
+                except (TypeError, ValueError):
+                    size = 0
+                sha = ""
+                if lfs:
+                    oid = str(lfs.get("oid") or "").strip().lower()
+                    if re.fullmatch(r"[0-9a-f]{64}", oid):
+                        sha = oid          # LFS 文件的 sha256
+                rec = {"path": p, "size": size}
+                if sha:
+                    rec["sha256"] = sha
+                files.append(rec)
+        url = _next_link(url, headers)
+    files.sort(key=lambda x: -x["size"])
+    out = {"repo": repo, "files": files,
+           "total_size": sum(f["size"] for f in files)}
+    if len(_HF_FILES_CACHE) > 80:
+        _HF_FILES_CACHE.clear()
+    _HF_FILES_CACHE[repo] = (now, out)
+    return out
+
+
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def download(repo, files=None, cancel=None, on_progress=None):
+    """把仓库或指定文件流式下载到 ~/models/<owner>__<仓库名>/，支持续传与校验。
+
+    目录名带上 owner，避免两个不同作者的仓库同名时互相覆盖。
+    files 为 None 时下载整个仓库；只给一个文件时也放进仓库同名子目录，
+    这样 llama.cpp（GGUF）和 vLLM（整目录）两边都能按目录认出来。
+    空列表不当作「整个仓库」，会直接报错，避免误触把几十 GB 全拉下来。
+    LFS 文件带 sha256 元数据时会在落盘前流式校验，不一致就删除损坏的 .part。
+    on_progress 每 ~0.25 秒回调一次：done/total/speed/file/index/count。
+    """
+    repo = check_repo(repo)
+    if files is not None:
+        if isinstance(files, str):
+            files = [files]
+        if not isinstance(files, (list, tuple)) or not files:
+            raise ValueError("files 必须是非空文件名列表；要下整个仓库请不传 files")
+    if cancel and cancel():
+        return {"repo": repo, "cancelled": True}
+    full_repo = files is None
+    meta = hf_files(repo)
+    size_map = {f["path"]: f["size"] for f in meta["files"]}
+    sha_map = {f["path"]: f.get("sha256") or "" for f in meta["files"]}
+    if full_repo:
+        chosen = [f["path"] for f in meta["files"]]
+        if not chosen:
+            raise RuntimeError("仓库里没有可下载的文件：%s" % repo)
+    else:
+        chosen = []
+        for p in files:
+            p = _safe_relpath(p)
+            if p not in chosen:
+                chosen.append(p)
+        miss = [p for p in chosen if p not in size_map]
+        if miss:
+            raise RuntimeError("仓库里没有这些文件：%s" % ", ".join(miss))
+    total = sum(max(0, size_map.get(p) or 0) for p in chosen)
+    dest_root = os.path.join(_models_root(), repo.replace("/", "__", 1))
+
+    # 开下之前先看盘够不够：几十 GB 的仓库别等到写满磁盘才失败
+    need = 0
+    for p in chosen:
+        exp = max(0, int(size_map.get(p) or 0))
+        if exp <= 0:
+            continue
+        dpath = os.path.join(dest_root, *p.split("/"))
+        if os.path.isfile(dpath) and os.path.getsize(dpath) == exp:
+            continue
+        part = dpath + ".part"
+        have = os.path.getsize(part) if os.path.isfile(part) else 0
+        if have > exp:
+            have = 0
+        need += max(0, exp - have)
+    if need:
+        probe = dest_root
+        while probe and not os.path.exists(probe):
+            up = os.path.dirname(probe)
+            if up == probe:
+                break
+            probe = up
+        try:
+            free = shutil.disk_usage(probe).free
+        except OSError:
+            free = None
+        if free is not None and free < need:
+            raise RuntimeError(
+                "磁盘空间不足：%s 还需下载 %s，所在分区只剩 %s；"
+                "腾出空间后重试（已下的 .part 可续传）"
+                % (_disp_path(dest_root), _fmt_size(need), _fmt_size(free)))
+
+    t_start = time.time()
+    done = 0
+    fetched = 0
+    last_emit = 0.0
+    speed = 0.0
+    speed_t = t_start
+    speed_b = 0
+
+    def emit(idx, p, dest, force=False):
+        nonlocal last_emit
+        now = time.time()
+        if not force and now - last_emit < 0.25:
+            return
+        last_emit = now
+        if on_progress:
+            on_progress({"done": min(done, total) if total else done,
+                         "total": total, "speed": speed, "file": p,
+                         "index": idx, "count": len(chosen),
+                         "dest": _disp_path(dest)})
+
+    for idx, p in enumerate(chosen, 1):
+        if cancel and cancel():
+            return {"repo": repo, "cancelled": True}
+        dest = os.path.join(dest_root, *p.split("/"))
+        part = dest + ".part"
+        expected = int(size_map.get(p) or 0)
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        if os.path.isfile(dest) and (expected <= 0 or os.path.getsize(dest) == expected):
+            done += os.path.getsize(dest)
+            emit(idx, p, dest, force=True)
+            continue
+        sha = sha_map.get(p) or ""
+        start = os.path.getsize(part) if os.path.isfile(part) else 0
+        if expected and start == expected:
+            if sha and _sha256_file(part).lower() != sha:
+                try:
+                    os.remove(part)
+                except OSError:
+                    pass
+                start = 0
+            else:
+                os.replace(part, dest)
+                done += start
+                emit(idx, p, dest, force=True)
+                continue
+        if expected and start > expected:
+            os.remove(part)
+            start = 0
+        url = "%s/%s/resolve/main/%s" % (
+            HF_MIRROR, urllib.parse.quote(repo, safe="/"),
+            urllib.parse.quote(p, safe="/"))
+        try:
+            r = None
+            for attempt in (0, 1):
+                headers = {"User-Agent": _HF_UA}
+                if start:
+                    headers["Range"] = "bytes=%d-" % start
+                req = urllib.request.Request(url, headers=headers)
+                try:
+                    r = urllib.request.urlopen(req, timeout=30)
+                    break
+                except urllib.error.HTTPError as e:
+                    if e.code == 416 and start and attempt == 0:
+                        os.remove(part)
+                        start = 0
+                        continue
+                    if e.code in (429, 502, 503, 504) and attempt == 0:
+                        time.sleep(1.5)
+                        continue
+                    raise
+            status = getattr(r, "status", 200)
+            if start and status == 206:
+                mode = "ab"
+                done += start
+            else:
+                mode = "wb"
+                start = 0
+            hasher = hashlib.sha256() if sha else None
+            if hasher is not None and mode == "ab" and start:
+                try:
+                    with open(part, "rb") as pf:
+                        while True:
+                            old = pf.read(1024 * 1024)
+                            if not old:
+                                break
+                            hasher.update(old)
+                except OSError:
+                    mode = "wb"
+                    start = 0
+                    hasher = hashlib.sha256()
+            with r, open(part, mode) as f:
+                while True:
+                    if cancel and cancel():
+                        return {"repo": repo, "cancelled": True}
+                    chunk = r.read(256 * 1024)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    if hasher is not None:
+                        hasher.update(chunk)
+                    n = len(chunk)
+                    done += n
+                    fetched += n
+                    now = time.time()
+                    if now - speed_t >= 0.5:
+                        speed = (fetched - speed_b) / (now - speed_t)
+                        speed_t = now
+                        speed_b = fetched
+                    emit(idx, p, dest)
+            got = os.path.getsize(part)
+            if expected and got != expected:
+                raise RuntimeError(
+                    "下载不完整：%s（%d / %d 字节），已保留 .part 可重试续传"
+                    % (p, got, expected))
+            if hasher is not None and hasher.hexdigest().lower() != sha:
+                try:
+                    os.remove(part)
+                except OSError:
+                    pass
+                raise RuntimeError("下载校验失败：%s 的 sha256 与仓库记录不一致，"
+                                   "已删除损坏的 .part，请重试" % p)
+            os.replace(part, dest)
+            emit(idx, p, dest, force=True)
+        except RuntimeError:
+            raise
+        except urllib.error.HTTPError as e:
+            raise RuntimeError("下载 %s 失败：HTTP %s（%s）" % (p, e.code, e.reason))
+        except urllib.error.URLError as e:
+            raise RuntimeError("下载 %s 失败：%s（已保留 .part 可重试续传）" % (p, e.reason))
+        except Exception as e:
+            raise RuntimeError("下载 %s 中断：%s（已保留 .part 可重试续传）" % (p, e))
+    elapsed = max(0.001, time.time() - t_start)
+    avg = (fetched / elapsed / 1048576.0) if fetched else 0.0
+    return {
+        "repo": repo, "path": _disp_path(dest_root), "root": dest_root,
+        "count": len(chosen), "bytes": total, "fetched": fetched,
+        "elapsed": round(elapsed, 1), "avg_mb_s": round(avg, 2),
+    }

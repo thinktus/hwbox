@@ -3,6 +3,7 @@
 import json
 import os
 import re
+import threading
 import time
 
 from . import priv as PRIV
@@ -14,20 +15,41 @@ _SKIP_TYPE = {"loop", "ram", "zram", "dm", "md"}
 _SKIP_NAME = re.compile(r"^(loop|ram|zram|sr)\d*$")
 
 
+_LSBLK_LOCK = threading.Lock()
+_LSBLK_CACHE = {"ts": 0.0, "tree": []}
+_LSBLK_TTL = 2.0
+
+
+def clear_lsblk_cache():
+    with _LSBLK_LOCK:
+        _LSBLK_CACHE.update(ts=0.0, tree=[])
+
+
 def _lsblk_tree():
-    """用 lsblk -J 拿完整设备树；失败返回 []。"""
+    """用 lsblk -J 拿完整设备树；失败返回 []（2 秒缓存）。
+
+    磁盘页每秒拉 /api/disks，每块盘还会问分区 / 挂载点；不缓存的话
+    每秒都会重新 fork 一串 lsblk。设备树两秒内不变，短缓存足够。
+    """
     if not IS_LINUX or not U.have("lsblk"):
         return []
+    now = time.time()
+    with _LSBLK_LOCK:
+        if _LSBLK_CACHE["tree"] is not None and now - _LSBLK_CACHE["ts"] < _LSBLK_TTL:
+            return _LSBLK_CACHE["tree"]
+    tree = []
     ok, out = run_ok(["lsblk", "-J", "-b", "-o",
                       "NAME,KNAME,SIZE,TYPE,FSTYPE,MOUNTPOINT,MODEL,SERIAL,ROTA,TRAN,LABEL,REV,VENDOR"],
                      timeout=6)
-    if not ok or not out.strip():
-        return []
-    try:
-        data = json.loads(out)
-    except Exception:
-        return []
-    return data.get("blockdevices") or []
+    if ok and out.strip():
+        try:
+            data = json.loads(out)
+            tree = data.get("blockdevices") or []
+        except Exception:
+            tree = []
+    with _LSBLK_LOCK:
+        _LSBLK_CACHE.update(ts=time.time(), tree=tree)
+    return tree
 
 
 def _num(v):
@@ -39,6 +61,13 @@ def _num(v):
 
 def _clean(s):
     return str(s).strip() if s else ""
+
+
+def _as_num(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
 
 
 def _is_disk(node):
@@ -138,7 +167,7 @@ def primary_mount(disk_node):
     if "/" in mounts:
         return "/"
     for m in mounts:
-        if m.startswith("/home") or m.startswith("/data") or m.startswith("/var"):
+        if any(m == p or m.startswith(p + "/") for p in ("/home", "/data", "/var")):
             return m
     return mounts[0]
 
@@ -247,7 +276,8 @@ def _smart_read(node_name):
          "health": None, "temp": None, "power_on_hours": None,
          "power_cycles": None, "attrs": [], "model": "", "serial": "",
          "firmware": "", "protocol": "", "capacity": None,
-         "reallocated": None, "pending": None, "wear": None, "errors_log": None,
+         "reallocated": None, "pending": None, "wear": None, "wear_pct": None,
+         "errors_log": None, "critical_warning": None, "media_errors": None,
          "source": "", "cache_ts": 0.0, "need_auth": False}
 
     if not IS_LINUX:
@@ -340,8 +370,9 @@ def _parse_json(j, d):
             d["reallocated"] = raw
         elif "current_pending" in low:
             d["pending"] = raw
-        elif "wear_leveling" in low or "media_wearout" in low or "percentage_used" in low:
-            d["wear"] = raw
+        # 不再把 ATA 的 Wear_Leveling_Count / Media_Wearout raw 当百分比：
+        # 那是厂商编码值（可能是擦除次数甚至反向计数），只有 NVMe 的
+        # percentage_used 才是标准 0-100 的寿命消耗。
 
     # NVMe 专有字段
     nv = j.get("nvme_smart_health_information_log") or {}
@@ -352,8 +383,17 @@ def _parse_json(j, d):
             d["power_on_hours"] = nv.get("power_on_hours")
         if d["power_cycles"] is None:
             d["power_cycles"] = nv.get("power_cycles")
-        d["wear"] = nv.get("percentage_used", d["wear"])
-        d["errors_log"] = nv.get("media_errors", d["errors_log"])
+        pct = _as_num(nv.get("percentage_used"))
+        if pct is not None:
+            d["wear"] = int(pct) if pct == int(pct) else pct
+            d["wear_pct"] = d["wear"]
+        me = nv.get("media_errors")
+        if me is not None:
+            d["media_errors"] = me
+            d["errors_log"] = me
+        cw = nv.get("critical_warning")
+        if cw is not None:
+            d["critical_warning"] = cw
         for k, label in (("critical_warning", "严重警告"),
                          ("available_spare", "可用备用块"),
                          ("data_units_read", "读取单位"),
@@ -397,6 +437,19 @@ def _parse_text(txt, d):
     if m:
         d["power_cycles"] = int(m.group(1))
 
+    # NVMe 文本输出（老版本 smartctl 没有 -j 时的回退）
+    m = re.search(r"Percentage Used:\s*(\d+)%", txt)
+    if m:
+        d["wear"] = int(m.group(1))
+        d["wear_pct"] = d["wear"]
+    m = re.search(r"Media and Data Integrity Errors:\s*([\d,]+)", txt)
+    if m:
+        d["media_errors"] = int(m.group(1).replace(",", ""))
+        d["errors_log"] = d["media_errors"]
+    m = re.search(r"Critical Warning:\s*0x([0-9a-fA-F]+)", txt)
+    if m:
+        d["critical_warning"] = int(m.group(1), 16)
+
     for line in txt.splitlines():
         m = re.match(r"^\s*(\d+)\s+(\S+)\s+(0x[0-9a-fA-F]+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s*(.*)$", line)
         if not m:
@@ -416,8 +469,7 @@ def _parse_text(txt, d):
             d["reallocated"] = item["raw"]
         elif "current_pending" in low:
             d["pending"] = item["raw"]
-        elif "wear_leveling" in low or "media_wearout" in low:
-            d["wear"] = item["raw"]
+        # ATA 的 Wear_Leveling / Media_Wearout raw 不是统一百分比，不拿来当寿命
 
     if not d["health"]:
         d["health"] = "未知"
@@ -437,6 +489,12 @@ def smart_verdict(s):
         bad.append("已重映射 %s 个扇区" % s["reallocated"])
     if s.get("pending") not in (None, 0):
         bad.append("待重映射 %s 个扇区" % s["pending"])
+    cw = _as_num(s.get("critical_warning"))
+    if cw:
+        bad.append("NVMe 严重警告标志 0x%x" % int(cw))
+    me = _as_num(s.get("media_errors"))
+    if me and me > 0:
+        bad.append("NVMe 介质错误 %d 次" % int(me))
     if bad:
         return "bad", "；".join(bad)
     t = s.get("temp")
@@ -444,7 +502,7 @@ def smart_verdict(s):
         return "warn", "温度偏高（%d°C）" % int(t)
     if t is not None and t >= 50:
         return "warn", "温度略高（%d°C）" % int(t)
-    wear = s.get("wear")
-    if isinstance(wear, (int, float)) and wear >= 80:
+    wear = _as_num(s.get("wear_pct"))
+    if wear is not None and wear >= 80:
         return "warn", "寿命已消耗 %d%%" % int(wear)
     return "ok", "各项指标正常"

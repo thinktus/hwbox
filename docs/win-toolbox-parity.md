@@ -48,9 +48,9 @@
 | 图吧工具 | Linux 替代 | hwbox 现在 | 差异 / 说明 |
 |---|---|---|---|
 | GPU-Z | `nvidia-smi` / `radeontop` / `glxinfo` / `nvidia-settings` | 显卡页自带逐卡型号、驱动、显存、温度、利用率；前三个已收录，`nvidia-settings` 本次新增 | 多卡按 PCI 地址对齐，BMC 显卡也列出来 |
-| FurMark | `gpu-burn` / `glmark2` | 都已收录（`FurMark` 本身也在，但 Linux 版停在 2011 年，新卡跑不动） | 烤卡用 `gpu-burn`，图形栈验证用 `glmark2` |
+| FurMark | `gpustress` / `glmark2` | 都已收录（`FurMark` 本身也在，但 Linux 版停在 2011 年，新卡跑不动） | 烤卡用内嵌 `gpustress`，图形栈验证用 `glmark2` |
 | GpuTest | 本身跨平台 | 不收录 | 要桌面会话 + 图形栈，服务器上用不上，已有 `glmark2` / `vkmark` |
-| 一键烤显卡 / 显存 | `gpu-burn` / `rocminfo`（AMD） | `gpu-burn` 已收录，`rocminfo` 本次新增 | 显存专项可用 `cuda-bandwidthTest` / `nvbandwidth`（已收录） |
+| 一键烤显卡 / 显存 | `gpustress` / `rocminfo`（AMD） | `gpustress` 已内嵌，`rocminfo` 本次新增 | 显存专项可用 `gpustress --mode memtest/fill` / `nvbandwidth` |
 | nvInspector | `nvidia-smi` / `nvidia-debugdump` | `nvidia-smi` 已收录 | `nvidia-debugdump` 随驱动，出问题才抓 dump，不单列成条目 |
 
 ### 磁盘 / SSD（6 项）

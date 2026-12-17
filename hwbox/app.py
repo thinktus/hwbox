@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 
+from . import VERSION
 from . import bench as B
 from . import collect as COL
 from . import disk as DK
@@ -18,8 +19,6 @@ from . import util as U
 from . import ui as UI
 from .ui import C as T
 from .ui import paint
-
-VERSION = "0.1.4"
 
 # 导航结构：section 为分组标题，其余为页面 (key, 名称, 是否实时刷新)
 NAV = [
@@ -42,33 +41,42 @@ NAV = [
 PAGE_KEYS = [x[0] for x in NAV if x[0] != "section"]
 
 
-def _burn(duration):
-    """CPU 满载负载，供压测子进程调用。"""
-    end = time.time() + duration
-    x = 12345
-    while time.time() < end:
-        for _ in range(50000):
-            x = (x * 1103515245 + 12345) & 0x7FFFFFFF
-    return x
+class _Cancelled(Exception):
+    """后台任务被用户按 x 终止。"""
 
 
-def _tui_elevate():
-    """安装 / 要 root 的工具用什么提权：已是 root → []，不行 → None。"""
+def _terminate_proc(p):
+    """终止外部工具进程：优先杀整个进程组（工具常常再 fork 子进程）。"""
     try:
-        if hasattr(os, "geteuid") and os.geteuid() == 0:
-            return []
+        if os.name == "posix":
+            import signal
+            os.killpg(p.pid, signal.SIGTERM)
+            return
     except Exception:
         pass
-    if shutil.which("sudo"):
+    try:
+        p.terminate()
+    except Exception:
+        pass
+
+
+def _burn(duration, result_q=None, cancel=None):
+    """CPU 满载负载，供压测子进程调用；返回 LCG 迭代次数。"""
+    end = time.time() + duration
+    x = 12345
+    ops = 0
+    while time.time() < end:
+        if cancel and cancel():
+            break
+        for _ in range(50000):
+            x = (x * 1103515245 + 12345) & 0x7FFFFFFF
+        ops += 50000
+    if result_q is not None:
         try:
-            if subprocess.run(["sudo", "-n", "true"], stdout=subprocess.DEVNULL,
-                              stderr=subprocess.DEVNULL, timeout=4).returncode == 0:
-                return ["sudo", "-n"]
+            result_q.put(ops)
         except Exception:
             pass
-    if shutil.which("pkexec"):
-        return ["pkexec"]
-    return None
+    return ops
 
 
 # ============================================================
@@ -90,6 +98,7 @@ class RawTerminal(object):
             self._fd = sys.stdin.fileno()
             self._old = termios.tcgetattr(self._fd)
             tty.setcbreak(self._fd)
+            _INPUT_BUF.clear()
         except Exception:
             self._old = None
         return self
@@ -105,6 +114,7 @@ class RawTerminal(object):
             pass
 
     def resume(self):
+        _INPUT_BUF.clear()
         if self._old is None:
             return
         try:
@@ -123,33 +133,122 @@ class RawTerminal(object):
         return False
 
 
-def read_key(timeout=0.4):
-    """读一个按键，超时返回 None。方向键返回 'up'/'down'/'left'/'right'。"""
-    if os.name == "nt":
-        return _read_key_windows(timeout)
+# 输入缓冲：os.read 一次可能读回多个字节（方向键整段、快速连按），
+# 不能交给 sys.stdin 的文本缓冲，否则 select 看不到已缓冲的剩余字节，
+# 方向键会被拆成孤立的 ESC 丢掉。这里统一按字节读，剩下的留在缓冲里。
+_INPUT_BUF = bytearray()
+_ESC_TIMEOUT = 0.05
+
+
+def _stdin_fd():
     try:
-        import select
-        r, _, _ = select.select([sys.stdin], [], [], timeout)
-        if not r:
-            return None
-        ch = sys.stdin.read(1)
-        if ch != "\x1b":
-            return ch
-        # 转义序列
-        r2, _, _ = select.select([sys.stdin], [], [], 0.05)
-        if not r2:
-            return "\x1b"
-        seq = sys.stdin.read(1)
-        if seq == "[":
-            r3, _, _ = select.select([sys.stdin], [], [], 0.05)
-            if not r3:
-                return None
-            fin = sys.stdin.read(1)
-            return {"A": "up", "B": "down", "C": "right", "D": "left",
-                    "5": "pgup", "6": "pgdn", "H": "home", "F": "end"}.get(fin)
-        return None
+        return sys.stdin.fileno()
     except Exception:
         return None
+
+
+def _read_byte(timeout):
+    """读一个字节；优先消耗上次多读进来的缓冲。超时返回 None。"""
+    if _INPUT_BUF:
+        b = _INPUT_BUF[0]
+        del _INPUT_BUF[0]
+        return b
+    fd = _stdin_fd()
+    if fd is None:
+        return None
+    try:
+        import select
+        r, _, _ = select.select([fd], [], [], max(0.0, timeout))
+    except Exception:
+        return None
+    if not r:
+        return None
+    try:
+        chunk = os.read(fd, 64)
+    except (OSError, ValueError):
+        return None
+    if not chunk:
+        return None
+    _INPUT_BUF.extend(chunk)
+    b = _INPUT_BUF[0]
+    del _INPUT_BUF[0]
+    return b
+
+
+def _map_csi(body, final):
+    """CSI 序列 → 按键名。body 是终止字符前的参数（如 '1;5'），final 是终止字符。"""
+    if final == "~":
+        code = body.split(";")[0]
+        return {"1": "home", "7": "home", "4": "end", "8": "end",
+                "5": "pgup", "6": "pgdn", "2": "insert", "3": "delete"}.get(code)
+    return {"A": "up", "B": "down", "C": "right", "D": "left",
+            "H": "home", "F": "end", "Z": "backtab"}.get(final)
+
+
+def _decode_char(first):
+    """把首字节 + 后续 UTF-8 续字节解成一个字符。"""
+    if first < 0x80:
+        return chr(first)
+    if 0xC0 <= first < 0xE0:
+        need = 1
+    elif 0xE0 <= first < 0xF0:
+        need = 2
+    elif 0xF0 <= first < 0xF8:
+        need = 3
+    else:
+        return None
+    data = bytearray([first])
+    for _ in range(need):
+        nb = _read_byte(_ESC_TIMEOUT)
+        if nb is None:
+            break
+        data.append(nb)
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+
+
+def read_key(timeout=0.4):
+    """读一个按键，超时返回 None。方向键返回 'up'/'down'/'left'/'right'。
+
+    直接从文件描述符按字节读并维护剩余缓冲：既兼容 xterm 的 ESC[ 序列，
+    也兼容 tmux/screen 等应用光标模式下的 ESC O 序列，且快速连按不丢键。
+    """
+    if os.name == "nt":
+        return _read_key_windows(timeout)
+    b = _read_byte(timeout)
+    if b is None:
+        return None
+    if b != 0x1b:
+        if b in (0x7f, 0x08):
+            return "backspace"
+        return _decode_char(b)
+    # ESC：等一小会儿看后面是否跟着序列
+    b2 = _read_byte(_ESC_TIMEOUT)
+    if b2 is None:
+        return "\x1b"
+    if b2 == ord("O"):
+        # SS3（应用光标模式）：ESC O A / B / C / D / H / F ...
+        b3 = _read_byte(_ESC_TIMEOUT)
+        if b3 is None:
+            return None
+        return {"A": "up", "B": "down", "C": "right", "D": "left",
+                "H": "home", "F": "end"}.get(chr(b3))
+    if b2 == ord("["):
+        # CSI：ESC [ [参数...] 终止字符（0x40-0x7E）
+        buf = bytearray()
+        while True:
+            nb = _read_byte(_ESC_TIMEOUT)
+            if nb is None:
+                return None
+            if 0x40 <= nb <= 0x7E:
+                return _map_csi(buf.decode("ascii", "ignore"), chr(nb))
+            buf.append(nb)
+            if len(buf) > 16:
+                return None
+    # Alt+字母等：忽略，避免误触发
+    return None
 
 
 def _read_key_windows(timeout):
@@ -165,7 +264,8 @@ def _read_key_windows(timeout):
             if ch in ("\x00", "\xe0"):
                 code = msvcrt.getwch()
                 return {"H": "up", "P": "down", "K": "left", "M": "right",
-                        "I": "pgup", "Q": "pgdn"}.get(code)
+                        "I": "pgup", "Q": "pgdn", "G": "home",
+                        "O": "end"}.get(code)
             return ch
         time.sleep(0.02)
     return None
@@ -185,9 +285,11 @@ class App(object):
         self.tool_scope = "suite"      # 操作模式作用于哪个页面工具
         self.tool_acts = []
         self.tool_idx = 0
+        self.tool_show_log = False     # 操作浮层：True 看日志，False 看条目列表
         self.running = True
         self.message = ""
         self.msg_until = 0
+        self._msg_shown = False
         # 后台任务
         self.task = None
         self.task_thread = None
@@ -215,7 +317,8 @@ class App(object):
         # 工具操作模式是浮层：在哪一页按 t 就操作哪一页的工具
         if self.tool_mode:
             return P.tools_action_page(w, self.tool_acts, self.tool_idx,
-                                       self.task, self.tool_scope_title())
+                                       self.task, self.tool_scope_title(),
+                                       show_log=self.tool_show_log)
         if key == "overview":
             return P.overview(w)
         if key == "cpu":
@@ -243,6 +346,10 @@ class App(object):
     # ── 绘制 ──
     def draw(self):
         W, H = self.screen.size()
+        key = self.page_key()
+        if key == "disk":
+            n = len(DK.list_disks())
+            self.disk_sel = 0 if n <= 0 else min(self.disk_sel, n - 1)
         content_w = W - self.screen.nav_width - 4
         try:
             content = self.render_page(content_w)
@@ -252,21 +359,34 @@ class App(object):
         # 兜底：任何一行都不能超出内容区，否则右边框会被顶破
         content = [UI.clip(line, content_w) for line in content]
 
-        vis = max(1, H - 3)
+        vis = max(1, H - 4)
         self._total = len(content)
         self._vis = vis
         max_scroll = max(0, len(content) - vis)
+        self._max_scroll = max_scroll
         if self.scroll > max_scroll:
             self.scroll = max_scroll
+        if self.scroll < 0:
+            self.scroll = 0
 
         footer = self._footer()
-        hint = " ↑↓ 切换  ←→ 选项  Enter 执行  r 刷新  q 退出 "
+        self._msg_shown = bool(self.message and time.time() < self.msg_until)
+        hint = " ↑↓ 切换页  PgUp/PgDn 滚动  r 刷新  q 退出 "
         if self.tool_mode:
-            hint = " ↑↓ 选条目  Enter 执行  x 终止  Esc/q 返回 "
-        elif TL.cats_of_page(self.page_key()):
-            hint = " ↑↓ 切换页  PgUp/PgDn 滚动  t 工具装/跑  q 退出 "
-        elif self.page_key() == "suite":
+            if self.tool_show_log:
+                hint = " ↑↓ 回列表  Enter 再执行  x 终止  Esc/q 回列表 "
+            else:
+                hint = " ↑↓ 选条目  Enter 执行  x 终止  Esc/q 返回 "
+        elif key == "disk":
+            hint = " ↑↓ 切换页  ←→ 换设备  PgUp/PgDn 滚动  t 磁盘工具  q 退出 "
+        elif key == "suite":
             hint = " ↑↓ 切换页  PgUp/PgDn 滚动  Enter 进入操作  q 退出 "
+        elif key in ("bench", "stress"):
+            hint = " ↑↓ 切换页  PgUp/PgDn 滚动  Enter 开始测试  q 退出 "
+        elif key == "report":
+            hint = " ↑↓ 切换页  PgUp/PgDn 滚动  Enter 导出报告  q 退出 "
+        elif TL.cats_of_page(key):
+            hint = " ↑↓ 切换页  PgUp/PgDn 滚动  t 工具装/跑  q 退出 "
         self.screen.render(self.page_title(), "", NAV, self.nav_idx,
                            content, footer, scroll=self.scroll, hint=hint)
 
@@ -291,7 +411,9 @@ class App(object):
         key = self.page_key()
         if key == "disk":
             n = len(DK.list_disks())
-            return " 磁盘 %d/%d   ←→ 换设备   Enter 测速 " % (self.disk_sel + 1, max(1, n))
+            if not n:
+                return " 未检测到物理磁盘 "
+            return " 磁盘 %d/%d   ←→ 换设备   t 磁盘工具 " % (self.disk_sel + 1, n)
         if self.is_live():
             return " 实时刷新中 · 每 2 秒"
         return " hwbox %s   Linux 硬件工具箱" % VERSION
@@ -300,37 +422,56 @@ class App(object):
     def handle(self, k):
         if self.tool_mode:
             if k in ("\x1b", "q", "Q", "t", "T"):
-                self.tool_mode = False
-                self.notify("已退出工具操作")
+                if self.tool_show_log:
+                    # 先回条目列表，再按一次才退出工具操作
+                    self.tool_show_log = False
+                    self.scroll = 0
+                    self.notify("已返回条目列表")
+                else:
+                    self.tool_mode = False
+                    self.tool_show_log = False
+                    self.scroll = 0
+                    self.notify("已退出工具操作")
                 return
-            elif k in ("up", "k"):
-                self.tool_idx = (self.tool_idx - 1) % max(1, len(self.tool_acts))
-                return
-            elif k in ("down", "j"):
-                self.tool_idx = (self.tool_idx + 1) % max(1, len(self.tool_acts))
+            elif k in ("up", "k", "down", "j"):
+                # 在日志视图里按方向键，先回到列表再移动，避免看不见选中项
+                if self.tool_show_log:
+                    self.tool_show_log = False
+                    self.scroll = 0
+                if k in ("up", "k"):
+                    self.tool_idx = (self.tool_idx - 1) % max(1, len(self.tool_acts))
+                else:
+                    self.tool_idx = (self.tool_idx + 1) % max(1, len(self.tool_acts))
                 return
             elif k in ("x", "X"):
-                t = self.task or {}
-                p = t.get("proc")
-                if t.get("running") and p is not None and p.poll() is None:
-                    try:
-                        p.terminate()
-                    except Exception:
-                        pass
-                    self.notify("已请求终止…", 3)
-                else:
-                    self.notify("当前没有在跑的任务")
+                self.cancel_task()
                 return
             elif k in ("\r", "\n", " "):
                 self.run_tool_action()
                 return
-            elif k in ("left", "right", "pgup", "pgdn") or k.isdigit():
-                # 方向键 / 数字键：收起浮层，交回页面导航
-                self.tool_mode = False
+            elif k == "pgdn":
+                if self.tool_show_log:
+                    self.scroll = min(getattr(self, "_max_scroll", 10 ** 9),
+                                      self.scroll + 10)
+                return
+            elif k == "pgup":
+                if self.tool_show_log:
+                    self.scroll = max(0, self.scroll - 10)
+                return
+            elif k == "home":
+                if self.tool_show_log:
+                    self.scroll = 0
+                return
+            elif k == "end":
+                if self.tool_show_log:
+                    self.scroll = getattr(self, "_max_scroll", 0)
                 return
             else:
                 return
         if k in ("q", "Q", "\x03"):
+            if k != "\x03" and self.task and self.task.get("running"):
+                self.notify("任务正在运行：按 x 终止任务后再按 q 退出", 4)
+                return
             self.running = False
             return
         if k in ("up", "k"):
@@ -347,16 +488,27 @@ class App(object):
             return
         if k == "right":
             if self.page_key() == "disk":
-                self.disk_sel = min(len(DK.list_disks()) - 1, self.disk_sel + 1)
+                n = len(DK.list_disks())
+                if n:
+                    self.disk_sel = min(n - 1, self.disk_sel + 1)
             return
-        if k in ("pgdn",):
-            self.scroll += 10
+        if k == "pgdn":
+            self.scroll = min(getattr(self, "_max_scroll", 10 ** 9), self.scroll + 10)
             return
-        if k in ("pgup",):
+        if k == "pgup":
             self.scroll = max(0, self.scroll - 10)
+            return
+        if k == "home":
+            self.scroll = 0
+            return
+        if k == "end":
+            self.scroll = getattr(self, "_max_scroll", 0)
             return
         if k in ("r", "R"):
             self.notify("已刷新")
+            return
+        if k in ("x", "X"):
+            self.cancel_task()
             return
         if k in ("t", "T"):
             # t = 在当前页装 / 跑这一页的外部工具（不必再切页找）
@@ -412,7 +564,7 @@ class App(object):
                                  "sec": sec, "root": bool(t.get("root")),
                                  "label": "运行（≤%d 秒）" % sec})
             elif t.get("installed") and t.get("blocked_by"):
-                # 装好了但前置没就绪（gpu-burn 没驱动）：列出来告诉人等什么，
+                # 装好了但前置没就绪（gpustress 没驱动）：列出来告诉人等什么，
                 # 别让它在列表里凭空消失，让人以为工具没装上
                 acts.append({"name": t["name"], "kind": "blocked",
                              "label": "等「%s」就绪" % t["blocked_by"],
@@ -422,14 +574,16 @@ class App(object):
                              "pkgs": [t["pkg_here"]],
                              "label": "安装 %s" % t["pkg_here"]})
             elif not t.get("installed") and TL.recipe_for(t["name"]):
-                # 源里没有、但能拉源码编译的（gpu-burn / STREAM / UnixBench…）：
+                # 源里没有、但能拉源码编译的（STREAM / UnixBench / cuda_memtest…）：
                 # SSH 场景下没有网页界面，这里不给入口就只能自己去 clone + make
                 miss = TL.recipe_need_missing(t["name"])
                 acts.append({"name": t["name"], "kind": "recipe",
                              "label": TL.recipe_label(t["name"], miss)})
         self.tool_acts = acts
         self.tool_idx = 0
+        self.tool_show_log = False
         self.tool_mode = True
+        self.scroll = 0
         if not acts:
             self.notify("没有可操作的条目：装好的都能跑，剩下的缺编译前置或只能手动下载", 4)
 
@@ -452,13 +606,11 @@ class App(object):
             return
 
         need_root = (a["kind"] in ("install", "install_all", "recipe")) or a.get("root")
-        pre, feed, pw = [], False, ""
-        if need_root:
-            if U.is_root():
-                pre = []
-            elif PRIV.sudo_n_ok():
+        pre, feed = [], False
+        if need_root and not U.is_root():
+            if PRIV.sudo_n_ok():
                 pre = ["sudo", "-n"]
-            elif PRIV.sudo_ok():
+            elif PRIV.password_needed(force=True):
                 pw = self.ask_password("需要 root 权限，输入 sudo 密码（回车取消）：")
                 if not pw:
                     self.notify("已取消：装包 / 这个工具需要 sudo 密码", 5)
@@ -486,11 +638,10 @@ class App(object):
             with open(sh, "w") as f:
                 f.write("\n".join(["set -e", "cd " + srcdir] + list(r["steps"])) + "\n")
             argv = pre + ["bash", sh]
-            title = "编译安装 " + a["name"]
+            title = "安装 " + a["name"]
         elif a["kind"] in ("install", "install_all"):
-            from .server import _INSTALL_ARGV
             pm = TL.pkg_manager()
-            base = _INSTALL_ARGV.get("dnf" if pm == "yum" else pm)
+            base = TL.INSTALL_ARGV.get("dnf" if pm == "yum" else pm)
             if not base:
                 self.notify("认不出包管理器，没法装", 4)
                 return
@@ -511,9 +662,14 @@ class App(object):
                             % (a["name"], need), 8)
                 return
 
+        self.tool_show_log = True
+        self.scroll = 0
+
         def work():
             t0 = time.time()
             self.task["log"] = []
+            cancelled = False
+            timed_out = False
             try:
                 with open(logpath, "w", encoding="utf-8", errors="replace") as f:
                     head = "$ " + " ".join(argv)
@@ -527,7 +683,8 @@ class App(object):
                     p = subprocess.Popen(
                         argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                         stdin=subprocess.PIPE if feed else subprocess.DEVNULL,
-                        text=True, errors="replace", bufsize=1, env=env)
+                        text=True, errors="replace", bufsize=1, env=env,
+                        start_new_session=(os.name == "posix"))
                     self.task["proc"] = p
                     if feed:
                         try:
@@ -550,13 +707,36 @@ class App(object):
                     th.start()
                     while p.poll() is None:
                         self.task["progress"] = "执行中 %ds" % int(time.time() - t0)
+                        if self.task.get("cancel"):
+                            _terminate_proc(p)
+                            self._task_log("[已终止]")
+                            cancelled = True
+                            break
                         if limit and time.time() - t0 > limit:
-                            p.terminate()
+                            _terminate_proc(p)
                             self._task_log("[超时 %d 秒，已终止]" % limit)
+                            timed_out = True
                             break
                         time.sleep(0.15)
                     code = p.wait()
                     th.join(timeout=1.5)
+                if not cancelled and self.task.get("cancel"):
+                    # 按 x 时子进程可能恰好自己退出了，循环来不及看到标志
+                    cancelled = True
+                    self._task_log("[已终止]")
+                if cancelled:
+                    self.task["cancelled"] = True
+                    self.task["progress"] = "已终止"
+                    self.task["result"] = "已终止 · 完整日志 %s" % logpath
+                    self.notify("已终止：%s" % title, 4)
+                    return
+                if timed_out:
+                    self.task["cancelled"] = True
+                    self.task["progress"] = "超时终止"
+                    self.task["result"] = "超过 %d 秒已终止 · 完整日志 %s" % (
+                        limit, logpath)
+                    self.notify("已超时终止：%s" % title, 4)
+                    return
                 self.task["progress"] = "结束（退出码 %d）" % code
                 self.task["result"] = "退出码 %d · 完整日志 %s" % (code, logpath)
                 # 退出码非 0 且是认识的那种报错（没显卡 / 驱动没起来）→ 直接说人话
@@ -598,7 +778,7 @@ class App(object):
                 if srcdir:
                     shutil.rmtree(srcdir, ignore_errors=True)
 
-        self._run_task(title, work)
+        self._run_task(title, work, kind="tool")
 
     # ── 交互式提权与实时输出 ──
     def ask_password(self, prompt="sudo 密码（回车取消）："):
@@ -657,36 +837,82 @@ class App(object):
         self.msg_until = time.time() + seconds
 
     # ── 后台任务 ──
-    def _run_task(self, name, fn):
+    def cancel_task(self, silent=False):
+        """请求终止当前后台任务（压测子进程 / 外部工具子进程）。"""
+        t = self.task
+        if not (t and t.get("running")):
+            if not silent:
+                self.notify("当前没有在跑的任务")
+            return False
+        t["cancel"] = True
+        p = t.get("proc")
+        if p is not None:
+            try:
+                if p.poll() is None:
+                    _terminate_proc(p)
+            except Exception:
+                pass
+        for proc in list(t.get("procs") or []):
+            try:
+                if proc.is_alive():
+                    proc.terminate()
+            except Exception:
+                pass
+        if not silent:
+            self.notify("已请求终止…", 3)
+        return True
+
+    def _run_task(self, name, fn, kind=""):
         if self.task and self.task.get("running"):
             self.notify("已有任务在跑，等它结束")
             return
-        self.task = {"name": name, "running": True, "progress": "0%",
-                     "result": None, "log": []}
+        self.task = {"name": name, "kind": kind, "running": True, "progress": "0%",
+                     "result": None, "log": [], "cancel": False,
+                     "cancelled": False, "error": None, "procs": []}
         t = threading.Thread(target=fn, daemon=True)
         self.task_thread = t
         t.start()
 
     def start_bench(self):
         def work():
+            def cancelled():
+                return bool(self.task and self.task.get("cancel"))
+
+            def check():
+                if cancelled():
+                    raise _Cancelled()
+
             try:
                 self.task["progress"] = "单核吞吐…"
-                single = B.cpu_single(1.0)
+                single = B.cpu_single(1.0, cancel=cancelled)
+                check()
                 self.task["progress"] = "多核吞吐…"
-                multi, info = B.cpu_multi(1.5)
+                multi, info = B.cpu_multi(1.5, cancel=cancelled)
+                check()
                 self.task["progress"] = "内存带宽…"
                 mb, minfo = B.mem_bandwidth(0.8)
-                # 磁盘：选容量最大的盘
+                check()
+                # 磁盘：选容量最大、且当前用户在盘上真有可写目录的一块
                 disks = DK.list_disks()
                 dres = {}
-                if disks:
-                    d = max(disks, key=lambda x: x["size"])
-                    mount = DK.primary_mount(d["node"])
-                    if mount:
-                        self.task["progress"] = "磁盘顺序读写…"
-                        dres = B.disk_seq(mount, 128)
-                        dres["mount"] = mount
-                        dres["node"] = d["node"]
+                for d in sorted(disks, key=lambda x: x["size"], reverse=True):
+                    work, _mount = DK.writable_dir(d["node"])
+                    if not work:
+                        continue
+                    self.task["progress"] = "磁盘顺序读写…"
+                    r = B.disk_seq(work, 128, cancel=cancelled)
+                    if r.get("cancelled"):
+                        check()
+                        dres = r
+                        break
+                    if r.get("error"):
+                        dres = r
+                        continue
+                    r["mount"] = work
+                    r["node"] = d["node"]
+                    dres = r
+                    break
+                check()
                 cs = B.score_cpu(single, multi)
                 ms = B.score_mem(mb)
                 ds = B.score_disk(dres.get("write", 0), dres.get("read", 0))
@@ -698,17 +924,21 @@ class App(object):
                     "cpu_score": cs, "mem_score": ms, "disk_score": ds,
                     "total": total, "grade": grade, "desc": desc, "color": color,
                 }
+            except _Cancelled:
+                self.task["cancelled"] = True
             except Exception as e:
                 self.task["error"] = str(e)
             finally:
                 self.task["running"] = False
-        self._run_task("综合跑分", work)
+        self._run_task("综合跑分", work, kind="bench")
 
     def start_stress(self):
         def work():
             st = {"seconds": 60.0, "elapsed": 0.0, "temp_start": COL.cpu_temp(),
                   "temp_now": None, "temp_peak": None, "temp_end": None,
-                  "done": False, "verdict": None}
+                  "avg_ops": 0.0, "throttle": False, "freq_now": None,
+                  "freq_peak": None, "done": False, "cancelled": False,
+                  "verdict": None}
             self.task["stress"] = st
             peak = st["temp_start"] or 0.0
             st["temp_peak"] = peak or None
@@ -716,54 +946,121 @@ class App(object):
             t0 = time.time()
 
             procs = []
+            q = None
+            ops = 0
             try:
-                if hasattr(os, "fork"):
-                    import multiprocessing as mp
-                    ctx = mp.get_context("fork")
-                    n = os.cpu_count() or 1
-                    for _ in range(n):
-                        p = ctx.Process(target=_burn, args=(st["seconds"],), daemon=True)
-                        p.start()
-                        procs.append(p)
-                else:
-                    _burn(st["seconds"])
-            except Exception as e:
-                self.task["progress"] = "进程模式失败：%s" % str(e)[:30]
-                _burn(st["seconds"])
-
-            # 监控温度，直到时间结束或进程退出
-            while time.time() - t0 < st["seconds"]:
-                time.sleep(1.2)
-                cur = COL.cpu_temp()
-                st["elapsed"] = time.time() - t0
-                st["temp_now"] = cur
-                if cur:
-                    peak = max(peak, cur)
-                    st["temp_peak"] = peak
-                self.task["progress"] = "%.0f%%" % (st["elapsed"] * 100 / st["seconds"])
-                if procs and all(not p.is_alive() for p in procs):
-                    break
-
-            for p in procs:
                 try:
-                    p.join(timeout=3)
-                    if p.is_alive():
-                        p.terminate()
-                except Exception:
-                    pass
+                    if hasattr(os, "fork"):
+                        import multiprocessing as mp
+                        ctx = mp.get_context("fork")
+                        n = os.cpu_count() or 1
+                        q = ctx.Queue()
+                        for _ in range(n):
+                            p = ctx.Process(target=_burn, args=(st["seconds"], q),
+                                            daemon=True)
+                            p.start()
+                            procs.append(p)
+                            # 每启动一个就登记，按 x 时能立刻停掉已经起来的子进程
+                            self.task["procs"] = procs
+                    else:
+                        ops = _burn(st["seconds"])
+                except Exception as e:
+                    self.task["progress"] = "进程模式失败：%s" % str(e)[:30]
+                    for p in procs:
+                        try:
+                            if p.is_alive():
+                                p.terminate()
+                        except Exception:
+                            pass
+                    procs = []
+                    self.task["procs"] = procs
+                    q = None
+                    ops = _burn(st["seconds"],
+                                cancel=lambda: bool(self.task and self.task.get("cancel")))
 
-            st["elapsed"] = min(st["elapsed"] or st["seconds"], st["seconds"])
-            st["temp_end"] = COL.cpu_temp()
-            st["done"] = True
-            if peak >= 90:
-                st["verdict"] = ("bad", "峰值温度 %.0f°C，散热明显不足，建议检查风扇与风道" % peak)
-            elif peak >= 80:
-                st["verdict"] = ("warn", "峰值温度 %.0f°C，偏高，长时间满载需注意" % peak)
-            elif peak:
-                st["verdict"] = ("ok", "峰值温度 %.0f°C，散热正常" % peak)
-            else:
-                st["verdict"] = ("unknown", "未读到温度传感器，无法判断散热")
-        self._run_task("压力测试", work)
+                # 监控温度 / 频率，直到时间结束、进程退出或用户终止
+                low_freq = 0
+                while time.time() - t0 < st["seconds"]:
+                    if self.task.get("cancel"):
+                        st["cancelled"] = True
+                        self.task["cancelled"] = True
+                        break
+                    time.sleep(1.2)
+                    if self.task.get("cancel"):
+                        st["cancelled"] = True
+                        self.task["cancelled"] = True
+                        break
+                    cur = COL.cpu_temp()
+                    st["elapsed"] = time.time() - t0
+                    st["temp_now"] = cur
+                    if cur:
+                        peak = max(peak, cur)
+                        st["temp_peak"] = peak
+                    fr = COL.cpu_freq_now()
+                    st["freq_now"] = fr
+                    if fr:
+                        fp = st.get("freq_peak") or 0.0
+                        if fr > fp:
+                            st["freq_peak"] = fp = fr
+                        # 前 4 秒是升频阶段；之后连续两次低于峰值 82% 才认定降频，
+                        # 避免调度器在空闲核心上的瞬时读数误报
+                        if st["elapsed"] >= 4 and fp > 0 and fr < fp * 0.82:
+                            low_freq += 1
+                            if low_freq >= 2:
+                                st["throttle"] = True
+                        else:
+                            low_freq = 0
+                    self.task["progress"] = "%.0f%%" % (
+                        st["elapsed"] * 100 / st["seconds"])
+                    if procs and all(not p.is_alive() for p in procs):
+                        break
+
+                if st["cancelled"]:
+                    for p in procs:
+                        try:
+                            if p.is_alive():
+                                p.terminate()
+                        except Exception:
+                            pass
+
+                for p in procs:
+                    try:
+                        p.join(timeout=3)
+                        if p.is_alive():
+                            p.terminate()
+                    except Exception:
+                        pass
+
+                if q is not None:
+                    total_ops = 0
+                    while True:
+                        try:
+                            total_ops += q.get(timeout=0.2)
+                        except Exception:
+                            break
+                    ops = total_ops
+                run_s = min(max(1e-6, time.time() - t0), st["seconds"])
+                workers = max(1, len(procs))
+                st["avg_ops"] = ops / run_s / workers
+                st["elapsed"] = run_s
+                st["temp_end"] = COL.cpu_temp()
+                if st["cancelled"]:
+                    self.notify("已终止压力测试", 4)
+                    return
+                st["done"] = True
+                if peak >= 90:
+                    st["verdict"] = ("bad", "峰值温度 %.0f°C，散热明显不足，建议检查风扇与风道" % peak)
+                elif peak >= 80:
+                    st["verdict"] = ("warn", "峰值温度 %.0f°C，偏高，长时间满载需注意" % peak)
+                elif peak:
+                    st["verdict"] = ("ok", "峰值温度 %.0f°C，散热正常" % peak)
+                else:
+                    st["verdict"] = ("unknown", "未读到温度传感器，无法判断散热")
+            except Exception as e:
+                self.task["error"] = str(e)
+            finally:
+                self.task["running"] = False
+        self._run_task("压力测试", work, kind="stress")
 
     def export_report(self):
         path = os.path.expanduser("~/hwbox-report.txt")
@@ -779,23 +1076,60 @@ class App(object):
         interactive = sys.stdin.isatty() and sys.stdout.isatty()
         term = RawTerminal(interactive)
         self._term = term
+        old_handlers = {}
+        if interactive:
+            try:
+                import signal
+
+                def _on_term(_signum, _frame):
+                    raise KeyboardInterrupt()
+
+                for sig in ("SIGTERM", "SIGHUP"):
+                    name = getattr(signal, sig, None)
+                    if name is not None:
+                        old_handlers[name] = signal.getsignal(name)
+                        signal.signal(name, _on_term)
+            except Exception:
+                old_handlers = {}
         with term:
             if interactive:
-                sys.stdout.write("\x1b[?25l")   # 隐藏光标
+                # 进入备用屏幕并隐藏光标，退出时原样还原终端内容
+                sys.stdout.write("\x1b[?1049h\x1b[?25l")
             try:
+                self.draw()
+                if not interactive:
+                    return
                 while self.running:
-                    self.draw()
-                    if not interactive:
-                        break
                     busy = bool(self.task and self.task.get("running"))
-                    k = read_key(0.25 if busy else 0.5)
+                    live = busy or self.is_live()
+                    # 实时页 / 任务进行中按刷新间隔重绘；静态页只在按键后或提示
+                    # 过期时重绘，免得每 0.5 秒重跑一遍 SMART / 工具检测。
+                    timeout = 0.25 if busy else (2.0 if live else 1.0)
+                    k = read_key(timeout)
                     if k:
                         self.handle(k)
+                        if not self.running:
+                            break
+                        self.draw()
+                        continue
+                    if live:
+                        self.draw()
+                    elif self._msg_shown and not (self.message
+                                                  and time.time() < self.msg_until):
+                        self.draw()
             except KeyboardInterrupt:
                 pass
             finally:
+                # 退出时别把子进程留在后台
+                self.cancel_task(silent=True)
                 if interactive:
-                    sys.stdout.write("\x1b[?25h\x1b[0m\n")
+                    sys.stdout.write("\x1b[?25h\x1b[0m\x1b[?1049l")
+                    try:
+                        import signal
+                        for name, handler in old_handlers.items():
+                            signal.signal(name, handler)
+                    except Exception:
+                        pass
 
 
 def dump_all():

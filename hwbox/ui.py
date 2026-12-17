@@ -299,10 +299,12 @@ class Screen(object):
 
     def size(self):
         s = shutil.get_terminal_size((100, 32))
-        return max(60, s.columns), max(16, s.lines)
+        # 最后留一列不写满：整行写满末列会让终端进入待换行状态，下一行输出时
+        # 意外多滚一行，顶部标题栏就被顶出屏幕。
+        return max(60, s.columns - 1), max(16, s.lines)
 
     def clear(self):
-        if _use_color and sys.stdout.isatty():
+        if sys.stdout.isatty():
             sys.stdout.write("\x1b[H\x1b[2J")
         else:
             sys.stdout.write("\n" * 2)
@@ -322,10 +324,10 @@ class Screen(object):
 
         # ── 顶部标题栏 ──
         brand = " " + paint("hwbox", C.title) + paint("  " + subtitle, C.mute)
-        out.append(paint(fit("", W), C.dim) if False else self._top_bar(title, W))
+        out.append(self._top_bar(title, W))
 
         # ── 主体：左导航 + 右内容 ──
-        body_h = H - 3                 # 减去顶栏、底栏、两行空隙
+        body_h = H - 4                 # 顶栏 + 列头 + 底框线 + 底栏各占 1 行
         nav_lines = self._nav_block(nav, active, nw, body_h)
         content_lines = self._content_block(content, right_w, body_h, scroll)
 
@@ -345,7 +347,13 @@ class Screen(object):
         out.append(paint("└" + "─" * nw + "┴" + "─" * right_w + "┘", C.dim))
         out.append(spad(left_txt, W - swidth(hint)) + paint(hint, C.dim))
 
-        sys.stdout.write("\n".join(out) + "\n")
+        frame = "\n".join(out)
+        if sys.stdout.isatty():
+            # 光标回左上角原地覆盖整帧，再用 ESC[J 清掉上一帧多出来的尾巴，
+            # 避免每 0.5 秒整屏清空造成闪烁；不输出结尾换行，防止滚屏。
+            sys.stdout.write("\x1b[H" + frame + "\x1b[J")
+        else:
+            sys.stdout.write(frame + "\n")
         sys.stdout.flush()
 
     def _top_bar(self, title, W):

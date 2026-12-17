@@ -65,6 +65,19 @@ def enable():
                    14.8, 7.4, 21.3, 6.1, 18.2, 30.7, 9.3, 25.6] * 2
     _patch(COL, "per_core_usage", lambda: _demo_cores)
     _patch(COL, "cpu_temp", lambda: 52.0)
+    _patch(COL, "cpu_temp_each", lambda: [
+        {"label": "Package id 0", "value": 52.0},
+        {"label": "Core 0", "value": 49.0},
+        {"label": "Core 4", "value": 51.0},
+        {"label": "Core 8", "value": 54.0},
+        {"label": "Core 12", "value": 50.0},
+        {"label": "Package id 1", "value": 53.0},
+    ])
+    _patch(COL, "core_threads", lambda: [
+        {"core": core, "pkg": pkg,
+         "threads": [pkg * 32 + core, pkg * 32 + core + 16]}
+        for pkg in range(2) for core in range(16)
+    ])
 
     # ── 内存 ──
     _patch(COL, "mem_info", lambda: {
@@ -91,6 +104,10 @@ def enable():
     _patch(COL, "mem_slots", lambda: [dict(x, populated=True) for x in _demo_mods])
     _patch(COL, "mem_status", lambda: {"source": "live", "ts": 0.0,
                                        "need_auth": False, "error": ""})
+    _patch(COL, "mem_temp_each", lambda: [
+        {"label": "DIMM A1", "value": 38.5},
+        {"label": "DIMM B1", "value": 39.2},
+    ])
 
     # ── 网络 ──
     _patch(COL, "net_ifaces", lambda: [
@@ -117,6 +134,9 @@ def enable():
         "index": "0", "name": "NVIDIA RTX A5000", "mem": "24576",
         "driver": "550.90.07", "temp": "38", "util": "0", "pci": "3b:00.0"}])
     _patch(COL, "gpu_driver", lambda: COL.gpu_nvidia()[0])
+    _patch(COL, "gpu_temp_each", lambda: [
+        {"name": "NVIDIA RTX A5000", "value": 38.0, "source": "nvidia-smi"},
+    ])
 
     # ── 传感器 ──
     _patch(COL, "hwmon_list", lambda: [
@@ -223,14 +243,16 @@ def _smart_for(node):
     base = {"device": "/dev/" + node, "node": node, "error": None,
             "model": "", "serial": "", "firmware": "", "protocol": "",
             "capacity": None, "attrs": [], "reallocated": 0, "pending": 0,
-            "wear": None, "errors_log": 0}
+            "wear": None, "wear_pct": None, "errors_log": 0,
+            "critical_warning": 0, "media_errors": 0}
     if node == "nvme0n1":
         base.update({
             "health": "PASSED", "temp": 41, "power_on_hours": 12408,
             "power_cycles": 96, "model": "Samsung PM9A3 960GB",
             "serial": "S6B2NX0T512345", "firmware": "GDC5902Q",
             "protocol": "NVMe", "capacity": 960 * 1000 ** 3,
-            "wear": 4, "errors_log": 0,
+            "wear": 4, "wear_pct": 4, "errors_log": 0,
+            "critical_warning": 0, "media_errors": 0,
             "attrs": [
                 {"id": "", "name": "严重警告", "value": 0, "worst": "", "thresh": "", "raw": "", "failed": False},
                 {"id": "", "name": "可用备用块", "value": 100, "worst": "", "thresh": "", "raw": "%", "failed": False},
@@ -267,10 +289,16 @@ def _demo_verdict(s):
         return "unknown", s["error"]
     if s.get("health") == "FAILED":
         return "bad", "SMART 自检未通过"
+    if s.get("critical_warning"):
+        return "bad", "NVMe 严重警告标志 0x%x" % int(s["critical_warning"])
+    if s.get("media_errors"):
+        return "bad", "NVMe 介质错误 %d 次" % int(s["media_errors"])
     t = s.get("temp")
-    wear = s.get("wear")
-    if wear and wear >= 80:
-        return "warn", "寿命已消耗 %d%%" % int(wear)
-    if t and t >= 50:
+    if t is not None and t >= 60:
         return "warn", "温度偏高（%d°C）" % int(t)
+    if t is not None and t >= 50:
+        return "warn", "温度略高（%d°C）" % int(t)
+    wear = s.get("wear_pct")
+    if wear is not None and wear >= 80:
+        return "warn", "寿命已消耗 %d%%" % int(wear)
     return "ok", "各项指标正常"

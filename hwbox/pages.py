@@ -141,7 +141,7 @@ def overview(w):
         L.append(paint(" " + mk + " ", mc) + text)
 
     L += _gap()
-    L.append(paint(" 提示：按 ↑↓ 切换条目，r 刷新，q 退出", T.dim))
+    L.append(paint(" 提示：按 ↑↓ 切换页面，r 刷新，q 退出", T.dim))
     L += _para("外部工具跟着部件走：处理器 / 内存 / 磁盘 / 显卡 / 网络各页末尾就是该部件的工具，"
                "整套基准与系统级剖析在「综合测试」页。", w, T.dim)
     return L
@@ -636,13 +636,26 @@ def bench_page(w, task=None):
     L += _para("全部为本地计算与临时文件，不改系统配置，测完自动清理", w, T.dim)
     L.append("")
 
-    running = bool(task and task.get("running"))
-    res = (task or {}).get("result")
+    mine = bool(task and task.get("kind") == "bench")
+    running = bool(mine and task.get("running"))
+    res = task.get("result") if mine and isinstance(task.get("result"), dict) else None
 
     if running:
         L.append(paint(" ● 正在测试…  ", T.warn) + paint(str(task.get("progress", "")), T.head))
         L.append("")
         L.append(paint("   大致的顺序：单核 → 多核 → 内存 → 磁盘，一般 30～60 秒", T.mute))
+        L.append(paint("   按 x 可终止本次测试", T.dim))
+        return L
+
+    if mine and task.get("cancelled"):
+        L.append(paint(" ■ 已终止本次测试（未跑完）", T.warn))
+        L.append("")
+        L.append(paint(" 按 Enter 重新测试", T.head))
+        return L
+    if mine and task.get("error"):
+        L.append(paint(" 测试失败：" + str(task["error"]), T.bad))
+        L.append("")
+        L.append(paint(" 按 Enter 重新测试", T.head))
         return L
 
     if not res:
@@ -698,8 +711,9 @@ def stress_page(w, task=None):
         L.append(paint(_l, T.mute))
     L.append("")
 
-    running = bool(task and task.get("running"))
-    st = (task or {}).get("stress") or {}
+    mine = bool(task and task.get("kind") == "stress")
+    running = bool(mine and task.get("running"))
+    st = (task.get("stress") if mine else None) or {}
 
     if running:
         el = st.get("elapsed", 0)
@@ -719,6 +733,26 @@ def stress_page(w, task=None):
             L.append(paint(" 峰值温度  ", T.mute) + paint("%.0f °C" % peak, pc))
         if st.get("throttle"):
             L.append(paint(" 检测到频率下降，可能触及温度墙或功耗墙", T.warn))
+        L.append("")
+        L.append(paint(" 按 x 可提前终止", T.dim))
+        return L
+
+    if mine and task.get("cancelled"):
+        L.append(paint(" ■ 已终止压力测试（未跑完）", T.warn))
+        L.append("")
+        if st.get("elapsed"):
+            L.append(paint(" 已运行  ", T.mute) +
+                     paint("%.0f 秒" % st["elapsed"], T.head))
+        if st.get("temp_peak"):
+            L.append(paint(" 峰值温度  ", T.mute) +
+                     paint("%.0f °C" % st["temp_peak"], T.head))
+        L.append("")
+        L.append(paint(" 按 Enter 重新测试", T.head))
+        return L
+    if mine and task.get("error"):
+        L.append(paint(" 测试失败：" + str(task["error"]), T.bad))
+        L.append("")
+        L.append(paint(" 按 Enter 重新测试", T.head))
         return L
 
     if st.get("done"):
@@ -948,9 +982,11 @@ def suite_page(w):
     return L
 
 
-def tools_action_page(w, acts, sel, task, scope=""):
+def tools_action_page(w, acts, sel, task, scope="", show_log=False):
     """外部工具的操作模式：↑↓ 选条目，Enter 执行，Esc/q 返回，输出实时滚在这里。"""
     title = ("%s · 外部工具" % scope) if scope else "综合测试 · 外部工具"
+    if task and task.get("kind") != "tool":
+        task = None
     L = [section(title, w, T.title)]
     L += _para("↑↓ 选条目  Enter 执行  x 终止  Esc/q 返回。要 root 的会先问一次 "
                "sudo 密码；输出实时显示在下面，同时留一份 /tmp/hwbox-tool.log。", w, T.dim)
@@ -971,12 +1007,15 @@ def tools_action_page(w, acts, sel, task, scope=""):
         rows.append([(mark, T.key if i == sel else T.mute),
                      (U.dtrunc(a["name"], 22), T.val if i == sel else T.mute),
                      (a["label"], T.mute)])
-    if task and (task.get("log") or task.get("running")):
-        # 条目多的时候先看输出：实时日志比列表更值得占屏幕
-        pass
-    else:
+    has_log = bool(task and (task.get("log") or task.get("running")
+                             or task.get("result")))
+    if not (show_log and has_log):
+        # 列表视图：选完条目按 Enter 后才切到实时日志
         L += table([Col("", "c", 1), Col("条目", "l", 22),
                     Col("动作", "l", 12, flex=True)], rows, w)
+        if has_log:
+            L.append("")
+            L.append(paint(" Enter 查看/再执行当前条目；Esc/q 返回", T.dim))
         return L
 
     tail = (task.get("log") or [])[-14:]

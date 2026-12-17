@@ -11,6 +11,7 @@
 
 import argparse
 import os
+import secrets
 import shutil
 import socket
 import sys
@@ -123,7 +124,7 @@ def cmd_forget():
     from hwbox import disk as DK
     from hwbox import priv as P
 
-    d = P.cache_dir()
+    d = P.cache_dir(create=False)
     P.clear_cache()
     COL.reset_mem_cache()
     DK.clear_smart_cache()
@@ -146,9 +147,15 @@ def main(argv=None):
   hwbox --authorize        输一次 sudo 密码，缓存内存条与 SMART
                            （之后普通用户启动也能看到，不用再输）
   hwbox --forget           清除上面那份授权缓存
-  hwbox --serve            网页服务：本机 http://127.0.0.1:27182/，
-                           局域网 http://本机IP:27182/（不用口令）
+  hwbox --serve            网页服务：监听 0.0.0.0:27182，自动生成一次性访问口令，
+                           启动后按终端里打印的 ?t= 地址从局域网打开
+  hwbox --serve --remote-readonly
+                           同上网页服务，但局域网客户端只读（不能启动/取消任务或改配置）
   hwbox --demo --gui       用示例数据预览图形界面（任何系统可用）
+  hwbox --bw-server        启动内置网卡测速服务端（默认 0.0.0.0:5201），
+                           在另一台机器上点「网卡测速」或执行页面测速即可
+  hwbox --accept           命令行一键验收（CPU/内存/硬盘/GPU/PCIe/网卡），
+                           生成文本 + HTML 验收报告
   hwbox --map              硬件 → 工具映射表（哪块硬件用哪个工具，本机装没装）
   hwbox --map-md           同一张表输出 Markdown，方便贴文档
 """)
@@ -165,7 +172,9 @@ def main(argv=None):
                     help="以网页服务方式运行，局域网内其它机器也能直接打开")
     ap.add_argument("--host", default="", help="监听地址（默认 --serve 时 0.0.0.0，--gui 时 127.0.0.1）")
     ap.add_argument("--token", default="",
-                    help="可选：给网页加一道口令（默认不加）")
+                    help="网页访问口令（监听局域网且未指定时自动生成一次性口令）")
+    ap.add_argument("--remote-readonly", action="store_true",
+                    help="局域网远程访问只读：禁止远程启动/取消任务、确认告警、装跑工具与修改配置")
     ap.add_argument("--port", type=int, default=0,
                     help="监听端口（默认 27182；被占用时自动往后顺延）")
     ap.add_argument("--no-window", action="store_true",
@@ -175,6 +184,14 @@ def main(argv=None):
                     help="窗口方式：auto / gtk（GTK+WebKit）/ chrome（Chromium 内核）/ browser")
     ap.add_argument("--dump", action="store_true", help="把所有页面打印到标准输出（开发用）")
     ap.add_argument("--report", metavar="FILE", help="直接生成文本报告并退出")
+    ap.add_argument("--accept", action="store_true",
+                    help="命令行执行一键验收并生成验收报告")
+    ap.add_argument("--bw-server", action="store_true",
+                    help="启动内置网卡测速服务端（配合页面/验收里的网卡测速）")
+    ap.add_argument("--bw-port", type=int, default=5201,
+                    help="内置测速服务端端口（默认 5201）")
+    ap.add_argument("--bw-host", default="0.0.0.0",
+                    help="内置测速服务端监听地址（默认 0.0.0.0）")
     ap.add_argument("--no-serial", action="store_true", help="报告中隐藏序列号")
     ap.add_argument("--no-color", action="store_true", help="不使用颜色")
     ap.add_argument("-v", "--version", action="store_true", help="显示版本")
@@ -183,6 +200,48 @@ def main(argv=None):
     if args.version:
         print("hwbox %s" % __import__("hwbox").VERSION)
         return 0
+
+    if args.bw_server:
+        from hwbox import netbench as NB
+        return NB.serve(port=args.bw_port, host=args.bw_host)
+
+    if args.accept:
+        class _CliJob(object):
+            def __init__(self):
+                self.progress = 0.0
+                self.message = ""
+
+            def set(self, pct=None, msg=None):
+                if pct is not None:
+                    self.progress = pct
+                if msg:
+                    self.message = msg
+                    print("  %s" % msg, flush=True)
+
+            def cancelled(self):
+                return False
+
+        from hwbox import accept as A
+        print("开始一键验收（CPU / 内存 / 硬盘 / GPU / PCIe / 网卡）…", flush=True)
+        try:
+            r = A.run_acceptance(_CliJob(), {})
+        except KeyboardInterrupt:
+            print("\n已中断")
+            return 130
+        if r.get("cancelled"):
+            print("已取消")
+            return 130
+        print("")
+        print("总体结果：%s" % r.get("summary"))
+        for it in r.get("items") or []:
+            print("  [%s] %s：%s" % (it.get("status"), it.get("name"),
+                                     it.get("summary")))
+        rp = r.get("report") or {}
+        if rp.get("txt"):
+            print("文本报告：%s" % rp["txt"])
+        if rp.get("html"):
+            print("HTML 报告：%s" % rp["html"])
+        return 0 if r.get("overall") != "fail" else 1
 
     if args.forget:
         return cmd_forget()
@@ -216,16 +275,22 @@ def main(argv=None):
         from hwbox import server as S
 
         host = args.host or ("0.0.0.0" if args.serve else "127.0.0.1")
-        remote = host not in ("127.0.0.1", "localhost", "")
-        token = args.token                      # 不主动生成，默认不设口令
+        loopback = host in ("127.0.0.1", "localhost", "::1", "")
+        token = (args.token or "").strip()
+        auto_token = False
+        if not loopback and not token:
+            # 监听局域网时没人带口令就不安全：自动生成一次性口令，终端打印的地址已带 ?t=
+            token = secrets.token_urlsafe(9)
+            auto_token = True
         httpd, url = S.serve(port=args.port, open_ui=False, host=host, token=token,
-                             watchdog=not (args.serve or args.no_window))
+                             watchdog=not (args.serve or args.no_window),
+                             remote_readonly=args.remote_readonly)
         port = httpd.server_address[1]
 
         lines = [BANNER,
                  "  数据来源  %s" % ("示例数据" if os.environ.get("HWBOX_DEMO") == "1"
                                      else "本机硬件")]
-        if remote:
+        if not loopback:
             lines.append("  监听地址  %s:%d" % (host, port))
             lines.append("  本机访问  %s" % url)
             lines.append("")
@@ -234,14 +299,18 @@ def main(argv=None):
                 lines.append("  局域网    %s"
                              % (addr + ("?t=" + token if token else "")))
             if token:
-                lines.append("\n  上面带 ?t= 的就是口令地址，口令只在本次运行有效")
+                if auto_token:
+                    lines.append("\n  已自动生成一次性访问口令（只对本次运行有效）；"
+                                 "请把带 ?t= 的完整地址发给要用的人")
+                else:
+                    lines.append("\n  上面带 ?t= 的就是口令地址，口令只在本次运行有效")
             else:
                 lines.append("\n  同一网段的机器直接开上面那个地址，不用口令")
                 lines.append("  想拦一下就在启动时加 --token 你的口令")
         else:
             lines += ["  %s  %s" % ("服务地址" if args.serve else "图形界面", url)]
             if args.serve:
-                lines.append("  只监听本机；要让别人看，加 --host 0.0.0.0")
+                lines.append("  只监听本机；要让别人看，加 --host 0.0.0.0（会自动生成口令）")
             elif args.no_window:
                 lines.append("  窗口方式  没开（--no-window），浏览器里打开上面这个地址")
             else:

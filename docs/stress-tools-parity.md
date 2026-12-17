@@ -66,15 +66,15 @@ Geekbench、HPL、cuda_memtest、GpuTest 这几个要官网下载或自己编译
 
 | 清单项 | hwbox 里的名字 | 状态 | 说明 |
 |---|---|---|---|
-| gpu-burn | `gpu-burn` | 已在 | 界面跑 `gpu_burn 30`；多卡自动遍历，长时间老化把秒数加大 |
-| cuda_memtest | `cuda_memtest` | **本次新增** | 要 `make`，需 root；专门查显存软错/坏块，建议 gpu-burn 之后再单独跑 |
+| gpu-burn | `gpustress`（内嵌，已替代 gpu-burn） | 已调整 | 界面跑 `gpustress --mode stress -t 60`；多卡自动遍历，长时间老化把秒数加大 |
+| cuda_memtest | `cuda_memtest` | **本次新增** | 要 `make`，需 root；专门查显存软错/坏块，建议 gpustress 之后再单独跑 |
 | DCGM (dcgmi diag) | `DCGM (dcgmi)` + `dcgmproftester` | 已在 | 数据中心卡首选；消费卡部分用例不支持，属正常 |
 | nvbandwidth | `nvbandwidth` | 已在 | 卡间 NVLink / PCIe 带宽，正对你之前查 PCIe ×8 的场景 |
 | xmrig | `xmrig` | **本次新增** | 界面跑 `--bench=1M`（本地基准，不连矿池）；**公司环境先确认合规** |
 | glmark2 | `glmark2` | 已在 | 界面不代跑（会全屏渲染，要显示器） |
 | vkmark | `vkmark` | 已在 | 同上 |
 | glxgears | `glxgears` | **本次新增** | 只作冒烟；vsync 开着会锁 60 帧，别当性能数字 |
-| Unigine (Heaven/Superposition) | — | **不收录** | 商业软件、体积大、要桌面会话；要 3D 烤机用 GpuTest / gpu-burn |
+| Unigine (Heaven/Superposition) | — | **不收录** | 商业软件、体积大、要桌面会话；要 3D 烤机用 GpuTest |
 | GpuTest / FurMark | `GpuTest` + `FurMark` | **本次新增 GpuTest** / FurMark 已在 | FurMark Linux 版有单独条目；两者都要图形界面 |
 | Basemark GPU | — | **不收录** | 商业基准，Linux 支持有限 |
 | Blender Benchmark | `Blender` | **本次新增** | 装 `blender` 包可跑 Cycles；官方 Blender Benchmark 是另一个独立安装包 |
@@ -121,7 +121,7 @@ Geekbench、HPL、cuda_memtest、GpuTest 这几个要官网下载或自己编译
 | 1 | memtester 测系统内存 | 工具页搜 `memtester` → 运行（短测）；要长测把命令复制出去改大小 |
 | 2 | stress-ng 双烤 CPU+内存 | 工具页 `stress-ng` 一键跑全核；内存侧再跑 `stress-ng --vm` 或 `stressapptest` |
 | 3 | fio 测 NVMe | 工具页 `fio` 一键跑 1M 顺序 + direct；4K 随机用「磁盘」页自带的 4K 随机测速（O_DIRECT，数字不作假） |
-| 4 | gpu-burn 烤全部 N 卡，全程挂 nvidia-smi / sensors / htop | 一键跑 `gpu-burn`，**执行窗口里的实时条就是 nvidia-smi + sensors 的合并版**（利用率 / 温度 / 功耗 / 每核）；要全量就开 `nvtop`、`sensors` |
+| 4 | gpustress 烤全部 N 卡，全程挂 nvidia-smi / sensors / htop | 一键跑 `gpustress --mode stress -t 60`（显卡页与压力测试页均可），**执行窗口里的实时条就是 nvidia-smi + sensors 的合并版**（利用率 / 温度 / 功耗 / 每核）；要全量就开 `nvtop`、`sensors` |
 | 5 | cuda_memtest 单独校验显存 | 工具页 `cuda_memtest`（需 root，装好后可一键跑） |
 
 全程不用另开窗口：点「运行」后右下角浮出的执行窗口里，CPU 占用（含每核竖条）、频率、
@@ -141,6 +141,6 @@ Geekbench、HPL、cuda_memtest、GpuTest 这几个要官网下载或自己编译
    压测前先 `cpupower frequency-set -g performance`，否则分数偏低且不稳定。
 8. **fio 直接对裸盘写**：`--filename=/dev/nvme0n1` 会毁数据；用文件或确认是空盘再加 `--allow-...` 级别的参数。
 
-另外两条实践建议：`gpu-burn` 与 `cuda_memtest` 都要 root（要锁显存、读 ECC），
+另外两条实践建议：`gpustress` 随包内置，驱动就绪即可运行，`cuda_memtest` 需 root（要锁显存、读 ECC），
 在 hwbox 里点运行会弹一次密码框；`xmrig` 只跑 `--bench`、不连矿池，但很多公司对「挖矿程序」
 零容忍，装之前先确认合规。

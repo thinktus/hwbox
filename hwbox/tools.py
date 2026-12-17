@@ -15,17 +15,18 @@ import shutil
 import subprocess
 import time
 
-# 随 hwbox 一起打包的二进制（bin/ 目录）：cpuburn / gpu_burn + compare.fatbin。
+# 随 hwbox 一起打包的二进制（bin/ 目录）：cpuburn / gpustress。
 # 这两个工具原本只能「联网 git clone + 编译」才能用，离线 / 无网机器上永远装不上。
 # 现在把编好的二进制直接放进包里，detect() 认到就当已装，gui_argv() 直接用它们跑，
-# 不再依赖网络、git 或 nvcc。
+# 不再依赖网络、git 或 nvcc。gpustress 是内嵌 Linux 版（源码在 gpustress-linux/），
+# 纯驱动 API、不链 CUDA runtime，驱动就绪即可跑。
 _BIN_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bin")
 
 # 工具名 → 随包二进制在 bin/ 下的文件名。cpuburn 的可执行文件名叫 cpuburn，
 # 但清单里历史沿用 burnP6 作为探测名，这里显式映射。
 _BUNDLED_BIN = {
     "cpuburn": "cpuburn",
-    "gpu-burn": "gpu_burn",
+    "gpustress": "gpustress",
 }
 
 
@@ -38,8 +39,23 @@ def bundled_path(name):
     return p if os.path.isfile(p) and os.access(p, os.X_OK) else ""
 
 
+# 装包用原生 argv，不走 shell —— 包名再怪也不会被拼成别的命令
+# apt 那两个 -o 是防 dpkg 在配置文件冲突时停在那儿等输入（stdin 是 DEVNULL，等不到就死住）
+# TUI（app.py）和 Web（server.py）都从这里取，避免一个模块反向导入另一个入口。
+INSTALL_ARGV = {
+    "apt": ["apt-get", "install", "-y",
+            "-o", "Dpkg::Options::=--force-confdef",
+            "-o", "Dpkg::Options::=--force-confold"],
+    "dnf": ["dnf", "install", "-y"],
+    "yum": ["yum", "install", "-y"],
+    "pacman": ["pacman", "-S", "--needed", "--noconfirm"],
+    "zypper": ["zypper", "--non-interactive", "install"],
+    "apk": ["apk", "add"],
+}
+
+
 # nvcc 常见安装位置：官方 CUDA runfile / deb 把它放 /usr/local/cuda/bin，不在 PATH 里。
-# 只看 shutil.which 会把「已经装了 CUDA」误判成缺前置，gpu-burn 就永远装不了。
+# 只看 shutil.which 会把「已经装了 CUDA」误判成缺前置。
 _NVCC_CANDIDATES = ("/usr/local/cuda/bin/nvcc", "/usr/bin/nvcc")
 
 # 已装包清单缓存：detect() 一个页面会被调用多次，包管理器只查一次
@@ -310,15 +326,18 @@ TOOLS = [
        builtin="显卡页已读出型号与驱动版本",
        note="装驱动用「软件和更新→附加驱动」或官网 runfile；装完需重启"),
     _t("CUDA Toolkit", "nvcc", "gpu_drv",
-       "CUDA 编译器与工具链；编译 gpu-burn 等 CUDA 程序的前置条件",
+       "CUDA 编译器与工具链；编译 CUDA 程序的前置条件",
        pkg=None, url="https://developer.nvidia.com/cuda-downloads",
        run="nvcc --version", risk="light",
        alt=["/usr/local/cuda/bin/nvcc", "/usr/local/cuda-13/bin/nvcc"],
        note="发行版源里的版本较旧，建议按官网选版本；装后把 /usr/local/cuda/bin 加进 PATH"),
-    _t("gpu-burn", "gpu_burn", "gpu_drv", "CUDA 满载烤机，看是否会掉卡降频",
-       pkg=None, url="https://github.com/wilicc/gpu-burn",
-       run="gpu_burn 30", risk="load",
-       note="已随 hwbox 内置，开箱即用（含 CUDA 内核对比模块）；需 NVIDIA 驱动正常"),
+    _t("gpustress", "gpustress", "gpu_drv",
+       "CUDA 算力烤机（内嵌 Linux 版）：FP32/INT64/低精度全负载 + CPU 逐位校验，"
+       "另有显存坏块、带宽填充、性能跑分模式",
+       pkg=None, url="https://github.com/thinktus/gpustress",
+       run="gpustress --mode stress -t 60", risk="load",
+       note="已随 hwbox 内置，无需另装 CUDA Toolkit，驱动就绪即可跑；"
+            "完整模式/参数在「压力测试」页的 gpustress 面板"),
 
     # ── 显卡 · NVIDIA ──
     _t("nvidia-settings", "nvidia-settings", "gpu_nv",
@@ -332,18 +351,20 @@ TOOLS = [
        "数据中心 GPU 管理与诊断；dcgmi diag 做整卡硬件体检",
        pkg="datacenter-gpu-manager", url="https://developer.nvidia.com/dcgm",
        run="dcgmi diag -r 2", risk="load", root=True,
-       note="需先配 NVIDIA 官方源，Ubuntu 默认源里没有", bulk=False),
+       note="支持一键安装（自动配 NVIDIA CUDA 官方源并装 datacenter-gpu-manager-4-core）；"
+            "默认源里没有；不装也能用内置 NVML 直采看温度/功耗/Replay",
+       bulk=False),
     _t("dcgmproftester", "dcgmproftester12", "gpu_nv",
        "按指定利用率造负载，配合 dcgmi 做功耗与压力打点",
        pkg="datacenter-gpu-manager", url="https://developer.nvidia.com/dcgm",
        run="dcgmproftester12 --no-dcgm-validation -t 1001 -d 60",
        risk="load", root=True, alt=["dcgmproftester13", "dcgmproftester"], bulk=False),
     _t("cuda_memtest", "cuda_memtest", "gpu_nv",
-       "专门查显存软错 / 坏块：跑一遍比 gpu-burn 更能说明显存本身有没有问题",
+       "专门查显存软错 / 坏块：跑一遍比只看带宽更能说明显存本身有没有问题",
        pkg=None, url="https://github.com/ComputationalRadiationPhysics/cuda_memtest",
        run="cuda_memtest --disable_test 0 --num_passes 1 --num_iterations 100",
        risk="load", root=True,
-       note="要自己 make；多卡用 --device 指定。算力机验收建议 gpu-burn 之后再单独跑一遍"),
+       note="要自己 make；多卡用 --device 指定。算力机验收建议 gpustress 之后再单独跑一遍"),
     _t("NCCL Tests", "all_reduce_perf", "gpu_nv",
        "多卡 / 多机通信带宽与正确性，AI 集群跑分必备",
        pkg=None, url="https://github.com/NVIDIA/nccl-tests",
@@ -594,6 +615,104 @@ TOOLS = [
 #  全部经 sudo 提权执行，复用页面里输一次的密码。
 import tempfile as _tempfile
 
+# DCGM：NVIDIA 不把 DCGM 放发行版默认源，且许可不允许随 hwbox 分发，
+# 这里「一键」= 自动加 NVIDIA CUDA 官方源（cuda-keyring）→ apt 装 datacenter-gpu-manager-4-core → 启动 nvidia-dcgm。
+# 只静态拼脚本；镜像可用 HWBOX_CUDA_REPO_BASE 覆盖。
+_DCGM_INSTALL_SH = """osr=${HWBOX_OS_RELEASE:-/etc/os-release}
+ID=""; VERSION_ID=""; UBUNTU_CODENAME=""
+if [ -r "$osr" ]; then . "$osr"; fi
+arch=$(uname -m)
+case "$arch" in
+  x86_64) nvarch=x86_64 ;;
+  aarch64|arm64) nvarch=sbsa ;;
+  *) echo "DCGM 一键安装不支持当前架构：$arch（NVIDIA CUDA 源仅提供 x86_64 / aarch64-sbsa），请按官网手动安装"; exit 3 ;;
+esac
+if ! command -v apt-get >/dev/null 2>&1; then
+  echo "DCGM 一键安装目前仅支持 Debian/Ubuntu（apt）；当前系统 ID=${ID:-未知}，请按 https://developer.nvidia.com/dcgm 手动安装"
+  exit 3
+fi
+repo=""
+case "$ID" in
+  ubuntu) repo="ubuntu$(printf '%s' "$VERSION_ID" | tr -d '.')" ;;
+  debian) repo="debian${VERSION_ID%%.*}" ;;
+  linuxmint|pop|elementary|zorin|neon|kali)
+    case "${UBUNTU_CODENAME:-}" in
+      bionic) repo=ubuntu1804 ;; focal) repo=ubuntu2004 ;; jammy) repo=ubuntu2204 ;;
+      noble) repo=ubuntu2404 ;; oracular) repo=ubuntu2410 ;; plucky) repo=ubuntu2504 ;;
+      questing) repo=ubuntu2510 ;; resolute) repo=ubuntu2604 ;;
+    esac
+    ;;
+esac
+case "$repo" in
+  ubuntu[0-9]*|debian[0-9]*) ;;
+  *) echo "无法把当前发行版映射到 NVIDIA CUDA 源（ID=${ID:-未知} VERSION_ID=${VERSION_ID:-未知}），请按 https://developer.nvidia.com/dcgm 手动安装"; exit 3 ;;
+esac
+REPO_BASE=${HWBOX_CUDA_REPO_BASE:-https://developer.download.nvidia.com/compute/cuda/repos}
+REPO_BASE=${REPO_BASE%/}
+if ! command -v curl >/dev/null 2>&1 && ! command -v wget >/dev/null 2>&1; then
+  echo "[准备] 安装下载工具 ca-certificates / curl…"
+  DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates curl >/dev/null || true
+fi
+fetch() {
+  if command -v curl >/dev/null 2>&1; then
+    curl -fsSL --connect-timeout 20 --max-time 120 -o "$2" "$1"
+  elif command -v wget >/dev/null 2>&1; then
+    wget -q --timeout=30 --tries=2 -O "$2" "$1"
+  else
+    return 1
+  fi
+}
+keyring="$PWD/cuda-keyring.deb"
+url="$REPO_BASE/$repo/$nvarch/cuda-keyring_1.1-1_all.deb"
+if ! fetch "$url" "$keyring"; then
+  url2="$REPO_BASE/$repo/$nvarch/cuda-keyring_1.0-1_all.deb"
+  if fetch "$url2" "$keyring"; then url=$url2; else
+    echo "下载 NVIDIA CUDA keyring 失败：$url"
+    echo "请检查网络连通性（或用 HWBOX_CUDA_REPO_BASE 指定镜像），以及该发行版是否有对应源目录 $repo/$nvarch"
+    exit 4
+  fi
+fi
+echo "[源] 添加 NVIDIA CUDA 官方源（$repo/$nvarch）…"
+if ! dpkg -i "$keyring" >/dev/null; then echo "安装 cuda-keyring 失败（dpkg 输出见上）"; exit 4; fi
+rm -f "$keyring"
+if ! DEBIAN_FRONTEND=noninteractive apt-get update -qq; then
+  echo "apt-get update 失败：可能是系统里其他失效的第三方源拖累了更新，修好后重试"
+  exit 4
+fi
+pkg=""
+for p in datacenter-gpu-manager-4-core datacenter-gpu-manager; do
+  if apt-cache show "$p" >/dev/null 2>&1; then pkg=$p; break; fi
+done
+if [ -z "$pkg" ]; then
+  pkg=$(apt-cache pkgnames datacenter-gpu-manager 2>/dev/null | grep -E '^datacenter-gpu-manager-4-cuda[0-9]+$' | sort -V | tail -n 1 || true)
+fi
+if [ -z "$pkg" ]; then
+  echo "已添加 NVIDIA CUDA 源，但源里找不到 datacenter-gpu-manager 包（$repo/$nvarch 可能暂未提供），请稍后重试或按官网手动安装"
+  exit 4
+fi
+echo "[装包] 安装 $pkg（体积较大，请稍等）…"
+if ! DEBIAN_FRONTEND=noninteractive apt-get install -y "$pkg"; then
+  echo "安装 $pkg 失败（原因看上面的 apt 输出；常见：磁盘空间不足、dpkg 被锁、依赖冲突）"
+  exit 4
+fi
+if ! command -v dcgmi >/dev/null 2>&1; then
+  echo "apt 执行完成但仍找不到 dcgmi：可能包没有装完整"; exit 4
+fi
+if command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+  systemctl enable nvidia-dcgm >/dev/null 2>&1 || true
+  systemctl restart nvidia-dcgm >/dev/null 2>&1 || systemctl start nvidia-dcgm >/dev/null 2>&1 || true
+  if systemctl is-active --quiet nvidia-dcgm 2>/dev/null; then
+    echo "[服务] nvidia-dcgm 主机引擎已启动"
+  else
+    echo "[提示] nvidia-dcgm 暂未激活：确认 NVIDIA 驱动正常后执行 sudo systemctl enable --now nvidia-dcgm；未启动时 hwbox 会自动用内置 NVML 直采"
+  fi
+else
+  echo "[提示] 当前环境没有 systemd，未自动启动 nvidia-dcgm；驱动就绪后可执行 sudo nv-hostengine 或启用服务，hwbox 会自动用内置 NVML 直采兜底"
+fi
+echo "[完成] dcgmi 已装好：$(command -v dcgmi)"
+"""
+
+
 RECIPES = {
     "STREAM": {
         "need": ["gcc", "make", "git"],
@@ -617,16 +736,6 @@ RECIPES = {
             "> /usr/local/bin/Run && chmod 755 /usr/local/bin/Run",
         ],
         "bins": ["Run"],
-    },
-    "gpu-burn": {
-        "need": ["nvcc", "make", "git"],
-        "steps": [
-            "git clone --depth 1 https://github.com/wilicc/gpu-burn.git src",
-            "(cd src && make)",
-            "install -m 755 src/gpu_burn /usr/local/bin/gpu_burn",
-        ],
-        "bins": ["gpu_burn"],
-        "note": "需要 CUDA Toolkit（nvcc）；没有 NVIDIA 卡或 CUDA 时装不了属正常",
     },
     "cuda_memtest": {
         "need": ["nvcc", "cmake", "make", "git"],
@@ -692,6 +801,14 @@ RECIPES = {
         "bins": ["nvcc"],
         "note": "装发行版源里的 CUDA（含 nvcc）；要 CUDA 13 等新版本请去 NVIDIA 官网",
     },
+    # ── DCGM：不编译，按 NVIDIA 官方流程配 CUDA 源再 apt 装 ──
+    "DCGM (dcgmi)": {
+        "need": [],
+        "steps": [_DCGM_INSTALL_SH],
+        "bins": ["dcgmi"],
+        "note": "自动添加 NVIDIA CUDA 官方源并安装 datacenter-gpu-manager-4-core、"
+                "启用 nvidia-dcgm 服务；需 Debian/Ubuntu 与网络，装完要有 NVIDIA 驱动服务才能出指标",
+    },
 }
 
 
@@ -705,6 +822,7 @@ def recipe_for(name):
 _RECIPE_TITLE = {
     "NVIDIA 驱动": "安装显卡驱动",
     "CUDA Toolkit": "安装 CUDA Toolkit",
+    "DCGM (dcgmi)": "安装 DCGM",
 }
 
 
@@ -889,10 +1007,8 @@ def detect():
             if run.startswith(t["bin"]):
                 d["run"] = path + run[len(t["bin"]):]
         # 随包二进制的「复制命令」要能在任意 cwd 下粘贴执行：
-        # gpu_burn 默认只在 cwd 找 compare.fatbin，得把随包 fatbin 的绝对路径写进去
-        if path and path == bundled_path(d["name"]) and d["name"] == "gpu-burn":
-            fat = os.path.join(_BIN_DIR, "compare.fatbin")
-            d["run"] = "%s -c %s 30" % (path, fat)
+        if path and path == bundled_path(d["name"]) and d["name"] == "gpustress":
+            d["run"] = "%s --mode stress -t 60" % path
         d["installed"] = bool(path)
         # 二进制在≠能用：驱动坏掉时 nvidia-smi 还在，但探活失败 → 当「未就绪」，
         # 这样安装/重装按钮会重新点亮，而不是灰着写「已安装」
@@ -910,7 +1026,9 @@ def detect():
         d["can_install"] = bool(pkg_here) or bool(r)
         # 有 Debian 包名、但在当前这个系上查不到 —— 那是「这个发行版没有」，不是「本来就得编译」
         d["missing_here"] = bool(t.get("pkg")) and not d["pkg_here"] and not d["recipe"]
-        d["cmd"] = install_cmd(t, pm)
+        # 有配方的工具统一走「安装」按钮（如 DCGM 需先配 NVIDIA 源），
+        # 不再给一条直接 apt install 默认源包的命令误导人
+        d["cmd"] = "" if r else install_cmd(t, pm)
         label, level = RISK.get(t["risk"], ("—", "mute"))
         d["risk_label"] = label
         d["risk_level"] = level
@@ -918,7 +1036,7 @@ def detect():
         d["runnable"] = bool(argv)
         d["run_sec"] = sec
         d["why_not"] = "" if argv else WHY_NOT_RUN.get(d["name"], "要自己定参数")
-        # 要显卡的工具（gpu-burn / nvbandwidth / cuda_memtest）光有二进制不算能跑：
+        # 要显卡的工具（gpustress / nvbandwidth / cuda_memtest）光有二进制不算能跑：
         # 驱动没起来时按钮还亮着，点下去就是干等 30 秒换一屏 cuInit 报错。这里提前判掉，
         # 按钮灰着并写清原因，别让人以为是工具坏了。
         need = needs_ready(d["name"])
@@ -993,7 +1111,6 @@ _GUI_RAW = {
     "NVIDIA 驱动": (["nvidia-smi"], 30),
     "nvbandwidth": (["nvbandwidth", "-t", "device_to_device_memcpy_read_ce"], 120),
     "DCGM (dcgmi)": (["dcgmi", "diag", "-r", "1"], 300),
-    "gpu-burn":   (["gpu_burn", "30"], 90),
     "rocm-bandwidth-test": (["rocm-bandwidth-test", "-m"], 120),
     "amd-smi":    (["amd-smi", "static"], 40),
     "glxinfo":    (["glxinfo", "-B"], 30),
@@ -1045,21 +1162,25 @@ _GUI_RAW = {
 # 这些工具「有二进制」也没用：得要显卡能用。跑之前先看探针，不然用户干等
 # 30 秒，等来的是一屏 cuInit returned 100。
 _NEEDS_READY = {
-    "gpu-burn": "NVIDIA 驱动",
+    "gpustress": "NVIDIA 驱动",
     "nvbandwidth": "NVIDIA 驱动",
     "cuda_memtest": "NVIDIA 驱动",
 }
 
 # 退出码非 0 时，输出里出现这些字样说明是「环境不具备」而不是工具坏了。
-# gpu_burn 尤其坑：设备不可用时它会打印一堆 CUDA 报错，界面上只有一句
+# CUDA 工具尤其坑：设备不可用时它会打印一堆 CUDA 报错，界面上只有一句
 # 「退出码 19」，不翻译成人话根本看不出是驱动/设备没进来。
 _RUN_FAIL_PAT = {
-    "gpu-burn": [
-        ("no cuda-capable device",
-         "这台机器现在没有可用的 NVIDIA 设备——驱动没起来，或者当前环境里看不到 "
-         "/dev/nvidia*。先装显卡驱动（网页版是「GPU 一键就绪」第①步），再回来烤机"),
-        ("nvidia-smi has failed",
-         "nvidia-smi 连不上驱动，说明驱动没在正常运行；先修驱动再烤机"),
+    "gpustress": [
+        ("cuinit failed",
+         "NVIDIA 驱动不可用（cuInit 失败）：先确认驱动装好、nvidia-smi 能列出显卡，"
+         "再回来跑 gpustress"),
+        ("nvidia driver is not usable",
+         "NVIDIA 驱动不可用：先按显卡页「GPU 一键就绪」装驱动并重启"),
+        ("no nvidia gpu found",
+         "没有可用的 NVIDIA GPU：驱动起来了但看不到显卡设备，确认卡已插好、/dev/nvidia* 在"),
+        ("cannot query device count",
+         "查询不到 NVIDIA 设备：驱动未就绪或 /dev/nvidia* 不可用"),
     ],
     "cuda_memtest": [
         ("no cuda-capable device",
@@ -1130,6 +1251,15 @@ def _default_iface():
     return names[0] if names else ""
 
 
+def static_gui_supported(name):
+    """不探测本机状态：这个工具有没有固定参数的一键运行入口（文档统计用）。"""
+    if bundled_path(name):
+        return True
+    if name in ("ethtool", "CUDA Toolkit", "lmbench", "bonnie++"):
+        return True
+    return name in _GUI_RAW
+
+
 def gui_argv(name):
     """图形界面一键运行时用的 (argv, 超时秒)；不能代跑返回 (None, 0)。"""
     # 随包二进制：直接用包内可执行文件，不走 PATH。
@@ -1139,14 +1269,9 @@ def gui_argv(name):
             # Go 版 cpuburn 默认烧满所有核，-u 1 每秒打印一次进度；
             # 它不会自己停，靠界面超时杀掉（见下方 sec）
             return [bp, "-u", "1"], 90
-        if name == "gpu-burn":
-            # fatbin 绝对路径：gpu_burn 用 -c 指定，否则只认 cwd 里的 compare.fatbin
-            fat = os.path.join(_BIN_DIR, "compare.fatbin")
-            argv = [bp]
-            if os.path.isfile(fat):
-                argv += ["-c", fat]
-            argv += ["30"]       # 烤 30 秒
-            return argv, 90
+        if name == "gpustress":
+            # 内嵌 Linux 版：驱动 API 直连，固定 60 秒算力烤机；完整参数在压力测试页
+            return [bp, "--mode", "stress", "-t", "60"], 150
     if name == "ethtool":
         iface = _default_iface()
         if not iface:

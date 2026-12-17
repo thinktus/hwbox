@@ -3,11 +3,15 @@
 import datetime
 import os
 
+from . import VERSION
 from . import collect as COL
+from . import dcgm as DCGM
 from . import disk as DK
+from . import health as HEALTH
+from . import pcie as PCIE
+from . import state as ST
 from . import util as U
 
-VERSION = "0.1.4"
 WIDTH = 68                        # 报告正文宽度，与页头分隔线一致
 
 
@@ -183,6 +187,76 @@ def build_text(hide_serial=False):
         L.append("  未发现独立显卡")
     L.append("")
 
+    # GPU / DCGM 指标（Replay 计数、链路代数/宽度）
+    try:
+        dc = DCGM.sample()
+    except Exception:
+        dc = {"installed": False, "ready": False, "error": ""}
+    L.append("[ GPU / DCGM ]")
+    if not dc.get("installed"):
+        L.append("  " + _r("DCGM", dc.get("error") or
+                             "未安装（dcgmi），未采集 DCGM 指标 / PCIe Replay 计数"))
+    elif not dc.get("ready"):
+        L.append("  " + _r("DCGM", "未就绪：%s" % (dc.get("error") or "未知原因")))
+    else:
+        if "NVML" in (dc.get("source") or ""):
+            L.append("  " + _r("数据源", dc.get("source")))
+        for g in dc.get("gpus") or []:
+            bits = []
+            if g.get("temp") is not None:
+                bits.append("温度 %s°C" % g.get("temp"))
+            if g.get("power") is not None:
+                bits.append("功耗 %s W" % g.get("power"))
+            if g.get("gpu_util") is not None:
+                bits.append("利用率 %s%%" % g.get("gpu_util"))
+            if g.get("link_gen") is not None or g.get("link_width") is not None:
+                bits.append("PCIe Gen%s x%s" % (
+                    g.get("link_gen") if g.get("link_gen") is not None else "?",
+                    g.get("link_width") if g.get("link_width") is not None else "?"))
+            if g.get("replay") is not None:
+                bits.append("PCIe Replay %s" % g.get("replay"))
+            if g.get("nvlink_replay") is not None:
+                bits.append("NVLink Replay %s" % g.get("nvlink_replay"))
+            L.append("  " + _r("GPU #%s" % g.get("gpu"), "  ".join(bits) or "—",
+                               kw=10, indent=2))
+    L.append("")
+
+    # PCIe 链路 / 拓扑
+    try:
+        topo = PCIE.topology()
+    except Exception:
+        topo = {"devices": [], "summary": {}}
+    sm = topo.get("summary") or {}
+    L.append("[ PCIe 链路 ]")
+    if not sm.get("total"):
+        L.append("  未读到 PCIe sysfs 信息")
+    else:
+        L.append("  " + _r("设备", "%d 个 PCI 设备，%d 个带链路信息，%d 个链路降级" % (
+            sm.get("total", 0), sm.get("with_link", 0), sm.get("degraded", 0)), kw=10, indent=2))
+        for x in sm.get("degraded_list") or []:
+            L.append("  " + _r("降级", "%s %s：%s（上限 %s）" % (
+                x.get("bdf"), x.get("name"), x.get("current"), x.get("max")),
+                kw=10, indent=2))
+        shown = 0
+        for d in topo.get("devices") or []:
+            if d.get("category") not in ("gpu", "net", "nvme") or not d.get("has_link"):
+                continue
+            line = "%-13s %-6s %s / x%s（上限 %s / x%s）" % (
+                d.get("bdf"), d.get("category"), d.get("link_speed") or "—",
+                d.get("link_width") if d.get("link_width") is not None else "—",
+                d.get("max_speed") or "—",
+                d.get("max_width") if d.get("max_width") is not None else "—")
+            if d.get("replay_timeout") is not None:
+                line += "  AER Replay %s" % d.get("replay_timeout")
+            if d.get("degraded"):
+                line += "  [降级：%s]" % d.get("degraded_reason")
+            L.append("    " + line)
+            shown += 1
+            if shown >= 16:
+                L.append("    …（其余见「PCIe 拓扑」页）")
+                break
+    L.append("")
+
     # 网络
     L.append("[ 网络 ]")
     addrs = COL.net_addrs()
@@ -213,39 +287,44 @@ def build_text(hide_serial=False):
                                             U.dpad(it["label"], 22), it["value"]))
         L.append("")
 
-    # 评估
+    # 验收与最近测试结果
+    L.append("[ 验收 / 测试结果 ]")
+    try:
+        acc = ST.latest_acceptance()
+    except Exception:
+        acc = None
+    if acc:
+        L.append("  " + _r("一键验收", "%s · %s" % (acc.get("time", ""), acc.get("summary", "")),
+                           kw=10, indent=2))
+        st_txt = {"pass": "通过", "warn": "注意", "fail": "失败", "skip": "跳过"}
+        for it in acc.get("items") or []:
+            L.append("    [%s] %s：%s" % (
+                st_txt.get(it.get("status"), it.get("status")),
+                it.get("name"), it.get("summary")))
+    else:
+        L.append("  尚未运行一键验收")
+    try:
+        recent = [r for r in ST.latest_results() if r.get("kind") != "acceptance"][:8]
+    except Exception:
+        recent = []
+    if recent:
+        L.append("  最近单项测试：")
+        for r in recent:
+            L.append("    %s  %s  %s" % (r.get("time", ""), r.get("title", ""),
+                                         r.get("summary", "")))
+    L.append("")
+
+    # 评估：和终端界面 / 图形界面共用 health.evaluate 一套判定与阈值
     L.append("[ 评估 ]")
     issues = 0
-    unknown = []
-    for d in disks:
-        s = DK.smart(d["node"])
-        lvl, msg = DK.smart_verdict(s)
-        if lvl == "bad":
-            L.append("  [异常] %s %s" % (d["node"], msg))
+    for it in HEALTH.evaluate(disks=disks, mem=m, cpu_temp=t):
+        lv = it.get("level", "ok")
+        if lv == "bad":
+            L.append("  [异常] %s" % it.get("text", ""))
             issues += 1
-        elif lvl == "warn":
-            L.append("  [注意] %s %s" % (d["node"], msg))
+        elif lv == "warn":
+            L.append("  [注意] %s" % it.get("text", ""))
             issues += 1
-        elif lvl == "unknown":
-            unknown.append(d["node"])
-    if unknown:
-        # 读不到必须说出来，否则报告看着「各项正常」，其实健康数据是空的
-        if not DK.smartctl_available():
-            why = "未安装 smartmontools"
-        elif DK.smart(unknown[0]).get("need_auth"):
-            why = "执行 hwbox --authorize 后可读"
-        else:
-            why = "这些盘不提供 SMART"
-        L.append("  [注意] %d 块盘的 SMART 读不到（%s）：%s"
-                 % (len(unknown), why, "、".join(unknown)))
-        issues += 1
-    if t is not None and t >= 80:
-        L.append("  [注意] 处理器温度 %.0f°C" % t)
-        issues += 1
-    fu = COL.failed_units()
-    if fu:
-        L.append("  [注意] %d 个 systemd 单元失败：%s" % (len(fu), "、".join(fu[:5])))
-        issues += 1
     if issues == 0:
         L.append("  各项检查未见异常")
     L.append("")

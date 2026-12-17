@@ -128,6 +128,10 @@ function askPassword(title, text, opt) {
   });
 }
 
+function isRemoteAccess() {
+  return !!(S.meta && S.meta.serve && S.meta.serve.remote);
+}
+
 /* ---------- 一次性授权：拿到内存条 / SMART 后写缓存 ----------
    普通用户本来读不到 dmidecode 和 smartctl 的数据。这里让用户输一次密码，
    后台读一次存进 ~/.cache/hwbox/，之后再怎么启动 hwbox 都直接有数据。 */
@@ -144,14 +148,21 @@ async function authorizePriv(target, opts) {
   }
   const what = target === "memory" ? "内存条明细"
     : target === "disks" ? "硬盘 SMART 健康" : "内存条和硬盘健康";
-  let why = `读取${what}需要 root 权限。输入一次 sudo 密码即可，读到后会缓存，`
-    + "以后普通用户启动也能直接看到。";
-  if (meta && meta.serve && meta.serve.remote) {
-    why += "；注意：当前是从局域网打开的页面，密码会以明文经过网络，"
-      + "建议改在本机或 SSH 里执行 hwbox --authorize。";
+  let r;
+  if (isRemoteAccess()) {
+    // 局域网远程页面不发 sudo 密码（HTTP 明文），服务端也会拒绝；只允许系统授权框
+    if (!pv.pkexec) {
+      toast("局域网远程访问禁用密码授权：请在主机终端运行 hwbox --authorize，"
+            + "或以 root 启动 hwbox", "bad", 6500);
+      return false;
+    }
+    r = { pkexec: true };
+  } else {
+    let why = `读取${what}需要 root 权限。输入一次 sudo 密码即可，读到后会缓存，`
+      + "以后普通用户启动也能直接看到。";
+    r = await askPassword("授权读取" + what, why, { pkexec: !!pv.pkexec });
+    if (!r) return false;
   }
-  const r = await askPassword("授权读取" + what, why, { pkexec: !!pv.pkexec });
-  if (!r) return false;
 
   const body = { target };
   if (r.pkexec) body.pkexec = true; else body.password = r.password;
@@ -199,11 +210,13 @@ async function ensureSudo(why) {
   }
   const pv = (meta && meta.priv) || {};
   if (pv.root || pv.sudo_n) return "";          // 本来就是 root 或已配 NOPASSWD
-  let hint = "密码只在这台机器本地使用，不保存、不写日志；刷新页面即失效。";
-  if (meta && meta.serve && meta.serve.remote) {
-    hint = "注意：现在是局域网打开的页面，密码会经网络传到这台机器（HTTP 明文）。"
-      + "不方便就用下面的「系统授权框」，或到机器前操作。";
+  if (isRemoteAccess()) {
+    if (pv.pkexec) return "";                   // 远程只走系统授权框，不发 sudo 密码
+    toast("局域网远程访问禁用密码授权：请在主机终端运行 hwbox --authorize，"
+          + "或以 root 启动 hwbox", "bad", 6500);
+    return null;
   }
+  let hint = "密码只在这台机器本地使用，不保存、不写日志；刷新页面即失效。";
   const r = await askPassword("需要 sudo 权限",
     why || "装包和部分工具要 root 权限。输入一次 sudo 密码即可，本次页面内有效。",
     { pkexec: !!pv.pkexec, hint });
@@ -248,6 +261,7 @@ function liveStop() {
 async function liveTick() {
   const box = $("#jcLive");
   if (!box) { liveStop(); return; }
+  if (document.hidden) return;
   let d;
   try { d = await api("/api/live"); } catch (e) { return; }
   if (!d || !d.ok) return;
@@ -485,6 +499,9 @@ const ICON = {
   gpu: '<rect x="1.5" y="4" width="9" height="7" rx="1"/><path d="M10.5 6.5h2.5v2h-2.5"/><circle cx="5" cy="7.5" r="1.6"/>',
   sensors: '<path d="M9.5 8.6V3a2 2 0 0 0-4 0v5.6a3 3 0 1 0 4 0z"/><circle cx="7.5" cy="10.5" r="1"/>',
   net: '<circle cx="3" cy="4" r="1.6"/><circle cx="12" cy="4" r="1.6"/><circle cx="7.5" cy="11.5" r="1.6"/><path d="M4.2 5.2 6.6 10M10.8 5.2 8.4 10M4.6 4h5.8"/>',
+  pcie: '<rect x="1.5" y="4.5" width="13" height="7" rx="1"/><path d="M4 4.5V2.5M7.5 4.5V2.5M11 4.5V2.5M4 11.5v2M7.5 11.5v2M11 11.5v2"/>',
+  acceptance: '<path d="M3.5 1.5h6l3 3v9h-9z"/><path d="M9.5 1.5v3h3"/><path d="M5.2 8.2 7 10l3.4-3.4"/>',
+  alerts: '<path d="M8 1.5a4.5 4.5 0 0 0-4.5 4.5v3L2 11.5h12l-1.5-2.5V6A4.5 4.5 0 0 0 8 1.5z"/><path d="M6.2 13a1.8 1.8 0 0 0 3.6 0"/>',
   bench: '<path d="M2 13V7M6 13V3M10 13V6M14 13V9"/>',
   stress: '<path d="M8 1.5 2 12.5h12L8 1.5z"/><path d="M8 6v3.5"/>',
   screen: '<rect x="1.2" y="2.5" width="12.6" height="9" rx="1.4"/><path d="M5.2 14h4.6M7.5 11.5V14"/>',
@@ -502,7 +519,9 @@ const NAV = [
   { id: "gpu", name: "显卡" },
   { id: "sensors", name: "传感器" },
   { id: "net", name: "网络" },
+  { id: "pcie", name: "PCIe 拓扑" },
   { sec: "测试" },
+  { id: "acceptance", name: "一键验收" },
   { id: "bench", name: "综合跑分" },
   { id: "stress", name: "压力测试" },
   { id: "screen", name: "屏幕测试" },
@@ -510,6 +529,7 @@ const NAV = [
   { id: "suite", name: "综合测试" },
   { sec: "输出" },
   { id: "report", name: "检测报告" },
+  { id: "alerts", name: "告警与审计" },
 ];
 
 function renderNav() {
@@ -1087,7 +1107,7 @@ async function pageMemory(main, force) {
    ============================================================ */
 async function pageStorage(main, force) {
   main.innerHTML = loading("正在枚举磁盘…");
-  const r = await api("/api/disks");
+  const r = await api("/api/disks" + (force ? "?fresh=1" : ""));
   const disks = r.disks || [];
   if (!disks.length) {
     main.innerHTML = `<div class="page-head"><div><h1>磁盘</h1></div></div>
@@ -1142,7 +1162,7 @@ async function pageStorage(main, force) {
   $("#btnRefresh").onclick = () => render(true);
   // 每秒只刷设备列表：占用条、盘温、健康标签
   mountPoll(() => api("/api/disks"), d => renderDevList(d.disks || []));
-  showDisk(S.disk);
+  showDisk(S.disk, force);
   await renderRelatedTools(main, "disk", "磁盘 · 外部工具", force);
 }
 
@@ -1171,7 +1191,7 @@ function renderDevList(disks) {
   });
 }
 
-async function showDisk(node) {
+async function showDisk(node, fresh) {
   const box = $("#diskDetail");
   const partBox = $("#partBox");
   if (!box) return;
@@ -1181,7 +1201,8 @@ async function showDisk(node) {
 
   let s;
   try {
-    s = await api("/api/disk/smart?node=" + encodeURIComponent(node));
+    s = await api("/api/disk/smart?node=" + encodeURIComponent(node)
+                  + (fresh ? "&fresh=1" : ""));
   } catch (e) {
     box.innerHTML = card("SMART 健康", note(esc(e.message), "bad"));
     return;
@@ -1352,7 +1373,8 @@ function gpuModel(g) {
   });
   const drvVers = [...new Set(nvs.map(x => x.driver).filter(Boolean))];
   const vram = nvs.reduce((a, x) => a + (parseInt(x.mem, 10) || 0), 0) * 1024 * 1024;
-  return { cards, nvs, drvVers, vram, has_nvidia: !!g.has_nvidia };
+  return { cards, nvs, drvVers, vram, has_nvidia: !!g.has_nvidia,
+           dcgm: g.dcgm || null, pcie_links: g.pcie_links || [] };
 }
 
 function gpuStatHtml(m) {
@@ -1369,8 +1391,31 @@ function gpuStatHtml(m) {
 }
 
 function gpuCardsHtml(m) {
+  const linkOf = (c, nv) => {
+    const ls = m.pcie_links || [];
+    if (nv && nv.index !== undefined && nv.index !== null) {
+      const hit = ls.find(x => String(x.index) === String(nv.index));
+      if (hit) return hit;
+    }
+    const slot = String(c.slot || (nv && nv.pci) || "");
+    return ls.find(x => x.bdf && slot && (x.bdf.endsWith(slot) || slot.endsWith(x.bdf))) || null;
+  };
   return m.cards.map((c, i) => {
     const nv = c.nv || {};
+    const lk = linkOf(c, nv);
+    let linkHtml = `<span style="color:var(--fg-faint)">未知</span>`;
+    if (lk && (lk.link_speed || lk.link_width)) {
+      const cur = `${esc(lk.link_speed || "—")}${lk.link_width ? " x" + esc(lk.link_width) : ""}`;
+      const max = (lk.max_speed || lk.max_width)
+        ? ` <span style="color:var(--fg-faint)">/ 最大 ${esc(lk.max_speed || "—")}${
+            lk.max_width ? " x" + esc(lk.max_width) : ""}</span>` : "";
+      linkHtml = `<span${lk.degraded ? ` style="color:${tone("warn")}" title="${esc(lk.degraded_reason || "链路降宽")}"`
+          : (lk.speed_reduced ? ` title="${esc(lk.speed_note || "速率低于上限，空闲省电也可能降速")}"` : "")}>${cur}${max}</span>`
+        + (lk.degraded ? ` ${tag("链路降级", "warn")}` : "");
+    }
+    const replayHtml = lk && lk.replay_timeout !== null && lk.replay_timeout !== undefined
+      ? `<span style="color:${lk.replay_timeout > 0 ? tone("warn") : tone("ok")}">${fmtNum(lk.replay_timeout)}</span>`
+      : "—";
     return card(
       c.name || nv.name || "适配器 " + (i + 1),
       kvRows([
@@ -1378,6 +1423,8 @@ function gpuCardsHtml(m) {
         ["PCI ID", esc(c.pci_id || "—")],
         ["驱动", esc(nv.driver || "—")],
         ["显存", nv.mem ? nv.mem + " MB" : "—"],
+        ["PCIe 链路", linkHtml],
+        ["PCIe Replay（AER）", replayHtml],
         ["显存温度", c.vram && c.vram.value != null
           ? `<span style="color:${tone(tempKind(c.vram.value))}">${
               Math.round(c.vram.value * 10) / 10} °C</span>`
@@ -1392,6 +1439,71 @@ function gpuCardsHtml(m) {
                    ? "grid-column: 1 / -1" : "" }
     );
   }).join("");
+}
+
+/* DCGM 指标表：温度 / 功耗 / 利用率 / 显存 / PCIe 链路与 Replay / NVLink / ECC */
+function dcgmTableHtml(dc) {
+  if (!dc) return "";
+  const title = "DCGM 指标 / NVML 直采（温度 / 功耗 / Replay / 链路）";
+  if (!dc.installed) {
+    return card(title, note("未检测到 <code>dcgmi</code>，内置 NVML 直采也不可用：" +
+      esc(dc.error || "NVIDIA 驱动未就绪") +
+      "。如仍需这些指标，可安装 NVIDIA DCGM（<code>datacenter-gpu-manager</code>）" +
+      "并启动 <code>nvidia-dcgm</code> 主机引擎；装好驱动后内置 NVML 直采也会自动生效。", ""));
+  }
+  if (!dc.ready) {
+    return card(title, note("已安装 DCGM，但当前读不到指标：" + esc(dc.error || "未知原因"), "warn"));
+  }
+  const n0 = (v, d) => (v === null || v === undefined) ? "—"
+    : (Number(v).toFixed(d === undefined ? 0 : d));
+  const rows = (dc.gpus || []).map(g => {
+    const v = g.values || g;
+    const link = (v.link_gen != null ? "Gen" + v.link_gen : "—")
+      + (v.link_width != null ? " x" + v.link_width : "");
+    const maxLink = (v.max_link_gen != null || v.max_link_width != null)
+      ? ((v.max_link_gen != null ? "Gen" + v.max_link_gen : "—")
+         + (v.max_link_width != null ? " x" + v.max_link_width : "")) : "";
+    const widthLow = v.max_link_width != null && v.link_width != null
+      && Number(v.link_width) < Number(v.max_link_width);
+    const genLow = v.max_link_gen != null && v.link_gen != null
+      && Number(v.link_gen) < Number(v.max_link_gen);
+    // 与 sysfs 口径一致：只有宽度缩水标「降级」；代数降低可能是空闲省电
+    const degraded = widthLow;
+    const replay = v.replay;
+    const replayHtml = replay == null ? "—"
+      : `<span style="color:${Number(replay) >= 1000 ? tone("bad")
+          : Number(replay) > 0 ? tone("warn") : tone("ok")}">${fmtNum(replay)}</span>`;
+    const memTxt = (v.mem_used != null && v.mem_total != null)
+      ? `${fmtNum(Math.round(v.mem_used))} / ${fmtNum(Math.round(v.mem_total))} MB`
+      : (v.mem_total != null ? fmtNum(Math.round(v.mem_total)) + " MB" : "—");
+    const temp = v.temp != null
+      ? `<span style="color:${tone(tempKind(Number(v.temp)))}">${n0(v.temp)} °C</span>` : "—";
+    return [
+      "GPU " + esc(g.gpu),
+      temp,
+      v.power != null ? n0(v.power, 1) + " W" : "—",
+      v.gpu_util != null ? n0(v.gpu_util) + " %" : "—",
+      memTxt,
+      `<span${degraded ? ` style="color:${tone("warn")}"` : ""}>${link}`
+        + (maxLink ? ` <span style="color:var(--fg-faint)">/ 最大 ${maxLink}</span>` : "")
+        + (genLow && !degraded
+          ? ` <span style="color:var(--fg-faint)" title="链路代数/速率可能因空闲省电降低">速率低于上限</span>` : "")
+        + `</span>${degraded ? " " + tag("降级", "warn") : ""}`,
+      replayHtml,
+      v.nvlink_replay != null ? fmtNum(v.nvlink_replay) : "—",
+      (v.ecc_sbe != null || v.ecc_dbe != null)
+        ? `${fmtNum(v.ecc_sbe || 0)} / ${fmtNum(v.ecc_dbe || 0)}` : "—",
+    ];
+  });
+  return card(title,
+    table([{ t: "GPU", name: true }, { t: "温度", num: true }, { t: "功耗", num: true },
+           { t: "利用率", num: true }, { t: "显存已用 / 总量", num: true },
+           { t: "PCIe 链路 / 最大" }, { t: "PCIe Replay", num: true },
+           { t: "NVLink Replay", num: true }, { t: "ECC SBE/DBE", num: true }], rows)
+    + `<div style="font-size:10.5px;color:var(--fg-faint);padding:8px 12px 0">
+        数据源：${esc(dc.source || "dcgmi dmon")}${dc.dcgm_error ? "（DCGM 未就绪：" + esc(dc.dcgm_error) + "）" : ""} · 每 5 秒刷新。Replay 计数持续增长通常提示
+        链路信号质量或接触问题；链路代数/宽度低于最大值时标为「降级」。</div>`,
+    { flush: true });
 }
 
 async function pageGpu(main, force) {
@@ -1412,6 +1524,8 @@ async function pageGpu(main, force) {
     ${m.cards.length ? `<div class="grid g2" id="gpuCards">${gpuCardsHtml(m)}</div>`
       : empty("未检测到显卡（lspci 不可用或为纯核显服务器）")}
 
+    <div id="gpuDcgm" style="${m.cards.length ? "margin-top:12px" : ""}">${dcgmTableHtml(g.dcgm)}</div>
+
     ${!m.has_nvidia ? note(`未检测到 <code>nvidia-smi</code>。NVIDIA 卡的实时状态需要专有驱动，
       装好后这里会多出每块卡的显存、温度与利用率。`, "") : ""}
   `;
@@ -1424,26 +1538,28 @@ async function pageGpu(main, force) {
       if (st) st.innerHTML = gpuStatHtml(mm);
       const cs = $("#gpuCards");
       if (cs) cs.innerHTML = gpuCardsHtml(mm);
+      const dg = $("#gpuDcgm");
+      if (dg) dg.innerHTML = dcgmTableHtml(d.dcgm);
     });
   }
   await renderGpuChain(main, force);
-  // 驱动 / CUDA / gpu-burn 在上面的「一键就绪」链里已经有了，这里不重复列
+  // 驱动 / CUDA / gpustress 在上面的「一键就绪」链里已经有了，这里不重复列
   await renderRelatedTools(main, "gpu", "显卡 · 外部工具", force,
-    ["NVIDIA 驱动", "CUDA Toolkit", "gpu-burn"]);
+    ["NVIDIA 驱动", "CUDA Toolkit", "gpustress"]);
 }
 
 /* 显卡页顶部：装驱动 → 重启 → 装 CUDA → 烤机 的一键链。
-   三步用的都是同一套安装/运行按钮，这里只把它们按顺序列出来 + 讲清先后。 */
+   几步用的都是同一套安装/运行按钮，这里只把它们按顺序列出来 + 讲清先后。 */
 async function renderGpuChain(main, force) {
   let d;
   try { d = await relGetTools(force); } catch (e) { return; }
-  const want = ["NVIDIA 驱动", "CUDA Toolkit", "gpu-burn"];
+  const want = ["NVIDIA 驱动", "CUDA Toolkit", "gpustress"];
   const tools = want.map(n => (d.tools || []).find(x => x.name === n)).filter(Boolean);
   if (!tools.length) return;
   const byName = Object.fromEntries(tools.map(x => [x.name, x]));
   const drv = byName["NVIDIA 驱动"] || {};
   const cuda = byName["CUDA Toolkit"] || {};
-  const burn = byName["gpu-burn"] || {};
+  const gps = byName["gpustress"] || {};
   const step = (n, title, desc, it) => `
     <div class="chain-step">
       <div class="chain-n">${n}</div>
@@ -1462,7 +1578,8 @@ async function renderGpuChain(main, force) {
     <div class="card gpu-chain">
       <div class="card-head"><span class="card-title">GPU 一键就绪 · 驱动 → CUDA → 烤机</span></div>
       <div class="card-body">
-        <div class="chain-note">按顺序来：<b>① 装驱动 → 重启机器</b> → <b>② 装 CUDA</b> → <b>③ 装 gpu-burn 并点「运行」烤机</b>。
+        <div class="chain-note">按顺序来：<b>① 装驱动 → 重启机器</b> → <b>② 装 CUDA（可选，编 CUDA 外部工具才需要）</b> →
+          <b>③ 运行内嵌 gpustress（内置，装完驱动就能跑）</b>。
           每台机器的安装/运行都要输一次 sudo 密码（仅本次页面有效）。驱动装完<b>必须重启</b>才会生效；
           没有 NVIDIA 显卡的机器装驱动会失败，属正常。</div>
         ${step(1, "安装 NVIDIA 驱动",
@@ -1470,9 +1587,9 @@ async function renderGpuChain(main, force) {
             ? "检测到显卡，但驱动没在正常工作 —— 点「安装」自动选推荐版本重装，装完重启。"
             : "ubuntu-drivers 自动挑推荐驱动、编译内核模块；装完重启生效。", drv)}
         ${step(2, "安装 CUDA Toolkit",
-          "装发行版源里的 CUDA（含 nvcc），是编译 gpu-burn 的前置；要新版本去官网。", cuda)}
-        ${step(3, "一键运行 gpu-burn",
-          "CUDA 满载烤机 30 秒，看掉卡/降频；运行时右下角实时显示 GPU 占用与温度。", burn)}
+          "装发行版源里的 CUDA（含 nvcc），编译 CUDA 外部工具时用得到；内嵌 gpustress 不需要它。", cuda)}
+        ${step(3, "运行内嵌 gpustress 烤机",
+          `已随 hwbox 内置的 Linux 版 gpustress：不需要 CUDA Toolkit，驱动就绪就能跑；这里一键跑 60 秒算力烤机（带 CPU 逐位校验）。完整模式 / 时长 / 负载选择去 <a href="#stress">压力测试页</a> 的 gpustress 面板。`, gps)}
       </div>
     </div>
     ${relConsoleHtml()}
@@ -1608,6 +1725,17 @@ function netBodyHtml(n, rates) {
     const total = fmtBytes(i[dir] || 0);
     return `<span class="flow"><b>${fmtRate(r)}</b><i>共 ${total}</i></span>`;
   };
+  const pcieCell = i => {
+    const p = i.pcie;
+    if (!p || (!p.link_speed && !p.link_width)) {
+      return i.pci ? `<span style="color:var(--fg-mute)">${esc(i.pci)}</span>` : "—";
+    }
+    const link = `${esc(p.link_speed || "—")}${p.link_width ? " x" + esc(p.link_width) : ""}`;
+    const warn = p.degraded;
+    return `<span${warn ? ` style="color:${tone("warn")}" title="${esc(p.degraded_reason || "链路降速/降宽")}"` : ""}>${link}</span>`
+      + (warn ? " " + tag("降级", "warn") : "")
+      + (i.pci ? `<div style="font-size:10px;color:var(--fg-faint)">${esc(i.pci)}</div>` : "");
+  };
   return `
     <div class="grid g4 mb12">
       ${stat("接口总数", list.length, "个", "不含 loopback")}
@@ -1618,12 +1746,14 @@ function netBodyHtml(n, rates) {
 
     ${card("接口列表", table(
       [{ t: "接口", name: true }, { t: "状态" }, { t: "速率", num: true }, { t: "驱动" },
-       { t: "MAC" }, { t: "IPv4" }, { t: "接收", num: true }, { t: "发送", num: true }],
+       { t: "PCIe 链路" }, { t: "MAC" }, { t: "IPv4" }, { t: "接收", num: true },
+       { t: "发送", num: true }],
       list.map(i => [
         i.name,
         i.state === "up" ? tag("UP", "ok") : tag((i.state || "down").toUpperCase(), "warn"),
         speedCell(i),
         i.driver || "—",
+        pcieCell(i),
         i.mac || "—",
         (i.ipv4 || []).join(", ") || "—",
         flow(i, "rx"), flow(i, "tx"),
@@ -1649,11 +1779,90 @@ async function pageNet(main, force) {
 
     <div id="netBody">${netBodyHtml(n, netRates(list))}</div>
 
+    ${card("网卡吞吐测试（内置，不依赖 iperf）", `
+      <div class="row" style="gap:12px;flex-wrap:wrap;align-items:flex-end">
+        <label class="fld" style="flex:1 1 160px;min-width:140px">对端地址
+          <input class="inp" id="nicHost" placeholder="192.168.1.20"></label>
+        <label class="fld" style="flex:0 0 86px">端口
+          <input class="inp" id="nicPort" type="number" min="1" max="65535"
+                 value="${esc(n.bw_port || 5201)}"></label>
+        <label class="fld" style="flex:0 0 82px">时长(秒)
+          <input class="inp" id="nicSec" type="number" min="1" max="120" value="5"></label>
+        <label class="fld" style="flex:0 0 120px">出口网卡
+          <select class="inp" id="nicIface"><option value="">自动</option>${
+            up.map(i => `<option value="${esc(i.name)}">${esc(i.name)}</option>`).join("")}</select></label>
+        <button class="btn primary" id="btnNicRun" type="button">开始测速</button>
+        <button class="btn danger" id="btnNicCancel" type="button" hidden>取消</button>
+      </div>
+      <div id="nicOut" style="margin-top:10px">${note(
+        `测速需要在对端机器运行 <code>hwbox --bw-server</code>（默认监听 5201）；` +
+        `本机自测可另开终端运行同一命令，对端地址填 <code>127.0.0.1</code>。`, "")}</div>
+    `, { style: "margin-top:12px" })}
+
     ${(n.users || []).length ? card("登录用户", table(
       [{ t: "会话", name: true }], (n.users || []).map(u => [esc(u)])
     ), { flush: true, style: "margin-top:12px" }) : ""}
   `;
   $("#btnRefresh").onclick = () => render(true);
+
+  const nicOut = $("#nicOut");
+  let nicJobId = null;
+  const nicCancel = $("#btnNicCancel");
+  nicCancel.onclick = () => {
+    if (!nicJobId) return;
+    fetch("/api/job/cancel", { method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: nicJobId }) }).catch(() => {});
+  };
+  $("#btnNicRun").onclick = async () => {
+    const host = ($("#nicHost").value || "").trim();
+    if (!host) { toast("请填写对端地址（运行 hwbox --bw-server 的机器）", "warn"); return; }
+    const body = {
+      host: host,
+      port: Number($("#nicPort").value || n.bw_port || 5201),
+      seconds: Number($("#nicSec").value || 5),
+      iface: $("#nicIface").value || "",
+    };
+    const btn = $("#btnNicRun");
+    btn.disabled = true; btn.textContent = "测速中…";
+    nicCancel.hidden = false;
+    nicOut.innerHTML = loading("正在连接 " + host + ":" + body.port + " …");
+    try {
+      const r = await fetch("/api/job/nic", { method: "POST",
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      const jr = await r.json();
+      if (jr.error) throw new Error(jr.error);
+      nicJobId = jr.job.id;
+      const snap = await pollJob(nicJobId, s2 => {
+        nicOut.innerHTML = `<div class="row" style="gap:12px;padding:6px 0">
+          ${bar((s2.progress || 0) * 100, "")}
+          <span class="mono" style="font-size:11px;color:var(--fg-mute);flex:1 1 auto">
+            ${esc(s2.message || "测速中…")}</span></div>`;
+      });
+      if (snap.state === "done" && snap.result && !snap.result.cancelled) {
+        const d2 = snap.result;
+        nicOut.innerHTML = `<div class="grid g4" style="gap:8px">
+          ${stat("吞吐", Number(d2.gbps || 0).toFixed(2), "Gbps",
+                 `${esc(d2.host)}:${esc(d2.port)}`, "#29d3e8")}
+          ${stat("发送速率", Math.round(d2.mb_s || 0), "MB/s", "客户端 → 服务端")}
+          ${stat("发送量", fmtBytes(d2.bytes || 0), "", `时长 ${esc(d2.seconds)} s`)}
+          ${stat("连接耗时", d2.connect_ms != null ? d2.connect_ms : "—", "ms",
+                 d2.iface ? "出口 " + esc(d2.iface)
+                   : (d2.bind_ip ? "源 " + esc(d2.bind_ip) : "自动出口"))}
+        </div>${d2.error_tail ? note(esc(d2.error_tail), "warn") : ""}`;
+      } else if (snap.state === "error") {
+        nicOut.innerHTML = note("测速失败：" + esc(snap.error || "未知错误")
+          + `<br><span style="color:var(--fg-faint)">请确认对端已运行 <code>hwbox --bw-server</code>，端口未被防火墙拦截。</span>`, "bad");
+      } else {
+        nicOut.innerHTML = note(snap.state === "cancelled" ? "已取消。" : "测速未完成", "warn");
+      }
+    } catch (err) {
+      nicOut.innerHTML = note("测速失败：" + esc(err.message), "bad");
+    }
+    nicJobId = null;
+    nicCancel.hidden = true;
+    btn.disabled = false; btn.textContent = "开始测速";
+  };
   mountPoll(() => api("/api/net"), d => {
     const box = $("#netBody");
     if (!box) return;
@@ -1748,7 +1957,7 @@ async function mountLive(id) {
   stopLive();
   let busy = false;
   const tick = async () => {
-    if (busy) return;
+    if (busy || document.hidden) return;
     busy = true;
     try { host.innerHTML = liveTiles(await api("/api/live")); }
     catch (e) { /* 一次拉不到就留着上一秒的数，不闪 */ }
@@ -1896,6 +2105,457 @@ function sparkChart(series, opt) {
         <span>${esc(opt.xm || "")}</span><span>现在</span></div>
     </div>
   </div>`;
+}
+
+/* ============================================================
+   页面：PCIe 拓扑
+   ============================================================ */
+function pcieLinkCell(d) {
+  if (!d.has_link || (!d.link_speed && d.link_width == null)) {
+    return `<span style="color:var(--fg-faint)">—</span>`;
+  }
+  const cur = `${esc(d.link_speed || "—")}${d.link_width ? " x" + d.link_width : ""}`;
+  return `<span${d.degraded ? ` style="color:${tone("warn")}"` : ""}>${cur}</span>`;
+}
+
+function pcieMaxCell(d) {
+  if (!d.max_speed && d.max_width == null) return "—";
+  return `${esc(d.max_speed || "—")}${d.max_width ? " x" + d.max_width : ""}`;
+}
+
+async function pagePcie(main) {
+  main.innerHTML = loading("正在读取 PCIe 拓扑…");
+  const d = await api("/api/pcie");
+  const devs = d.devices || [];
+  const sm = d.summary || {};
+  const deL = sm.degraded_list || [];
+  const ifaces = d.ifaces || {};
+  const links = devs.filter(x => x.has_link);
+  const rows = devs.map(x => {
+    const indent = Math.min(Number(x.depth) || 0, 5) * 10;
+    return [
+      `<span class="mono">${esc(x.short || x.bdf)}</span>`,
+      esc(x.category_name || x.category || "其他"),
+      `<span style="display:inline-block;padding-left:${indent}px">${
+        x.driver ? `<span style="color:var(--fg-faint);font-size:10px">${esc(x.driver)}</span> · ` : ""
+      }${esc(x.name || "未知设备")}</span>`,
+      pcieLinkCell(x),
+      pcieMaxCell(x),
+      x.replay_timeout != null && x.replay_timeout !== ""
+        ? `<span style="color:${Number(x.replay_timeout) > 0 ? tone("warn") : ""}">${fmtNum(x.replay_timeout)}</span>`
+        : "—",
+      x.degraded ? `<span title="${esc(x.degraded_reason || "")}">${tag("降级", "warn")}</span>`
+        : (x.speed_reduced
+          ? `<span title="${esc(x.speed_note || "速率低于上限，空闲省电也可能降速")}">${tag("速率低于上限", "")}</span>`
+          : (x.has_link ? tag("正常", "ok") : "—")),
+    ];
+  });
+  main.innerHTML = `
+    <div class="page-head">
+      <div><h1 class="page-title">PCIe 拓扑</h1>
+        <p class="page-desc">来自 sysfs 的 PCIe 设备树与链路状态 · 共 ${devs.length} 个设备</p></div>
+      <div class="actions"><button class="btn" id="btnRefresh">重新枚举</button></div>
+    </div>
+
+    <div class="grid g4 mb12">
+      ${stat("PCIe 设备", devs.length, "个", "sysfs 枚举")}
+      ${stat("带链路设备", links.length, "个", "有 current_link_*")}
+      ${stat("链路降级", sm.degraded || 0, "个",
+             sm.degraded ? "协商宽度低于最大值"
+               : (sm.speed_reduced ? sm.speed_reduced + " 个速率低于上限（可能省电）" : "全部正常"),
+             (sm.degraded || 0) > 0 ? tone("warn") : "")}
+      ${stat("显卡 / 网卡", `${sm.gpus || 0} / ${sm.nics || 0}`, "",
+             "GPU / NIC 数量")}
+    </div>
+
+    ${deL.length ? note("发现 PCIe 链路降级：<b>" + deL.slice(0, 4).map(x =>
+        `${esc(x.bdf)} ${esc(x.name || "")}（${esc(x.reason || "降级")}）`).join("；")
+      + (deL.length > 4 ? ` 等 ${deL.length} 项` : "") + "</b>", "warn") : ""}
+
+    ${card("设备与链路", devs.length ? table(
+      [{ t: "BDF", name: true }, { t: "类别" }, { t: "名称 / 驱动" }, { t: "当前链路" },
+       { t: "最大链路" }, { t: "AER Replay", num: true }, { t: "状态" }],
+      rows) : empty("没有读到 PCIe 设备（非 Linux 或无 sysfs 权限）"), { flush: true })}
+
+    ${Object.keys(ifaces).length ? card("网卡接口 → PCI 地址", kvRows(
+      Object.keys(ifaces).sort().map(k => [k, `<span class="mono">${esc(ifaces[k] || "—")}</span>`])
+    ), { style: "margin-top:12px" }) : ""}
+
+    ${note(`「最大链路」取自设备 max_link_speed / max_link_width，低于最大值会标为降级；
+      「AER Replay」来自 /sys/bus/pci/devices/&lt;BDF&gt;/aer_dev_correctable 的 Replay Timer Timeout 计数，
+      持续增长通常提示信号完整性或接触问题。`, "")}
+  `;
+  $("#btnRefresh").onclick = () => render(true);
+}
+
+/* ============================================================
+   页面：一键验收
+   ============================================================ */
+function acceptPill(st) {
+  const m = { pass: ["通过", "ok"], warn: ["注意", "warn"], fail: ["失败", "bad"], skip: ["跳过", ""] };
+  const x = m[st] || [st || "—", ""];
+  return `<span class="tag ${x[1]}">${esc(x[0])}</span>`;
+}
+
+function acceptResultHtml(r) {
+  if (!r || !r.items) return empty("还没有验收记录，点击上面的「开始一键验收」");
+  const ov = { pass: ["通过", "ok"], warn: ["有注意项", "warn"], fail: ["未通过", "bad"],
+               incomplete: ["部分完成", "warn"] }[r.overall]
+    || [r.overall || "—", ""];
+  const rows = (r.items || []).map(it => {
+    const metrics = (it.metrics || []).map(m =>
+      `<span class="tag" style="margin:2px 4px 2px 0">${esc(m.label)} ${esc(m.value)}</span>`).join("");
+    return [
+      `<b>${esc(it.name)}</b>`,
+      acceptPill(it.status),
+      esc(it.summary || "") + (metrics ? `<div style="margin-top:4px">${metrics}</div>` : ""),
+      it.duration != null ? it.duration + " s" : "—",
+    ];
+  });
+  const rp = r.report || {};
+  const files = [];
+  if (rp.txt) files.push(`<div style="font-size:10.5px;color:var(--fg-faint)">文本：<span class="mono">${esc(rp.txt)}</span></div>`);
+  if (rp.html) files.push(`<div style="font-size:10.5px;color:var(--fg-faint)">HTML：<span class="mono">${esc(rp.html)}</span></div>`);
+  if (r.report_error) files.push(`<div style="font-size:10.5px;color:${tone("warn")}">报告生成失败：${esc(r.report_error)}</div>`);
+  return `
+    <div class="row" style="gap:12px;flex-wrap:wrap;align-items:center;margin-bottom:10px">
+      <span class="tag ${ov[1]}">${esc(ov[0])}</span>
+      <b style="font-size:13px">${esc(r.summary || "")}</b>
+      <span style="font-size:11px;color:var(--fg-faint)">${esc(r.time || "")}${
+        r.elapsed != null ? " · 用时 " + r.elapsed + " s" : ""}</span>
+      <span style="margin-left:auto;display:flex;gap:8px;flex-wrap:wrap">
+        <a class="btn xs" href="/api/report/html" target="_blank" rel="noopener">打开完整报告</a>
+        <a class="btn xs" href="/api/report/html?download=1">下载 HTML</a>
+        <a class="btn xs" href="/api/report/pdf">下载 PDF</a>
+      </span>
+    </div>
+    ${table([{ t: "项目", name: true }, { t: "结果" }, { t: "摘要 / 指标" }, { t: "耗时", num: true }], rows)}
+    ${files.length ? `<div style="margin-top:8px">${files.join("")}</div>` : ""}`;
+}
+
+function acceptResultsTable(results) {
+  const list = (results || []).filter(x => x.kind !== "acceptance").slice(0, 8);
+  const lvTag = lv => lv === "bad" ? tag("异常", "bad") : lv === "warn" ? tag("注意", "warn") : tag("正常", "ok");
+  if (!list.length) {
+    return empty("暂无单项测试记录（跑分、压力、硬盘测速、GPU 烤机、网卡测速后会汇总到这里）");
+  }
+  return table([{ t: "测试", name: true }, { t: "结果" }, { t: "摘要" }, { t: "时间" }],
+    list.map(x => [esc(x.title || x.kind), lvTag(x.level), esc(x.summary || ""), esc(x.time || "")]));
+}
+
+async function pageAcceptance(main) {
+  main.innerHTML = loading("正在读取验收记录…");
+  const d = await api("/api/acceptance");
+  let latest = d.latest;
+
+  main.innerHTML = `
+    <div class="page-head">
+      <div><h1 class="page-title">一键验收</h1>
+        <p class="page-desc">依次执行 CPU / 内存 / 硬盘 / GPU（含 FP8/BF16 跑分）/ PCIe / DCGM / 网卡，
+          自动生成文本与 HTML 验收报告，结果同步写入检测报告</p></div>
+      <div class="actions"><button class="btn" id="btnAcRefresh">刷新记录</button></div>
+    </div>
+
+    ${card("验收任务", `
+      <div class="row" style="gap:10px;flex-wrap:wrap;align-items:center">
+        <button class="btn primary" id="btnAcRun" type="button">开始一键验收</button>
+        <button class="btn danger" id="btnAcCancel" type="button" hidden>取消</button>
+        <span style="font-size:11px;color:var(--fg-faint)">
+          默认约 15 秒（CPU 1s / 内存 0.8s / 磁盘 64MB / GPU 5s / 网卡不测）</span>
+      </div>
+      <details style="margin-top:10px">
+        <summary style="cursor:pointer;font-size:11.5px;color:var(--fg-mute);user-select:none">高级参数（网卡打流对端、磁盘大小、GPU 时长）</summary>
+        <div class="form-grid" style="margin-top:10px">
+          <label class="fld">网卡测速对端
+            <input class="inp" id="acPeer" placeholder="留空则跳过吞吐测试"></label>
+          <label class="fld">对端端口
+            <input class="inp" id="acPort" type="number" min="1" max="65535" value="5201"></label>
+          <label class="fld">网卡时长(秒)
+            <input class="inp" id="acNicSec" type="number" min="1" max="60" value="5"></label>
+          <label class="fld">出口网卡
+            <input class="inp" id="acIface" placeholder="自动（可留空）"></label>
+          <label class="fld">磁盘测试大小(MB)
+            <input class="inp" id="acDiskMb" type="number" min="16" max="1024" value="64"></label>
+          <label class="fld">GPU 烤机时长(秒)
+            <input class="inp" id="acGpuSec" type="number" min="1" max="120" value="5"></label>
+          <label class="fld">CPU 时长(秒)
+            <input class="inp" id="acCpuSec" type="number" min="0.5" max="10" step="0.5" value="1"></label>
+          <label class="fld">内存时长(秒)
+            <input class="inp" id="acMemSec" type="number" min="0.3" max="10" step="0.1" value="0.8"></label>
+        </div>
+        <div style="font-size:10.5px;color:var(--fg-faint);margin-top:6px">
+          网卡测速需对端运行 <code>hwbox --bw-server</code>；GPU 项需要 NVIDIA 驱动与内置 gpustress。</div>
+      </details>
+      <div id="acProg" style="margin-top:10px"></div>
+    `)}
+
+    <div class="card" style="margin-top:12px">
+      <div class="card-head"><span class="card-title">最近一次验收</span></div>
+      <div class="card-body" id="acResult">${acceptResultHtml(latest)}</div>
+    </div>
+
+    <div class="card" style="margin-top:12px">
+      <div class="card-head"><span class="card-title">最近单项测试结果</span>
+        <span class="right" style="font-size:10.5px;color:var(--fg-faint)">跑分 / 压力 / 硬盘 / GPU / 网卡自动记录</span></div>
+      <div class="card-body flush" id="acHistory">${acceptResultsTable(d.results)}</div>
+    </div>
+  `;
+
+  let acJobId = null;
+  const acCancel = $("#btnAcCancel");
+  acCancel.onclick = () => {
+    if (!acJobId) return;
+    fetch("/api/job/cancel", { method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: acJobId }) }).catch(() => {});
+  };
+  const loadLatest = async () => {
+    const dd = await api("/api/acceptance");
+    latest = dd.latest;
+    $("#acResult").innerHTML = acceptResultHtml(latest);
+    $("#acHistory").innerHTML = acceptResultsTable(dd.results);
+  };
+  $("#btnAcRefresh").onclick = () => loadLatest()
+    .then(() => toast("已刷新", "ok")).catch(e => toast("刷新失败：" + e.message, "bad"));
+
+  $("#btnAcRun").onclick = async () => {
+    const body = {
+      nic_peer: ($("#acPeer").value || "").trim(),
+      nic_port: Number($("#acPort").value || 5201),
+      nic_seconds: Number($("#acNicSec").value || 5),
+      nic_iface: ($("#acIface").value || "").trim(),
+      disk_mb: Number($("#acDiskMb").value || 64),
+      gpu_seconds: Number($("#acGpuSec").value || 5),
+      cpu_seconds: Number($("#acCpuSec").value || 1),
+      mem_seconds: Number($("#acMemSec").value || 0.8),
+    };
+    const btn = $("#btnAcRun");
+    const prog = $("#acProg");
+    btn.disabled = true; btn.textContent = "验收中…";
+    acCancel.hidden = false;
+    prog.innerHTML = loading("正在启动验收…");
+    try {
+      const r = await fetch("/api/job/acceptance", { method: "POST",
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      const jr = await r.json();
+      if (jr.error) throw new Error(jr.error);
+      acJobId = jr.job.id;
+      const snap = await pollJob(acJobId, s2 => {
+        prog.innerHTML = `<div class="row" style="gap:10px;padding:4px 0">
+          ${bar((s2.progress || 0) * 100, "")}
+          <span class="mono" style="font-size:11px;color:var(--fg-mute);flex:1 1 auto">
+            ${Math.round((s2.progress || 0) * 100)}% · ${esc(s2.message || "…")}</span></div>`;
+      });
+      if (snap.state === "done" && snap.result && !snap.result.cancelled) {
+        latest = snap.result;
+        prog.innerHTML = "";
+        $("#acResult").innerHTML = acceptResultHtml(latest);
+        await loadLatest();
+        toast("验收完成：" + (latest.summary || ""),
+              latest.overall === "pass" ? "ok"
+                : (latest.overall === "fail" ? "bad" : "warn"), 4200);
+      } else if (snap.state === "error") {
+        prog.innerHTML = note("验收失败：" + esc(snap.error || "未知错误"), "bad");
+      } else {
+        prog.innerHTML = note(snap.state === "cancelled" ? "验收已取消。" : "验收未完成", "warn");
+      }
+    } catch (err) {
+      prog.innerHTML = note("验收失败：" + esc(err.message), "bad");
+    }
+    acJobId = null;
+    acCancel.hidden = true;
+    btn.disabled = false; btn.textContent = "开始一键验收";
+  };
+}
+
+/* ============================================================
+   页面：告警与审计
+   ============================================================ */
+function alertFormHtml(d) {
+  const c = d.config || {};
+  const dis = d.can_edit ? "" : " disabled";
+  const num = (id, key, label, min, max, step) => `<label class="fld">${esc(label)}
+    <input class="inp" id="${id}" type="number" min="${min}" max="${max}"${
+      step ? ` step="${step}"` : ""} value="${esc(c[key])}"${dis}></label>`;
+  const chk = (id, key, label) => `<label class="chk">
+    <input type="checkbox" id="${id}"${c[key] ? " checked" : ""}${dis}> ${esc(label)}</label>`;
+  return `
+    <div class="form-grid">
+      ${num("alInterval", "interval", "巡检间隔(秒)", 5, 3600)}
+      ${num("alTempW", "temp_warn", "温度偏高(°C)", 30, 110)}
+      ${num("alTempB", "temp_bad", "温度过高(°C)", 35, 120)}
+      ${num("alGpuW", "gpu_temp_warn", "GPU 偏高(°C)", 30, 110)}
+      ${num("alGpuB", "gpu_temp_bad", "GPU 过高(°C)", 35, 120)}
+      ${num("alDiskW", "disk_temp_warn", "硬盘偏高(°C)", 30, 85)}
+      ${num("alDiskB", "disk_temp_bad", "硬盘过高(°C)", 35, 95)}
+      ${num("alMemW", "mem_warn", "内存占用偏高(%)", 30, 100)}
+      ${num("alMemB", "mem_bad", "内存占用过高(%)", 30, 100)}
+      ${num("alDiskUse", "disk_usage_warn", "分区占用过高(%)", 30, 100)}
+      ${num("alReplay", "pcie_replay_warn", "PCIe Replay 告警阈值", 1, 1000000)}
+      ${chk("alEnabled", "enabled", "启用后台告警巡检")}
+      ${chk("alPcieDeg", "pcie_degraded", "PCIe 链路降级告警")}
+      ${chk("alNotifyAcc", "notify_acceptance", "验收完成后发送通知")}
+      ${chk("alNotifyRec", "notify_recovery", "告警恢复时发送通知")}
+      <label class="fld" style="grid-column: span 2">Webhook 地址（POST JSON）
+        <input class="inp" id="alWebhook" placeholder="https://example.com/hook"
+               value="${esc(c.webhook || "")}"${dis}></label>
+    </div>
+    ${d.can_edit ? `<div class="row" style="gap:10px;margin-top:12px;flex-wrap:wrap">
+      <button class="btn primary" id="btnAlSave" type="button">保存配置</button>
+      <button class="btn" id="btnAlTest" type="button">发送测试通知</button>
+      <span id="alMsg" style="font-size:11px;color:var(--fg-mute);align-self:center"></span>
+    </div>` : note("局域网远程访问为只读：告警配置、webhook 测试与告警确认只能在主机本机页面操作。", "warn")}`;
+}
+
+async function pageAlerts(main) {
+  main.innerHTML = loading("正在读取告警与审计…");
+  const d = await api("/api/alerts");
+  const cfg = d.config || {};
+  const active = d.active || [];
+  const hist = d.history || [];
+  const audit = d.audit || [];
+  const evName = { firing: "触发", escalated: "升级", resolved: "恢复", ack: "确认", unack: "取消确认" };
+  const lvTag = lv => lv === "bad" ? tag("严重", "bad") : lv === "warn" ? tag("注意", "warn")
+    : lv === "ok" ? tag("正常", "ok") : tag(lv || "—");
+  const fmtTs = ts => {
+    if (!ts) return "—";
+    try { return new Date(Number(ts) * 1000).toLocaleString("zh-CN", { hour12: false }); }
+    catch (e) { return String(ts); }
+  };
+  main.innerHTML = `
+    <div class="page-head">
+      <div><h1 class="page-title">告警与审计</h1>
+        <p class="page-desc">后台按间隔巡检温度 / 内存 / 磁盘 / SMART / PCIe 链路与 Replay，
+          触发、升级、恢复都记入历史并可推送 webhook；操作日志在此可查</p></div>
+      <div class="actions"><button class="btn" id="btnAlRefresh">刷新</button></div>
+    </div>
+
+    <div class="grid g4 mb12">
+      ${stat("活跃告警", active.length, "项",
+             active.filter(a => !a.acked).length + " 项未确认",
+             active.length ? (active.some(a => a.level === "bad") ? tone("bad") : tone("warn")) : "")}
+      ${stat("后台巡检", (cfg.enabled && d.background) ? "运行中"
+               : (cfg.enabled ? "未启动" : "已停用"), "",
+             "每 " + (cfg.interval || 30) + " 秒",
+             (cfg.enabled && d.background) ? tone("ok") : tone("mute"))}
+      ${stat("历史事件", hist.length, "条", "最近记录")}
+      ${stat("Webhook", cfg.webhook ? "已配置" : "未配置", "",
+             cfg.webhook ? "通知通道开启" : "仅本页查看")}
+    </div>
+
+    ${card("当前活跃告警", active.length ? table(
+      [{ t: "级别" }, { t: "告警", name: true }, { t: "详情" }, { t: "开始时间" }, { t: "状态" }],
+      active.map(a => [
+        lvTag(a.level),
+        esc(a.title || a.id),
+        esc(a.detail || ""),
+        fmtTs(a.since),
+        a.acked ? '<span class="tag">已确认</span>'
+          : (d.can_edit
+              ? `<button class="btn xs" type="button" data-ack="${esc(a.id)}">确认</button>`
+              : tag("未确认", "")),
+      ])) : empty("当前没有活跃告警"), { flush: true })}
+
+    <div class="card" style="margin-top:12px">
+      <div class="card-head"><span class="card-title">告警规则与通知</span>
+        <span class="right">${d.can_edit ? tag("本机可编辑", "cyan") : tag("远程只读", "warn")}</span></div>
+      <div class="card-body">${alertFormHtml(d)}</div>
+    </div>
+
+    <div class="card" style="margin-top:12px">
+      <div class="card-head"><span class="card-title">告警历史</span>
+        <span class="right" style="font-size:10.5px;color:var(--fg-faint)">最近 ${hist.length} 条 · ~/.local/state/hwbox/alerts.jsonl</span></div>
+      <div class="card-body flush">${hist.length ? table(
+        [{ t: "时间" }, { t: "事件" }, { t: "级别" }, { t: "告警 / 详情" }, { t: "告警 ID" }],
+        hist.map(e => [
+          fmtTs(e.ts),
+          tag(evName[e.event] || e.event || "—",
+              e.event === "resolved" ? "ok"
+                : (e.event === "firing" || e.event === "escalated") ? ""
+                  : "cyan"),
+          lvTag(e.level),
+          `<b>${esc(e.title || "")}</b>${e.detail ? `<div style="font-size:10.5px;color:var(--fg-mute)">${esc(e.detail)}</div>` : ""}`,
+          `<span class="mono" style="font-size:10px;color:var(--fg-faint)">${esc(e.id || "")}</span>`,
+        ])) : empty("暂无告警历史")}</div>
+    </div>
+
+    <div class="card" style="margin-top:12px">
+      <div class="card-head"><span class="card-title">操作审计</span>
+        <span class="right" style="font-size:10.5px;color:var(--fg-faint)">最近 ${audit.length} 条 · ~/.local/state/hwbox/audit.jsonl</span></div>
+      <div class="card-body flush">${audit.length ? table(
+        [{ t: "时间" }, { t: "操作" }, { t: "详情" }, { t: "来源" }, { t: "结果" }],
+        audit.map(a => [
+          esc(a.time || fmtTs(a.ts)),
+          `<span class="mono">${esc(a.action || "")}</span>`,
+          esc(a.detail || ""),
+          esc(a.client || "—"),
+          a.ok === false ? tag("拒绝/失败", "bad") : tag("成功", "ok"),
+        ])) : empty("暂无操作记录")}</div>
+    </div>
+  `;
+  $("#btnAlRefresh").onclick = () => render(true);
+  $$("[data-ack]").forEach(b => {
+    b.onclick = async () => {
+      try {
+        const r = await fetch("/api/alerts/ack", { method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ id: b.dataset.ack, acked: true }) });
+        const j = await r.json();
+        if (j.error) throw new Error(j.error);
+        toast("已确认告警", "ok");
+        alarmTick();
+        render(true);
+      } catch (e) { toast("确认失败：" + e.message, "bad"); }
+    };
+  });
+  if (!d.can_edit) return;
+  const msg = $("#alMsg");
+  const collect = () => ({
+    enabled: $("#alEnabled").checked,
+    interval: Number($("#alInterval").value),
+    temp_warn: Number($("#alTempW").value),
+    temp_bad: Number($("#alTempB").value),
+    gpu_temp_warn: Number($("#alGpuW").value),
+    gpu_temp_bad: Number($("#alGpuB").value),
+    disk_temp_warn: Number($("#alDiskW").value),
+    disk_temp_bad: Number($("#alDiskB").value),
+    mem_warn: Number($("#alMemW").value),
+    mem_bad: Number($("#alMemB").value),
+    disk_usage_warn: Number($("#alDiskUse").value),
+    pcie_replay_warn: Number($("#alReplay").value),
+    pcie_degraded: $("#alPcieDeg").checked,
+    notify_acceptance: $("#alNotifyAcc").checked,
+    notify_recovery: $("#alNotifyRec").checked,
+    webhook: ($("#alWebhook").value || "").trim(),
+  });
+  $("#btnAlSave").onclick = async () => {
+    try {
+      const r = await fetch("/api/alerts/config", { method: "POST",
+        headers: { "Content-Type": "application/json" }, body: JSON.stringify(collect()) });
+      const j = await r.json();
+      if (j.error) throw new Error(j.error);
+      toast("告警配置已保存", "ok");
+      alarmTick();
+      render(true);
+    } catch (e) { toast("保存失败：" + e.message, "bad", 4200); }
+  };
+  $("#btnAlTest").onclick = async () => {
+    msg.style.color = "";
+    msg.textContent = "正在发送测试通知…";
+    try {
+      const r = await fetch("/api/alerts/test-webhook", { method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ webhook: ($("#alWebhook").value || "").trim() }) });
+      const j = await r.json();
+      if (j.error) throw new Error(j.error);
+      msg.textContent = j.ok ? "测试通知已发送：" + (j.message || "成功")
+        : "发送失败：" + (j.message || "未知错误");
+      msg.style.color = j.ok ? tone("ok") : tone("bad");
+    } catch (e) {
+      msg.textContent = "发送失败：" + e.message;
+      msg.style.color = tone("bad");
+    }
+  };
 }
 
 /* ============================================================
@@ -2107,21 +2767,386 @@ async function pageBench(main) {
 }
 
 /* ============================================================
+   内嵌 Linux 版 gpustress：压力测试页的 GPU 烤机面板
+   参数与结果走 /api/gpustress 与 /api/job/gpustress；
+   界面只负责选模式、时长与负载，日志 / 结果由服务端回传。
+   ============================================================ */
+function gpPanelHtml(info) {
+  const inf = info || {};
+  const modes = inf.modes || [];
+  const loads = inf.loads || [];
+  const gpus = inf.gpus || [];
+  const d = inf.defaults || {};
+  const ready = !!inf.available && !!inf.ready;
+  const readyTag = !inf.available
+    ? tag("二进制缺失", "bad")
+    : inf.ready ? tag("就绪", "ok") : tag("等驱动", "warn");
+  const noteHtml = !inf.available
+    ? note(esc(inf.ready_reason || "内置 gpustress 不可用"), "bad")
+    : !inf.ready
+      ? note(esc(inf.driver_reason || "NVIDIA 驱动没就绪，先按显卡页「GPU 一键就绪」装驱动并重启。"), "warn")
+      : "";
+  return {
+    tagHtml: readyTag,
+    body: `
+      ${noteHtml}
+      <div class="gp-row">
+        <div class="ops-grp">
+          <span class="ops-k">测试模式</span>
+          <div class="seg" id="gpModeSeg">
+            ${modes.map(m => `<button type="button" data-m="${esc(m.id)}"${m.id === (d.mode || "stress") ? ' class="on"' : ""}>${esc(m.name)}</button>`).join("")}
+          </div>
+        </div>
+        <div class="ops-grp">
+          <span class="ops-k">显卡</span>
+          <select class="inp gp-sel" id="gpGpuSel">
+            <option value="">全部 GPU（${gpus.length || "自动识别"}）</option>
+            ${gpus.map(g => `<option value="${esc(g.index)}">GPU ${esc(g.index)} · ${esc(g.name)}${g.temp ? " · " + esc(g.temp) + "°C" : ""}</option>`).join("")}
+          </select>
+        </div>
+      </div>
+      <p class="gp-desc" id="gpModeDesc"></p>
+      <div class="gp-row">
+        <div class="ops-grp">
+          <span class="ops-k">时长</span>
+          <div class="seg" id="gpDurSeg">
+            <button type="button" data-s="30" class="on">30s</button>
+            <button type="button" data-s="60">60s</button>
+            <button type="button" data-s="300">5min</button>
+            <button type="button" data-s="600">10min</button>
+          </div>
+          <input class="inp" id="gpSecInp" type="number" min="1" max="86400" step="1" value="${esc(d.seconds || 30)}">
+          <span class="dim">秒</span>
+        </div>
+        <div class="ops-grp">
+          <span class="ops-k">显存占用</span>
+          <input class="inp" id="gpMemInp" type="number" min="5" max="98" step="1" value="${esc(d.mem || 80)}">
+          <span class="dim">%</span>
+        </div>
+      </div>
+      <div class="gp-loads" id="gpLoadsWrap">
+        <div class="ops-grp">
+          <span class="ops-k">负载</span>
+          <div class="gp-chips" id="gpLoadChips">
+            ${loads.map(l => `<button type="button" class="gp-chip${(d.loads || []).indexOf(l.id) >= 0 ? " on" : ""}" data-load="${esc(l.id)}" title="${esc(l.name)} · ${esc(l.unit)}">${esc(l.name)}</button>`).join("")}
+          </div>
+          <span class="dim gp-load-hint" id="gpLoadHint">全选：FP64 按显卡自动决定</span>
+        </div>
+      </div>
+      <div class="gp-foot">
+        <button class="btn primary" id="gpRun"${ready ? "" : " disabled"}>开始 GPU 烤机</button>
+        <button class="btn danger" id="gpStop" style="display:none">停止</button>
+        <span class="dim" id="gpState">未开始</span>
+      </div>
+      <div id="gpResult" class="gp-result" hidden></div>
+      <div class="job-console gp-console" id="gpCon" hidden>
+        <div class="jc-top"><span class="jc-dot"></span><b>gpustress 输出</b>
+          <span class="jc-state" id="gpConState"></span><span class="jc-grow"></span>
+          <button class="btn xs ghost" id="gpConHide">收起</button></div>
+        <pre id="gpLog"></pre>
+      </div>`,
+  };
+}
+
+function gpResultHtml(d) {
+  d = d || {};
+  const gpus = d.gpus || [];
+  const ok = d.ok === true;
+  const nv = v => (v === null || v === undefined || v === "" || isNaN(Number(v))) ? null : Number(v);
+  const fp = (v, n) => {
+    const x = nv(v);
+    if (x === null || x < 0) return "—";
+    return n === 0 ? String(Math.round(x)) : x >= 1000 ? fmtNum(Math.round(x)) : x.toFixed(n == null ? 2 : n);
+  };
+  const statsFor = g => {
+    const mode = d.mode || g.mode;
+    if (mode === "memtest") {
+      const first = nv(g.first_bad_byte);
+      return [
+        ["坏字数", fp(g.mem_bad_words, 0), "个"],
+        ["首个坏字节", first && first > 0 ? fmtBytes(first) : "—", ""],
+        ["测试带宽", fp(g.bw_gbs, 1), "GB/s"],
+        ["峰值温度", fp(g.peak_temp_c, 0), "°C"],
+      ];
+    }
+    if (mode === "fill") {
+      return [
+        ["写带宽", fp(g.bw_gbs, 1), "GB/s"],
+        ["最高温度", fp(g.peak_temp_c, 0), "°C"],
+        ["最高功耗", fp(g.peak_power_w, 0), "W"],
+        ["错误 / 坏字", `${fp(g.errors, 0)} / ${fp(g.mem_bad_words, 0)}`, ""],
+      ];
+    }
+    if (mode === "bench") {
+      return [
+        ["峰值 FP32", fp(g.best_fp32_tflops), "TFLOPS"],
+        ["峰值 FP64", fp(g.best_fp64_tflops), "TFLOPS"],
+        ["峰值 INT64", fp(g.best_int64_gops, 1), "GIOPS"],
+        ["显存带宽", fp(g.bw_gbs, 1), "GB/s"],
+      ];
+    }
+    return [
+      ["FP32", fp(g.tflops_fp32), "TFLOPS"],
+      ["INT64", fp(g.gops_int64, 1), "GIOPS"],
+      ["显存带宽", fp(g.bw_gbs, 1), "GB/s"],
+      ["校验错误", fp(g.errors, 0), "个"],
+    ];
+  };
+  const cards = gpus.map(g => {
+    const pass = String(g.verdict || "").toUpperCase() === "PASS";
+    const n = g.name || ("GPU " + g.index);
+    const temp = nv(g.peak_temp_c), power = nv(g.peak_power_w);
+    const cap = nv(g.power_limit_w), capMin = nv(g.power_limit_min_w);
+    const capTxt = cap == null ? "" : (capMin != null && capMin !== cap ? `${capMin}~${cap} W` : `${cap} W`);
+    const clockTxt = (nv(g.min_clock_mhz) || nv(g.max_clock_mhz))
+      ? ` · SM ${fp(g.min_clock_mhz, 0)}~${fp(g.max_clock_mhz, 0)} MHz` : "";
+    const thrTxt = ` · 热降频 ${fp(g.thermal_throttle_samples, 0)} / 功耗墙 ${fp(g.power_throttle_samples, 0)} 次采样`;
+    const low = [
+      ["FP16", nv(g.tflops_fp16), "TFLOPS"], ["BF16", nv(g.tflops_bf16), "TFLOPS"],
+      ["TF32", nv(g.tflops_tf32), "TFLOPS"], ["FP8", nv(g.tflops_fp8), "TFLOPS"],
+      ["INT8", nv(g.tops_int8), "TOPS"], ["INT4", nv(g.tops_int4), "TOPS"],
+    ].filter(x => x[1] != null && x[1] > 0)
+     .map(x => `${x[0]} ${x[1].toFixed(2)} ${x[2]}`).join(" · ");
+    const fp64skip = (d.mode === "stress") && nv(g.tflops_fp64) != null && nv(g.tflops_fp64) < 0
+      ? `<div class="gp-res-line dim">FP64 未参与本次压测（游戏卡 1/64 速率默认跳过，或本次未勾选）</div>` : "";
+    const err = g.error_message ? `<div class="gp-res-line bad">${esc(g.error_message)}</div>` : "";
+    return `<div class="gp-res-card">
+      <div class="gp-res-title">
+        <div><b>[${esc(g.index)}] ${esc(n)}</b><span class="dim"> · sm_${esc(g.compute_capability || "?")} · ${esc(g.sm_count == null ? "?" : g.sm_count)} SM · ${fp(g.mem_total_mb, 0)} MB${esc(clockTxt)}</span></div>
+        ${tag(pass ? "PASS" : "FAIL", pass ? "ok" : "bad")}
+      </div>
+      <div class="grid g4 gp-res-stats">${statsFor(g).map(s => stat(s[0], esc(s[1]), s[2] || "")).join("")}</div>
+      <div class="gp-res-line">峰值温度 ${temp == null ? "—" : temp.toFixed(0) + "°C"} · 最高功耗 ${power == null ? "—" : power.toFixed(0) + " W"}${capTxt ? "（本次上限 " + capTxt + "）" : ""}${thrTxt} · 错误 ${fp(g.errors, 0)}</div>
+      ${low ? `<div class="gp-res-line dim">低精度：${esc(low)}</div>` : ""}
+      ${fp64skip}${err}
+    </div>`;
+  }).join("");
+  return `<div class="gp-res-head">
+      <div><b>${ok ? "全部 GPU 校验通过" : "存在 FAIL 或异常"}</b>
+        <span class="dim"> · ${esc(d.mode_name || d.mode || "")} · ${d.elapsed != null ? esc(d.elapsed) + " 秒" : ""}</span></div>
+      ${tag(ok ? "PASS" : "FAIL", ok ? "ok" : "bad")}
+    </div>${cards}`;
+}
+
+function bindGpPanel(info) {
+  const inf = info || {};
+  const runBtn = $("#gpRun");
+  if (!runBtn) return;
+  const stopBtn = $("#gpStop");
+  const stateEl = $("#gpState");
+  const secInp = $("#gpSecInp");
+  const memInp = $("#gpMemInp");
+  const gpuSel = $("#gpGpuSel");
+  const descEl = $("#gpModeDesc");
+  const chips = $$("#gpLoadChips .gp-chip");
+  const loadsWrap = $("#gpLoadsWrap");
+  const loadHint = $("#gpLoadHint");
+  const resBox = $("#gpResult");
+  const con = $("#gpCon");
+  const logPre = $("#gpLog");
+  const conState = $("#gpConState");
+  const modes = inf.modes || [];
+  const limits = inf.limits || {};
+  let mode = (inf.defaults && inf.defaults.mode) || "stress";
+  let dur = Number((inf.defaults && inf.defaults.seconds) || 30) || 30;
+  let running = false;
+  let jobId = "";
+
+  const modeInfo = () => modes.find(x => x.id === mode) || {};
+  const selectedLoads = () => chips.filter(b => b.classList.contains("on")).map(b => b.dataset.load);
+  function updateLoadHint() {
+    if (!loadHint) return;
+    const sel = selectedLoads();
+    if (sel.length === chips.length && chips.length) loadHint.textContent = "全选：FP64 按显卡自动决定";
+    else if (!sel.length) loadHint.textContent = "至少选择一项负载";
+    else loadHint.textContent = `已选 ${sel.length}/${chips.length} 项` + (sel.indexOf("fp64") >= 0 ? " · FP64 强制开启" : " · FP64 关闭");
+  }
+  function syncModeUi() {
+    $$("#gpModeSeg button").forEach(b => b.classList.toggle("on", b.dataset.m === mode));
+    if (descEl) descEl.textContent = modeInfo().desc || "";
+    const loadsOn = mode === "stress" || mode === "bench";
+    if (loadsWrap) loadsWrap.classList.toggle("off", !loadsOn);
+    chips.forEach(b => { b.disabled = running || !loadsOn; });
+    updateLoadHint();
+  }
+  function setBusy(b) {
+    running = b;
+    [secInp, memInp, gpuSel].forEach(el => { if (el) el.disabled = b; });
+    $$("#gpModeSeg button").forEach(x => { x.disabled = b; });
+    $$("#gpDurSeg button").forEach(x => { x.disabled = b; });
+    chips.forEach(x => { x.disabled = b || !(mode === "stress" || mode === "bench"); });
+    runBtn.disabled = b || !(inf.available && inf.ready);
+    runBtn.textContent = b ? "烤机中…" : "开始 GPU 烤机";
+    if (stopBtn) { stopBtn.style.display = b ? "" : "none"; stopBtn.disabled = false; }
+  }
+  function showLog(text, state) {
+    if (!con) return;
+    con.hidden = false;
+    if (conState) conState.textContent = state || "";
+    if (logPre) {
+      const stick = logPre.scrollHeight - logPre.scrollTop - logPre.clientHeight < 48;
+      logPre.textContent = text || "";
+      if (stick) logPre.scrollTop = logPre.scrollHeight;
+    }
+  }
+
+  $$("#gpModeSeg button").forEach(b => {
+    b.onclick = () => { if (running) return; mode = b.dataset.m; syncModeUi(); };
+  });
+  $$("#gpDurSeg button").forEach(b => {
+    b.onclick = () => {
+      if (running) return;
+      dur = Number(b.dataset.s);
+      if (secInp) secInp.value = String(dur);
+      $$("#gpDurSeg button").forEach(x => x.classList.toggle("on", x === b));
+    };
+  });
+  if (secInp) secInp.onchange = () => {
+    const lo = limits.seconds_min || 1, hi = limits.seconds_max || 86400;
+    let v = Math.round(Number(secInp.value));
+    if (!isFinite(v) || v < lo) v = lo;
+    if (v > hi) v = hi;
+    secInp.value = String(v);
+    dur = v;
+    $$("#gpDurSeg button").forEach(x => x.classList.toggle("on", Number(x.dataset.s) === v));
+  };
+  if (memInp) memInp.onchange = () => {
+    let v = Math.round(Number(memInp.value));
+    if (!isFinite(v)) v = 80;
+    v = Math.max(limits.mem_min || 5, Math.min(limits.mem_max || 98, v));
+    memInp.value = String(v);
+  };
+  chips.forEach(b => {
+    b.onclick = () => {
+      if (running || b.disabled) return;
+      if (b.classList.contains("on") && selectedLoads().length === 1) {
+        toast("至少保留一项负载", "warn");
+        return;
+      }
+      b.classList.toggle("on");
+      updateLoadHint();
+    };
+  });
+  const hide = $("#gpConHide");
+  if (hide) hide.onclick = () => { if (con) con.hidden = true; };
+  syncModeUi();
+
+  runBtn.onclick = async () => {
+    if (running) return;
+    if (!inf.available) { toast(inf.ready_reason || "内置 gpustress 不可用", "bad"); return; }
+    if (!inf.ready) { toast(inf.driver_reason || "NVIDIA 驱动没就绪", "warn", 3800); return; }
+    const secs = Math.round(Number(secInp.value));
+    if (!isFinite(secs) || secs < (limits.seconds_min || 1) || secs > (limits.seconds_max || 86400)) {
+      toast(`时长请输入 ${limits.seconds_min || 1}~${limits.seconds_max || 86400} 的整数`, "warn");
+      secInp.focus();
+      return;
+    }
+    const mem = Math.round(Number(memInp.value));
+    if (!isFinite(mem) || mem < (limits.mem_min || 5) || mem > (limits.mem_max || 98)) {
+      toast(`显存占用请输入 ${limits.mem_min || 5}~${limits.mem_max || 98} 的整数`, "warn");
+      memInp.focus();
+      return;
+    }
+    if (secs >= 3600) {
+      const ok = await ask("长时间 GPU 烤机",
+        `将连续压测 ${secs} 秒（${(secs / 3600).toFixed(1)} 小时），请确认散热与供电正常。继续？`,
+        "开始烤机");
+      if (!ok) return;
+    }
+    const loadsOn = mode === "stress" || mode === "bench";
+    const loads = selectedLoads();
+    if (loadsOn && !loads.length) { toast("至少选择一项负载", "warn"); return; }
+    const body = {
+      mode, seconds: secs, mem,
+      gpu: gpuSel && gpuSel.value !== "" ? Number(gpuSel.value) : null,
+      loads: loadsOn ? loads : null,
+    };
+    setBusy(true);
+    stateEl.textContent = "正在启动…";
+    if (resBox) { resBox.hidden = true; resBox.innerHTML = ""; }
+    showLog("", "启动中…");
+    try {
+      const r = await fetch("/api/job/gpustress", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const jd = await r.json();
+      if (!r.ok || !jd.job) throw new Error(jd.error || ("启动失败（HTTP " + r.status + "）"));
+      jobId = jd.job.id;
+      stopBtn.onclick = () => {
+        api("/api/job/cancel", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: jobId }) });
+        stateEl.textContent = "正在停止…";
+        stopBtn.disabled = true;
+        showLog(logPre ? logPre.textContent : "", "正在停止…");
+      };
+      const snap = await pollJob(jobId, s => {
+        if (s.state === "running") {
+          const el = Math.floor(s.elapsed || 0);
+          stateEl.textContent = `运行中 ${el}s / ${secs}s · ${modeInfo().name || mode}`;
+          showLog(s.log || "", `运行中 ${el}s / ${secs}s`);
+        }
+      }, 500);
+      showLog(snap.log || "", snap.state === "done" ? "完成" : snap.state === "cancelled" ? "已停止" : "失败");
+      if (snap.state === "done") {
+        const res = snap.result || {};
+        const ok = res.ok === true;
+        stateEl.textContent = ok ? "完成：全部 PASS" : "完成：存在 FAIL / 异常";
+        if (resBox) {
+          resBox.hidden = false;
+          resBox.innerHTML = gpResultHtml(res);
+        }
+        toast(ok ? "gpustress 完成：全部 PASS" : "gpustress 完成：有 FAIL 或异常，看结果卡",
+          ok ? "" : "warn", 4200);
+      } else if (snap.state === "cancelled") {
+        stateEl.textContent = "已停止";
+        toast("已停止 GPU 烤机", "warn");
+      } else {
+        const msg = snap.error || "运行失败";
+        stateEl.textContent = "失败：" + msg;
+        if (resBox) {
+          resBox.hidden = false;
+          resBox.innerHTML = `<div class="card"><div class="card-body">${
+            note("gpustress 运行失败：" + esc(msg), "bad")}</div></div>`;
+        }
+        toast("gpustress 失败：" + msg, "bad", 5200);
+      }
+    } catch (e) {
+      stateEl.textContent = "失败：" + e.message;
+      showLog(logPre ? logPre.textContent : "", "失败");
+      if (resBox) {
+        resBox.hidden = false;
+        resBox.innerHTML = `<div class="card"><div class="card-body">${
+          note("gpustress 启动失败：" + esc(e.message), "bad")}</div></div>`;
+      }
+      toast("gpustress 启动失败：" + e.message, "bad", 5200);
+    } finally {
+      jobId = "";
+      setBusy(false);
+    }
+  };
+}
+
+/* ============================================================
    页面：压力测试
    操作区按 处理器 / 内存 / 磁盘 / 显卡 分开，各自一个按钮
    ============================================================ */
 let stressTimer = 0;
 
 async function pageStress(main) {
-  const cpu = await api("/api/cpu");
+  const [cpu, gpi] = await Promise.all([
+    api("/api/cpu"),
+    api("/api/gpustress").catch(() => null),
+  ]);
   const threads = cpu.threads || 1;
   const workers = Math.min(32, threads);
+  const gp = gpPanelHtml(gpi);
+  const gpReady = !!(gpi && gpi.available && gpi.ready);
 
   main.innerHTML = `
     <div class="page-head">
       <div><h1 class="page-title">压力测试</h1>
-        <p class="page-desc">让处理器满载并逐秒记录温度与占用，用来看散热和供电余量；
-          模型持续推理压测在「模型测试」页单独跑</p></div>
+        <p class="page-desc">处理器满载与 GPU 烤机都在这一页：前者逐秒记录温度与占用，后者用内嵌
+          gpustress 做算力 / 显存校验；模型持续推理压测在「模型测试」页单独跑</p></div>
       <div class="actions">${modeSeg()}</div>
     </div>
 
@@ -2175,9 +3200,12 @@ async function pageStress(main) {
         </div>
 
         <div class="op-card">
-          <h4>显卡</h4>
-          <p>gpu-burn 要驱动就绪，按显卡页的「一键就绪」三步走。</p>
-          <div class="foot"><button class="btn" data-gopage="gpu">去显卡页</button></div>
+          <h4>显卡 <span class="tag cyan">gpustress</span></h4>
+          <p>内嵌 Linux 版 gpustress：算力烤机 / 显存坏块 / 带宽 / 跑分，带逐位校验。${gpReady ? "驱动已就绪，下方直接开跑。" : "需要 NVIDIA 驱动就绪。"}</p>
+          <div class="foot">
+            <button class="btn primary" id="btnGpuPanel">配置 GPU 烤机</button>
+            <button class="btn" data-gopage="gpu">去显卡页</button>
+          </div>
         </div>
 
         <div class="op-card">
@@ -2188,8 +3216,16 @@ async function pageStress(main) {
       </div>
     </section>
 
+    <section class="sec" id="gpSec">
+      <div class="sec-h"><span class="sec-n">3</span>
+        <div class="sec-t"><b>GPU 烤机 · gpustress</b><i>内嵌 Linux 版 · 驱动就绪即可跑，无需另装 CUDA Toolkit</i></div>
+        <div class="sec-r" id="gpReadyTag">${gp.tagHtml}</div>
+      </div>
+      <div class="card gp-panel"><div class="card-body">${gp.body}</div></div>
+    </section>
+
     <section class="sec" id="stressChartSec" style="display:none">
-      ${secHead(3, "实时曲线", "只留温度和占用两条",
+      ${secHead(4, "实时曲线", "只留温度和占用两条",
                 `<label class="dim" style="font-size:10.5px;cursor:pointer">
                   <input type="checkbox" id="chartAuto" checked> 跟随</label>`)}
       <div class="card">
@@ -2200,12 +3236,12 @@ async function pageStress(main) {
     </section>
 
     <section class="sec" id="stressResultSec" style="display:none">
-      ${secHead(4, "结果报告", "跑完才出现，和日志分开")}
+      ${secHead(5, "结果报告", "跑完才出现，和日志分开")}
       <div id="stressResult"></div>
     </section>
 
     <section class="sec" id="stressLogSec" style="display:none">
-      ${secHead(5, "运行日志", "自动滚动 · 出错标红", logTools("stressLog"))}
+      ${secHead(6, "运行日志", "自动滚动 · 出错标红", logTools("stressLog"))}
       ${logCard("stressLog", "", "开始后逐条记录采样与状态", { bare: true })}
     </section>
   `;
@@ -2213,6 +3249,12 @@ async function pageStress(main) {
   bindMode(main);
   mountLive("stressLive");
   runningBanner("stressBusy", "stress");
+  bindGpPanel(gpi);
+  const gpJump = $("#btnGpuPanel");
+  if (gpJump) gpJump.onclick = () => {
+    const sec = $("#gpSec");
+    if (sec) sec.scrollIntoView({ behavior: "smooth", block: "start" });
+  };
 
   let dur = 30;
   $$("#durSeg button").forEach(b => {
@@ -2254,6 +3296,7 @@ async function pageStress(main) {
   function startCurve() {
     stopCurve();
     stressTimer = setInterval(async () => {
+      if (document.hidden) return;
       try {
         const d = await api("/api/live");
         curve.push({ temp: d.temp == null ? 0 : d.temp, cpu: d.cpu == null ? 0 : d.cpu });
@@ -2406,15 +3449,15 @@ function toolActsFor(it) {
   let bInstall;
   if (it.installed) {
     bInstall = `<button class="btn xs ghost" disabled title="已安装，无需重复安装">安装</button>`;
-  } else if (it.pkg_here) {
-    bInstall = `<button class="btn xs primary" data-install="${esc(it.name)}"
-      title="装 ${esc(it.pkg_here)}">安装</button>`;
   } else if (it.recipe) {
     const miss = (it.recipe_missing || []).length
       ? "（缺前置：" + it.recipe_missing.join("、") + "）" : "";
     const label = it.not_ready ? "重装" : "安装";
     bInstall = `<button class="btn xs primary" data-install="${esc(it.name)}"
       title="一键安装 / 重装${miss}${it.recipe_note ? "；" + esc(it.recipe_note) : ""}">${label}</button>`;
+  } else if (it.pkg_here) {
+    bInstall = `<button class="btn xs primary" data-install="${esc(it.name)}"
+      title="装 ${esc(it.pkg_here)}">安装</button>`;
   } else {
     bInstall = `<button class="btn xs ghost" disabled
       title="源里没有对应包，请用「官网」或自行下载">安装</button>`;
@@ -2558,7 +3601,7 @@ function relBind(root) {
   const stop = $("#jcStop");
   if (stop) stop.onclick = () => {
     if (!jobId) return;
-    api("/api/job/cancel", { method: "POST", body: JSON.stringify({ id: jobId }) });
+    api("/api/job/cancel", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: jobId }) });
   };
   const hide = $("#jcHide");
   if (hide) hide.onclick = () => {
@@ -3015,7 +4058,7 @@ async function runLlmSpeed(id, btn) {
         <span class="dim" style="font-size:11px">token/s · ${esc(d.model || "")}${
           d.tokens ? " · 生成 " + d.tokens + " token" : ""}${
           d.mode ? " · " + esc(d.mode) : ""}</span></div>`;
-      toast(esc(d.model || id) + "：" + d.tokens_per_s + " token/s");
+      toast((d.model || id) + "：" + d.tokens_per_s + " token/s");
     }
   } catch (e) {
     res.innerHTML = `<div class="dim" style="font-size:11px;color:var(--bad);margin-top:4px">
@@ -3053,7 +4096,217 @@ function modelRtCard(d) {
     { cls: "model-card" });
 }
 
-/* 推荐模型的一行：名字 / 档位 / 体积 / 说明 / 现成下载命令 + 外链与复制 */
+/* ============================================================
+   模型下载：推荐清单 + 搜索 hf-mirror 全部模型 + 一键下载
+   ============================================================ */
+let DL = { job: null, polling: false };
+
+function dlIsBusy() {
+  return !!(DL.job && DL.job.state === "running");
+}
+
+function dlJobHtml() {
+  const j = DL.job;
+  const running = !!(j && j.state === "running");
+  const st = j ? j.state : "";
+  const cls = running ? "run" : st === "done" ? "ok" : st === "cancelled" ? "warn" : "bad";
+  const title = running ? "正在下载模型…" : st === "done" ? "模型下载完成"
+    : st === "cancelled" ? "下载已停止" : "下载失败";
+  const pct = Math.round(((j && j.progress) || 0) * 100);
+  const res = (j && j.result) || {};
+  return `<div class="dl-job-box ${cls}">
+    <div class="dl-job-head">
+      <b>${title}</b>
+      <span class="dim">${esc((j && j.title) || "")}</span>
+      <span class="jc-grow"></span>
+      ${running ? `<span class="mono dim" style="font-size:11px">${pct}%</span>
+        <button class="btn xs ghost" id="dlStopBtn">停止</button>` : ""}
+    </div>
+    ${running ? bar(pct, "") : ""}
+    <div class="dl-job-msg">${esc((j && (j.state === "error" ? (j.error || "下载失败") : j.message)) || "")}</div>
+    ${st === "done" ? `<div class="dl-job-res">已保存到 <code class="mono">${esc(res.path || "")}</code>
+      · ${esc(String(res.count || 0))} 个文件 · 用时 ${esc(String(res.elapsed || 0))} 秒${
+      res.avg_mb_s ? ` · 平均 ${esc(String(res.avg_mb_s))} MB/s` : ""}</div>` : ""}
+    ${!running && j ? `<div style="margin-top:6px"><button class="btn xs ghost" id="dlCloseBtn">关闭</button></div>` : ""}
+  </div>`;
+}
+
+function dlRender() {
+  const box = $("#dlJob");
+  if (box) {
+    if (!DL.job) { box.hidden = true; box.innerHTML = ""; }
+    else {
+      box.hidden = false;
+      box.innerHTML = dlJobHtml();
+      const stop = $("#dlStopBtn", box);
+      if (stop) stop.onclick = dlStop;
+      const close = $("#dlCloseBtn", box);
+      if (close) close.onclick = () => { DL.job = null; dlRender(); };
+    }
+  }
+  const busy = dlIsBusy();
+  $$("[data-dl-repo]").forEach(b => { b.disabled = busy; });
+}
+
+async function dlPoll(id) {
+  if (DL.polling) return;
+  DL.polling = true;
+  try {
+    while (true) {
+      let snap;
+      try {
+        snap = await api("/api/job?id=" + encodeURIComponent(id));
+      } catch (e) {
+        DL.job = Object.assign({}, DL.job || {}, { state: "error", error: e.message });
+        dlRender();
+        toast("模型下载失败：" + e.message, "bad", 5200);
+        break;
+      }
+      DL.job = snap;
+      dlRender();
+      if (snap.state !== "running") {
+        if (snap.state === "done") {
+          const r = snap.result || {};
+          toast("模型下载完成：" + (r.path || ""));
+        } else if (snap.state === "cancelled") {
+          toast("下载已停止（已下部分保留，可重新点下载续传）", "warn", 3600);
+        } else {
+          toast("模型下载失败：" + (snap.error || ""), "bad", 5200);
+        }
+        break;
+      }
+      await new Promise(done => setTimeout(done, 600));
+    }
+  } finally {
+    DL.polling = false;
+  }
+}
+
+function dlStop() {
+  if (!DL.job || !DL.job.id || DL.job.state !== "running") return;
+  const btn = $("#dlStopBtn");
+  if (btn) btn.disabled = true;
+  api("/api/job/cancel", {
+    method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ id: DL.job.id }),
+  }).catch(() => {});
+  toast("正在停止下载…", "warn");
+}
+
+async function dlStart(repo, file, label) {
+  if (dlIsBusy()) { toast("已有下载任务在进行中，先等它结束或点停止", "warn"); return; }
+  const body = { repo: repo };
+  if (file) body.files = Array.isArray(file) ? file : [file];
+  DL.job = { state: "running", title: label || repo, message: "正在连接 hf-mirror…", progress: 0 };
+  dlRender();
+  const jb = $("#dlJob");
+  if (jb && jb.scrollIntoView) jb.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  try {
+    const r = await api("/api/job/download", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    DL.job = r.job;
+    dlRender();
+    await dlPoll(r.job.id);
+  } catch (e) {
+    DL.job = { state: "error", title: label || repo, error: e.message };
+    dlRender();
+    toast("下载启动失败：" + e.message, "bad", 4600);
+  }
+}
+
+function bindDlButtons(root) {
+  $$("[data-dl-repo]", root).forEach(b => {
+    if (b.dataset.dlBound) return;
+    b.dataset.dlBound = "1";
+    b.onclick = () => {
+      const repo = b.dataset.dlRepo || "";
+      if (!repo) return;
+      if (dlIsBusy()) { toast("已有下载任务在进行中，先等它结束或点停止", "warn"); return; }
+      dlStart(repo, b.dataset.dlFile || null, b.dataset.dlName || repo);
+    };
+  });
+  dlRender();
+}
+
+function hfSearchItemsHtml(items) {
+  return (items || []).map(m => {
+    const tags = (m.tags || []).slice(0, 4);
+    return `<div class="hf-row">
+      <div class="hf-main">
+        <div class="dl-t"><b class="mono hf-id">${esc(m.id)}</b>
+          ${m.gguf ? '<span class="tag cyan">GGUF</span>' : ""}
+          ${m.pipeline_tag ? `<span class="tag">${esc(m.pipeline_tag)}</span>` : ""}</div>
+        <div class="hf-meta dim" style="font-size:11px">↓ ${fmtNum(m.downloads || 0)} · ♥ ${fmtNum(m.likes || 0)}${
+          tags.length ? " · " + tags.map(esc).join(" · ") : ""}</div>
+        <div class="hf-files" hidden></div>
+      </div>
+      <div class="dl-acts">
+        <a class="btn xs" href="${esc(m.url)}" target="_blank" rel="noopener">hf-mirror ↗</a>
+        <button class="btn xs primary" data-dl-repo="${esc(m.id)}"
+          data-dl-name="${esc(m.id.split("/").pop() || m.id)}"
+          title="下载整个仓库到 ~/models">下载</button>
+        <button class="btn xs ghost" data-hf-open="${esc(m.id)}">文件</button>
+      </div>
+    </div>`;
+  }).join("");
+}
+
+function hfSearchHtml(data) {
+  const items = (data && data.items) || [];
+  if (!items.length)
+    return `<div class="empty">没搜到匹配的模型，换个关键词试试（如 Qwen、DeepSeek、gguf）</div>`;
+  return hfSearchItemsHtml(items) + (data && data.next
+    ? `<div class="hf-more"><button class="btn xs" id="hfMoreBtn" data-hf-more>加载更多</button></div>`
+    : "");
+}
+
+function hfFilesHtml(d) {
+  const files = (d && d.files) || [];
+  if (!files.length) return `<div class="empty">这个仓库没有可下载的文件</div>`;
+  const shown = files.slice(0, 60);
+  return `<div class="hf-files-inner">
+    <div class="hf-file-top">
+      <button class="btn xs primary" data-dl-repo="${esc(d.repo)}"
+        data-dl-name="${esc(d.repo.split("/").pop() || d.repo)}">下载整个仓库</button>
+      <span class="dim">共 ${files.length} 个文件 · ${fmtBytes(d.total_size || 0)}</span>
+      ${files.length > shown.length ? `<span class="dim">· 仅列最大 ${shown.length} 个</span>` : ""}
+    </div>
+    ${shown.map(f => `<div class="hf-file-row">
+      <span class="mono hf-file-name" title="${esc(f.path)}">${esc(f.path)}</span>
+      <span class="dim hf-file-size">${fmtBytes(f.size || 0)}</span>
+      <button class="btn xs" data-dl-repo="${esc(d.repo)}" data-dl-file="${esc(f.path)}"
+        data-dl-name="${esc(f.path.split("/").pop() || f.path)}">下载</button>
+    </div>`).join("")}
+  </div>`;
+}
+
+function bindHfSearchRows(root) {
+  $$("[data-hf-open]", root).forEach(b => {
+    b.onclick = async () => {
+      const row = b.closest(".hf-row");
+      const box = row && row.querySelector(".hf-files");
+      if (!box) return;
+      if (!box.hidden) {
+        box.hidden = true; b.textContent = "文件"; return;
+      }
+      box.hidden = false; b.textContent = "收起";
+      if (box.dataset.loaded) return;
+      box.innerHTML = loading("读取文件列表…");
+      try {
+        const d = await api("/api/hf/files?repo=" + encodeURIComponent(b.dataset.hfOpen));
+        box.dataset.loaded = "1";
+        box.innerHTML = hfFilesHtml(d);
+        bindDlButtons(box);
+      } catch (e) {
+        box.innerHTML = note("读取文件失败：" + esc(e.message), "bad");
+        box.dataset.loaded = "";
+      }
+    };
+  });
+}
+
 function downloadRows(list) {
   if (!list || !list.length) return `<div class="empty">暂无推荐</div>`;
   return list.map(m => `
@@ -3064,12 +4317,14 @@ function downloadRows(list) {
           ${m.tier ? `<span class="tag">${esc(m.tier)}</span>` : ""}
           <span class="dim" style="font-size:11px">${esc(m.size || "")}</span></div>
         <div class="dim" style="font-size:11.5px">${esc(m.note || "")}</div>
-        <div class="mono dl-cmd" title="点右边「复制命令」直接粘贴到终端">${esc(m.cmd || "")}</div>
+        <div class="dim dl-repo-line mono">${esc(m.repo)}${m.file ? " / " + esc(m.file) : " · 整个仓库"}</div>
       </div>
       <div class="dl-acts">
         <a class="btn xs" href="${esc(m.url)}" target="_blank" rel="noopener"
            title="在 hf-mirror 打开这个仓库">hf-mirror ↗</a>
-        <button class="btn xs ghost" data-copy="${esc(m.cmd || "")}">复制命令</button>
+        <button class="btn xs primary" data-dl-repo="${esc(m.repo)}"${
+          m.file ? ` data-dl-file="${esc(m.file)}"` : ""}
+          data-dl-name="${esc(m.name)}" title="一键下载到 ~/models">下载</button>
       </div>
     </div>`).join("");
 }
@@ -3078,22 +4333,117 @@ function modelDlCard(d) {
   const list = (d && d.downloads) || [];
   const gguf = list.filter(m => m.runtime === "llama.cpp");
   const full = list.filter(m => m.runtime === "vLLM");
-  const hf = (d && d.hf_cli) || 'pip install -U "huggingface_hub[cli]"';
+  const dir = (d && d.model_dir) || "~/models";
   return card("", `
     <div class="dl-prep">
-      <span class="dim">下载工具只需装一次：</span>
-      <code class="mono">${esc(hf)}</code>
-      <button class="btn xs ghost" data-copy="${esc(hf)}">复制</button>
-      <span class="dim dl-tip">旧版 huggingface_hub 命令名是 <code>huggingface-cli</code>；
-        也可点「hf-mirror ↗」进网页手动下</span>
+      <span class="dim">保存到</span><code class="mono">${esc(dir)}</code>
+      <span class="dim dl-tip">内置下载器直连 hf-mirror.com：支持断点续传、实时速度与停止；
+        下完到「本地大模型」点「重新探测」即可认出</span>
     </div>
+    <div class="dl-search">
+      <input class="inp hf-search-inp" id="hfSearchInp" spellcheck="false" autocomplete="off"
+        placeholder="搜索 hf-mirror 全部模型（如 Qwen、DeepSeek、gguf）；留空看热门">
+      <button class="btn primary" id="hfSearchBtn">搜索</button>
+      <span class="dim hf-search-hint" id="hfSearchHint"></span>
+    </div>
+    <div class="hf-res" id="hfSearchRes" hidden></div>
+    <div class="dl-job" id="dlJob" hidden></div>
     <div class="dl-grp-t">给 llama.cpp · GGUF 量化单文件
-      <span class="dim">下到 ~/models 后，上面 llama.cpp 行会自动认出来</span></div>
+      <span class="dim">下到 ~/models/&lt;owner&gt;__&lt;仓库名&gt;/ 后，上面 llama.cpp 行会自动认出来</span></div>
     ${downloadRows(gguf)}
     <div class="dl-grp-t">给 vLLM · safetensors 全精度
-      <span class="dim">下到 ~/models/&lt;名字&gt; 后，把路径填进上面 vLLM 的模型框</span></div>
+      <span class="dim">下载整个仓库到 ~/models/&lt;owner&gt;__&lt;名字&gt;/ 后，把路径填进上面 vLLM 的模型框</span></div>
     ${downloadRows(full)}`,
     { cls: "model-card" });
+}
+
+function bindModelDl(host, d) {
+  bindDlButtons(host);
+  const inp = $("#hfSearchInp", host);
+  const btn = $("#hfSearchBtn", host);
+  const res = $("#hfSearchRes", host);
+  const hint = $("#hfSearchHint", host);
+  // 搜索状态：分页游标 + 已累积结果；seq 用来丢弃快速连搜时过期的响应
+  const ss = { seq: 0, q: "", cursor: "", items: [], loading: false };
+
+  const paint = () => {
+    res.innerHTML = hfSearchHtml({ items: ss.items, next: ss.cursor });
+    bindHfSearchRows(res);
+    bindDlButtons(res);
+    const more = $("#hfMoreBtn", res);
+    if (more) more.onclick = () => {
+      if (ss.loading || !ss.cursor) return;
+      runSearch(true);
+    };
+  };
+
+  const runSearch = async (more) => {
+    if (!res) return;
+    if (more && (ss.loading || !ss.cursor)) return;
+    const q = inp ? inp.value.trim() : "";
+    if (!more) { ss.q = q; ss.cursor = ""; ss.items = []; }
+    const seq = ++ss.seq;
+    ss.loading = true;
+    if (!more) {
+      res.hidden = false;
+      res.innerHTML = loading("正在搜索 hf-mirror…");
+      if (hint) hint.textContent = "搜索中…";
+    } else {
+      const old = $("#hfMoreBtn", res);
+      if (old) { old.disabled = true; old.textContent = "加载中…"; }
+      if (hint) hint.textContent = "已显示 " + ss.items.length + " 个 · 加载更多…";
+    }
+    if (btn) btn.disabled = true;
+    try {
+      let url = "/api/hf/search?q=" + encodeURIComponent(ss.q) + "&limit=30";
+      if (more && ss.cursor) url += "&cursor=" + encodeURIComponent(ss.cursor);
+      const data = await api(url);
+      if (seq !== ss.seq) return;
+      const incoming = data.items || [];
+      if (more) {
+        const seen = new Set(ss.items.map(x => x.id));
+        for (const m of incoming) if (!seen.has(m.id)) ss.items.push(m);
+      } else {
+        ss.items = incoming.slice();
+      }
+      ss.cursor = data.next || "";
+      res.hidden = false;
+      paint();
+      if (hint) {
+        hint.textContent = "已显示 " + ss.items.length + " 个 · 按下载量排序" +
+          (ss.cursor ? " · 可加载更多" : "");
+      }
+    } catch (e) {
+      if (seq !== ss.seq) return;
+      if (more) {
+        const old = $("#hfMoreBtn", res);
+        if (old) { old.disabled = false; old.textContent = "加载更多"; }
+        if (hint) hint.textContent = "已显示 " + ss.items.length + " 个 · 按下载量排序";
+        toast("加载更多失败：" + e.message, "bad", 4200);
+      } else {
+        res.innerHTML = note("搜索失败：" + esc(e.message), "bad");
+        if (hint) hint.textContent = "";
+      }
+    } finally {
+      if (seq === ss.seq) {
+        ss.loading = false;
+        if (btn) btn.disabled = false;
+      }
+    }
+  };
+  if (btn) btn.onclick = () => runSearch(false);
+  if (inp) inp.onkeydown = ev => {
+    if (ev.key === "Enter") { ev.preventDefault(); runSearch(false); }
+  };
+  if (DL.job) dlRender();
+  else {
+    // 页面刷新 / 切页回来时恢复仍在跑的下载任务
+    api("/api/jobs").then(j => {
+      if (DL.job) return;
+      const cur = (j.jobs || []).find(x => x.kind === "download");
+      if (cur) { DL.job = cur; dlRender(); dlPoll(cur.id); }
+    }).catch(() => {});
+  }
 }
 
 /* ---------- 模型压力测试：持续满载推理 + 逐秒采样 ---------- */
@@ -3250,7 +4600,7 @@ async function pageModelTest(main) {
       <div><h1 class="page-title">模型测试</h1>
         <p class="page-desc">这台机器跑 AI 推理有多快、扛不扛得住持续满载。内置算力基准和模型压力测试
           不依赖任何第三方库，用包里自带的解释器就能跑；本机装了 vLLM / llama.cpp 且模型就绪，还能实测 token/s。
-          模型不随 hwbox 分发，按下方 hf-mirror 清单自己下。</p></div>
+          模型不随 hwbox 分发，可在下方搜索 hf-mirror 全部模型并一键下载。</p></div>
       <div class="actions"><button class="btn" id="btnModelRescan">重新探测</button></div>
     </div>
 
@@ -3273,8 +4623,8 @@ async function pageModelTest(main) {
     </section>
 
     <section class="sec">
-      ${secHead(4, "模型下载", "hwbox 不代下载模型 · 链接与命令都走 hf-mirror.com（国内直连）",
-                `<span class="ro-tag">hf-mirror</span>`)}
+      ${secHead(4, "模型下载", "搜索 hf-mirror 全部模型 · 一键下载到 ~/models · 断点续传 / 实时速度",
+                `<span class="ro-tag">hf-mirror 直连</span>`)}
       <div id="modelDlHost">${loading("读取推荐模型清单…")}</div>
     </section>
 
@@ -3351,7 +4701,7 @@ async function pageModelTest(main) {
     const dh = $("#modelDlHost");
     if (dh) {
       dh.innerHTML = modelDlCard(d);
-      bindLlmRows(dh);
+      bindModelDl(dh, d);
     }
   };
 
@@ -3479,7 +4829,7 @@ async function pageSuite(main) {
     $("#jcHide").onclick = () => { liveStop(); toolLog = ""; $("#jobCon").hidden = true; };
     $("#jcStop").onclick = () => {
       if (!jobId) return;
-      api("/api/job/cancel", { method: "POST", body: JSON.stringify({ id: jobId }) });
+      api("/api/job/cancel", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ id: jobId }) });
     };
     $$(".tool-row").forEach(el => {
       el.onclick = ev => {
@@ -3801,13 +5151,16 @@ const PAGES = {
   gpu: pageGpu,
   sensors: pageSensors,
   net: pageNet,
+  pcie: pagePcie,
   bench: pageBench,
   stress: pageStress,
   screen: pageScreen,
   modeltest: pageModelTest,
   suite: pageSuite,
+  acceptance: pageAcceptance,
   tools: pageSuite,     // 老链接 #tools 仍然可用：外部工具已拆到各部件页
   report: pageReport,
+  alerts: pageAlerts,
 };
 
 /* ---------- 页面级定时刷新：每秒拉自己的接口，只重画该重画的那几块 ----------
@@ -3823,7 +5176,7 @@ function stopPolls() {
 function mountPoll(fetchFn, apply, ms) {
   let busy = false;
   const tick = async () => {
-    if (busy) return;
+    if (busy || document.hidden) return;
     busy = true;
     try { apply(await fetchFn()); } catch (e) { /* 这一次没拿到，下一秒再说 */ }
     busy = false;
@@ -3857,48 +5210,47 @@ function stopPageTimers() {
   if (stressTimer) { clearInterval(stressTimer); stressTimer = 0; }
 }
 
-/* ---------- 全机温度告警：任何页面都盯着，≥70 偏高 / ≥85 过高 ----------
-   每 5 秒问一次 /api/alarm（hwmon 全部测温点 + NVIDIA 核心/显存），
-   有条就压在顶栏下面。点「×」只收到「比现在再高 2°C 才提醒」，
-   降回 70 以下后自动复位；换页不打断。 */
-let _alarmTimer = 0, _alarmMute = null;
-
-function alarmPageName(id) {
-  const hit = NAV.find(n => n.id === id);
-  return hit ? hit.name : "概览";
-}
+/* ---------- 全机告警：后台规则（温度 / 内存 / 磁盘 / SMART / PCIe / Replay） ----------
+   每 5 秒拉一次 /api/alerts，未确认的活跃告警按严重程度压在顶栏下面；
+   点「✓」确认这条告警（写入告警状态，后台恢复前不再打扰顶栏），
+   点「查看告警」进入 #alerts 页配置规则、看历史与操作审计。 */
+let _alarmTimer = 0;
 
 async function alarmTick() {
   const box = $("#alarmStrip");
   if (!box) return;
   let d;
-  try { d = await api("/api/alarm"); } catch (e) { return; }
-  const max = d && d.max;
-  const items = (d && d.items) || [];
-  if (!max || d.level === "ok") {
-    _alarmMute = null;
+  try { d = await api("/api/alerts?light=1"); } catch (e) { return; }
+  const active = (d.active || []).filter(a => !a.acked);
+  if (!active.length) {
     box.hidden = true; box.innerHTML = "";
     return;
   }
-  if (_alarmMute !== null && max.value <= _alarmMute) {
-    box.hidden = true;
-    return;
-  }
-  const bad = d.level === "bad";
-  const more = items.slice(1, 3).map(x => `${esc(x.label)} ${x.value}°C`).join("，");
+  const bad = active.some(a => a.level === "bad");
+  const top = active.find(a => a.level === "bad") || active[0];
+  const more = active.length > 1 ? `；另有 ${active.length - 1} 项` : "";
+  const canAck = d.can_edit !== false;
   box.className = "alarm-strip " + (bad ? "bad" : "warn");
   box.hidden = false;
   box.innerHTML = `
     <span class="as-ic">!</span>
-    <span class="as-txt"><b>${bad ? "高温告警" : "温度偏高"}</b>
-      ${esc(max.label)} <b class="as-v">${Number(max.value).toFixed(1)}°C</b>
-      <span class="as-th">${bad ? "已超过 " + d.bad + "°C 安全线"
-        : "高于 " + d.warn + "°C 警戒线"}${more ? "；还有 " + more : ""}</span></span>
-    <a class="as-go" href="#${esc(max.page || "overview")}">看${
-      esc(alarmPageName(max.page))}</a>
-    <button class="as-x" id="alarmMute" title="本次先收起，温度再升高会重新提示">×</button>`;
-  const mute = $("#alarmMute");
-  if (mute) mute.onclick = () => { _alarmMute = max.value + 2; box.hidden = true; };
+    <span class="as-txt"><b>${bad ? "严重告警" : "异常告警"}</b>
+      ${esc(top.title || "")}
+      <span class="as-th">${esc(top.detail || "")}${more}</span></span>
+    <a class="as-go" href="#alerts">查看告警</a>
+    ${canAck ? `<button class="as-x" id="alarmAck" title="确认这条告警">✓</button>` : ""}`;
+  const ack = $("#alarmAck");
+  if (ack) ack.onclick = async () => {
+    try {
+      const r = await fetch("/api/alerts/ack", { method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: top.id, acked: true }) });
+      const j = await r.json();
+      if (j.error) throw new Error(j.error);
+    } catch (e) { toast("确认失败：" + e.message, "warn", 3200); }
+    alarmTick();
+    if (S.page === "alerts") render(true);
+  };
 }
 
 function startAlarmWatch() {
@@ -3936,9 +5288,9 @@ function boot() {
   startAlarmWatch();
   render();
 
-  // 页面可见时的心跳，用于服务端判断窗口是否已关闭
+  // 心跳用于服务端判断窗口是否已关闭：隐藏标签页也要发，否则最小化两分钟会被当成已关闭
   setInterval(() => {
-    if (!document.hidden) fetch("/api/ping").catch(() => {});
+    fetch("/api/ping").catch(() => {});
   }, 15000);
 }
 

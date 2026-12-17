@@ -12,12 +12,14 @@ import shutil
 import subprocess
 import tempfile
 
+from . import VERSION
 from . import collect as COL
+from . import dcgm as DCGM
 from . import disk as DK
 from . import health as HEALTH
+from . import pcie as PCIE
+from . import state as ST
 from . import util as U
-
-VERSION = "0.1.4"
 
 LEVEL_TEXT = {"ok": "正常", "warn": "注意", "bad": "异常", "unknown": "未知"}
 LEVEL_HEX = {"ok": "#12a150", "warn": "#c47f0a", "bad": "#d2354a", "unknown": "#6b7280"}
@@ -109,6 +111,20 @@ def _section(title, body, count=""):
     return "<h2>%s%s</h2>%s" % (_e(title), c, body)
 
 
+def _status_pill(status):
+    lv = {"pass": "ok", "warn": "warn", "fail": "bad",
+          "skip": "unknown", "ok": "ok", "bad": "bad"}.get(status, "unknown")
+    txt = {"pass": "通过", "warn": "注意", "fail": "失败",
+           "skip": "跳过", "ok": "正常", "bad": "异常"}.get(status, str(status))
+    return '<span class="pill" style="background:%s">%s</span>' % (
+        LEVEL_HEX.get(lv, LEVEL_HEX["unknown"]), _e(txt))
+
+
+def _metrics_txt(metrics):
+    return " · ".join("%s %s" % (m.get("label", ""), m.get("value", ""))
+                      for m in (metrics or []) if m.get("label") or m.get("value"))
+
+
 def build_html(hide_serial=False):
     """生成完整 HTML（单文件，自带样式，无外链）。"""
     now = datetime.datetime.now()
@@ -124,8 +140,8 @@ def build_html(hide_serial=False):
     ctemp = COL.cpu_temp()
 
     # ---- 结论 ----
-    findings = []
-    level = "ok"
+    # 判定统一走 health.evaluate（与终端界面 / 概览页同源），
+    # 这里只负责收集磁盘渲染数据，不再另写一套阈值和重复的结论条目。
     disks_info = []
     for d in disks:
         s = DK.smart(d["node"])
@@ -133,30 +149,17 @@ def build_html(hide_serial=False):
         mount = DK.primary_mount(d["node"])
         u = DK.usage(mount)
         disks_info.append((d, s, lvl, msg, mount, u))
-        if lvl == "bad":
-            level = "bad"
-            findings.append((lvl, "%s %s：%s" % (d["node"], d.get("model", ""), msg)))
-        elif lvl == "warn" and level != "bad":
-            level = "warn"
-            findings.append((lvl, "%s %s：%s" % (d["node"], d.get("model", ""), msg)))
-        if u and u["pct"] >= 92:
-            level = "bad" if level != "bad" else level
-            findings.append(("bad", "%s 已用 %.0f%%（%s），建议清理或扩容"
-                             % (mount, u["pct"], U.fmt_bytes(u["total"]))))
-    for it in HEALTH.evaluate(disks, m, ctemp):
+
+    findings = []
+    level = "ok"
+    for it in HEALTH.evaluate(disks=disks, mem=m, cpu_temp=ctemp):
         lv = it.get("level", "ok")
         if lv in ("bad", "warn"):
+            findings.append((lv, it.get("text", "")))
             if lv == "bad":
                 level = "bad"
             elif level != "bad":
                 level = "warn"
-            findings.append((lv, it.get("text", "")))
-    fu = COL.failed_units()
-    if fu:
-        if level != "bad":
-            level = "warn"
-        findings.append(("warn", "%d 个 systemd 单元启动失败：%s"
-                         % (len(fu), "、".join(fu[:4]))))
 
     verdict_map = {
         "ok": ("可以放心用", "各项检查未见异常"),
@@ -305,8 +308,8 @@ def build_html(hide_serial=False):
             stats.append(_kv("寿命消耗", "%s %%" % s["wear"]))
         if s.get("reallocated") is not None:
             stats.append(_kv("重映射扇区", s["reallocated"]))
-        if s.get("start_stop") is not None:
-            stats.append(_kv("启停次数", s["start_stop"]))
+        if s.get("power_cycles") is not None:
+            stats.append(_kv("启停次数", s["power_cycles"]))
         if not s.get("error") and d.get("serial") and not hide_serial:
             stats.append(_kv("序列号", d["serial"]))
         if stats:
@@ -379,6 +382,126 @@ def build_html(hide_serial=False):
                 '<th>IPv4</th><th>MAC</th></tr></thead><tbody>%s</tbody></table>'
                 % "".join(nrow)) if nrow else '<div class="muted">没有网络接口</div>'
 
+    # ---- PCIe 链路 / DCGM ----
+    try:
+        dc = DCGM.sample()
+    except Exception:
+        dc = {"installed": False, "ready": False, "error": ""}
+    try:
+        topo = PCIE.topology()
+    except Exception:
+        topo = {"devices": [], "summary": {}}
+    sm = topo.get("summary") or {}
+    pcie_parts = []
+    if not sm.get("total"):
+        pcie_parts.append('<div class="muted">未读到 PCIe sysfs 信息</div>')
+    else:
+        pcie_parts.append(
+            '<div class="muted" style="margin-bottom:6px">%d 个 PCI 设备，%d 个带链路信息，'
+            '<b style="color:%s">%d 个链路降级</b></div>' % (
+                sm.get("total", 0), sm.get("with_link", 0),
+                LEVEL_HEX["bad"] if sm.get("degraded") else LEVEL_HEX["ok"],
+                sm.get("degraded", 0)))
+        prows = []
+        for d in topo.get("devices") or []:
+            if d.get("category") not in ("gpu", "net", "nvme") or not d.get("has_link"):
+                continue
+            cur = "%s / x%s" % (d.get("link_speed") or "—",
+                                d.get("link_width") if d.get("link_width") is not None else "—")
+            mx = "%s / x%s" % (d.get("max_speed") or "—",
+                               d.get("max_width") if d.get("max_width") is not None else "—")
+            st_cell = ('<span style="color:%s">降级：%s</span>' % (
+                LEVEL_HEX["warn"], _e(d.get("degraded_reason")))) if d.get("degraded")                 else '<span class="muted">正常</span>'
+            prows.append('<tr><td class="mono">%s</td><td>%s</td><td>%s</td>'
+                         '<td class="mono">%s</td><td class="mono">%s</td>'
+                         '<td>%s</td><td class="num">%s</td></tr>' % (
+                             _e(d.get("bdf")), _e(d.get("category_name")),
+                             _e(d.get("name")), _e(cur), _e(mx), st_cell,
+                             _e(d.get("replay_timeout") if d.get("replay_timeout") is not None else "—")))
+            if len(prows) >= 20:
+                break
+        if prows:
+            pcie_parts.append('<table><thead><tr><th>BDF</th><th>类型</th><th>设备</th>'
+                              '<th>当前链路</th><th>上限</th><th>状态</th>'
+                              '<th class="num">AER Replay</th></tr></thead><tbody>%s</tbody></table>'
+                              % "".join(prows))
+    dcgm_parts = []
+    if not dc.get("installed"):
+        dcgm_parts.append('<div class="muted">%s</div>' % _e(
+            dc.get("error") or "未安装 DCGM（dcgmi），未采集 DCGM 指标 / PCIe Replay 计数"))
+    elif not dc.get("ready"):
+        dcgm_parts.append('<div class="muted">DCGM 未就绪：%s</div>' % _e(dc.get("error")))
+    else:
+        if "NVML" in (dc.get("source") or ""):
+            extra = ("（DCGM 未就绪：%s）" % dc.get("dcgm_error")) if dc.get("dcgm_error") else ""
+            dcgm_parts.append('<div class="muted" style="margin-bottom:6px">数据源：%s%s</div>'
+                              % (_e(dc.get("source")), _e(extra)))
+        drows = []
+        for g in dc.get("gpus") or []:
+            def sv(k, suf=""):
+                v = g.get(k)
+                if v is None:
+                    return "—"
+                if isinstance(v, float):
+                    v = ("%.0f" % v) if k in ("temp", "power") else ("%.1f" % v)
+                return "%s%s" % (v, suf)
+            link = "Gen%s x%s" % (
+                g.get("link_gen") if g.get("link_gen") is not None else "?",
+                g.get("link_width") if g.get("link_width") is not None else "?")
+            drows.append('<tr><td>#%s</td><td class="num">%s</td><td class="num">%s</td>'
+                         '<td class="num">%s</td><td class="mono">%s</td>'
+                         '<td class="num">%s</td><td class="num">%s</td></tr>' % (
+                             _e(g.get("gpu")), _e(sv("temp", "°C")),
+                             _e(sv("power", " W")), _e(sv("gpu_util", "%")),
+                             _e(link), _e(sv("replay")), _e(sv("nvlink_replay"))))
+        dcgm_parts.append('<table><thead><tr><th>GPU</th><th class="num">温度</th>'
+                          '<th class="num">功耗</th><th class="num">利用率</th>'
+                          '<th>PCIe 链路</th><th class="num">Replay 计数</th>'
+                          '<th class="num">NVLink Replay</th></tr></thead><tbody>%s</tbody></table>'
+                          % "".join(drows))
+    pcie_html = ('<div style="margin-bottom:12px"><b>PCIe 链路 / 拓扑</b>%s</div>'
+                 '<div><b>GPU / DCGM</b>%s</div>' % (
+                     "".join(pcie_parts), "".join(dcgm_parts)))
+
+    # ---- 验收与测试结果 ----
+    test_parts = []
+    try:
+        acc = ST.latest_acceptance()
+    except Exception:
+        acc = None
+    if acc:
+        test_parts.append(
+            '<div style="margin-bottom:8px">一键验收 <b>%s</b> · %s · 用时 %s 秒 '
+            '<span class="muted">（%s）</span></div>' % (
+                _e(acc.get("summary")), _e(acc.get("time")),
+                _e(acc.get("elapsed", "—")), _e(acc.get("host", ""))))
+        arows = []
+        for it in acc.get("items") or []:
+            arows.append('<tr><td>%s</td><td>%s</td><td>%s</td><td class="mono">%s</td></tr>' % (
+                _status_pill(it.get("status")), _e(it.get("name")),
+                _e(it.get("summary")), _e(_metrics_txt(it.get("metrics")))))
+        test_parts.append('<table><thead><tr><th>结论</th><th>项目</th><th>摘要</th>'
+                          '<th>关键指标</th></tr></thead><tbody>%s</tbody></table>'
+                          % "".join(arows))
+    else:
+        test_parts.append('<div class="muted">尚未运行一键验收</div>')
+    try:
+        recent = [r for r in ST.latest_results()
+                  if r.get("kind") != "acceptance"][:8]
+    except Exception:
+        recent = []
+    if recent:
+        rrows = []
+        for r in recent:
+            rrows.append('<tr><td class="mono">%s</td><td>%s</td><td>%s</td><td>%s</td></tr>' % (
+                _e(r.get("time")), _e(r.get("title")),
+                _status_pill(r.get("level")), _e(r.get("summary"))))
+        test_parts.append('<div style="margin-top:12px"><b>最近单项测试</b></div>'
+                          '<table><thead><tr><th>时间</th><th>项目</th><th>结论</th>'
+                          '<th>摘要</th></tr></thead><tbody>%s</tbody></table>'
+                          % "".join(rrows))
+    test_html = "".join(test_parts)
+
     stamp = now.strftime("%Y-%m-%d %H:%M")
     rows_out = [
         ('<div class="masthead"><div><h1>硬件检测报告</h1>'
@@ -397,8 +520,11 @@ def build_html(hide_serial=False):
         _section("内存", mem_html),
         _section("存储", "".join(disk_html), "%d 块设备" % len(disks)),
         _section("显卡", gpu_html),
+        _section("PCIe / DCGM", pcie_html),
         _section("传感器", sens_html),
         _section("网络", net_html, "%d 个接口" % len(ifaces)),
+        _section("验收与测试结果", test_html,
+                 ("一键验收：" + _e(acc.get("summary", ""))) if acc else ""),
         ('<div class="foot"><span>本报告由 hwbox %s 采集生成，数值为采集时刻的快照。</span>'
          '<span>%s</span></div>' % (_e(VERSION), _e(stamp))),
     ]

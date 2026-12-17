@@ -1295,3 +1295,174 @@ pre.report {
 @media (prefers-reduced-motion: reduce) {
   .alarm-strip.bad { animation: none; }
 }
+
+/* ============================================================
+   压力测试页：内嵌 Linux 版 gpustress 面板
+   ============================================================ */
+.gp-panel .card-body { padding: 14px 16px; }
+.gp-row {
+  display: flex; align-items: center; gap: 10px 18px; flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.gp-desc {
+  margin: 0 0 12px; min-height: 19px;
+  font-size: 11.5px; line-height: 1.65; color: var(--fg-mute);
+}
+.gp-sel {
+  width: auto; min-width: 180px; max-width: 320px;
+  font-family: var(--sans); font-size: 11.5px;
+}
+.gp-loads {
+  padding: 9px 11px; margin-bottom: 12px;
+  background: var(--sunken); border: 1px solid var(--line-soft);
+  border-radius: var(--r);
+}
+.gp-loads.off { opacity: .45; }
+.gp-chips { display: flex; flex-wrap: wrap; gap: 5px; }
+.gp-chip {
+  padding: 3px 9px; border-radius: 5px; cursor: pointer;
+  border: 1px solid var(--line); background: transparent;
+  color: var(--fg-mute); font: 600 10.5px var(--mono);
+}
+.gp-chip:hover { border-color: var(--btn-hover-line); color: var(--fg); }
+.gp-chip.on {
+  background: rgba(41, 211, 232, .13);
+  border-color: rgba(41, 211, 232, .48);
+  color: var(--cyan);
+}
+.gp-chip:disabled { opacity: .5; cursor: not-allowed; }
+.gp-load-hint { font-size: 10.5px; }
+.gp-foot {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+}
+.gp-console { margin: 12px 0 0; }
+.gp-console pre { max-height: 300px; }
+.gp-result {
+  margin-top: 12px; display: flex; flex-direction: column; gap: 10px;
+}
+.gp-res-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  font-size: 12.5px;
+}
+.gp-res-head .dim { font-size: 11px; }
+.gp-res-card {
+  padding: 11px 13px; background: var(--panel-2);
+  border: 1px solid var(--line-soft); border-radius: var(--r);
+}
+.gp-res-title {
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 10px;
+  margin-bottom: 10px; font-size: 12px; line-height: 1.5;
+}
+.gp-res-title b { font-weight: 650; color: var(--fg); }
+.gp-res-title .dim { font-size: 10.5px; }
+.gp-res-stats { gap: 8px; }
+.gp-res-card .stat { background: var(--sunken); padding: 9px 11px; }
+.gp-res-card .stat .value { font-size: 16px; }
+.gp-res-line {
+  margin-top: 9px; font-size: 11px; line-height: 1.65; color: var(--fg-dim);
+}
+.gp-res-line.dim { color: var(--fg-mute); }
+.gp-res-line.bad { color: var(--bad); }
+@media (max-width: 1180px) {
+  .gp-res-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+/* ============================================================
+   模型测试页：hf-mirror 搜索 + 一键下载进度
+   ============================================================ */
+.dl-repo-line {
+  margin-top: 5px; font-size: 10.5px; line-height: 1.5; color: var(--fg-mute);
+  word-break: break-all;
+}
+.dl-search {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin-bottom: 11px;
+}
+.hf-search-inp {
+  flex: 1 1 300px; min-width: 0; font-family: var(--sans); font-size: 12px;
+  padding: 7px 10px;
+}
+.hf-search-hint { font-size: 10.5px; }
+.hf-res[hidden], .dl-job[hidden], .hf-files[hidden] { display: none; }
+.hf-res {
+  display: flex; flex-direction: column; gap: 6px;
+  padding: 9px; margin-bottom: 12px;
+  background: var(--sunken); border: 1px solid var(--line-soft);
+  border-radius: var(--r);
+}
+.hf-row {
+  display: flex; align-items: flex-start; gap: 10px;
+  padding: 8px 10px; border: 1px solid var(--line-soft);
+  border-radius: 8px; background: var(--panel-2);
+}
+.hf-main { min-width: 0; flex: 1; }
+.hf-id { word-break: break-all; }
+.hf-meta { margin-top: 3px; line-height: 1.5; word-break: break-word; }
+.hf-files { margin-top: 8px; }
+.hf-files-inner {
+  padding: 8px 9px; border-radius: 7px;
+  background: var(--sunken); border: 1px dashed var(--line);
+}
+.hf-file-top {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding-bottom: 6px; margin-bottom: 4px;
+  border-bottom: 1px solid var(--line-soft); font-size: 10.5px;
+}
+.hf-file-row {
+  display: flex; align-items: center; gap: 8px;
+  padding: 4px 0; border-bottom: 1px solid var(--line-soft);
+}
+.hf-file-row:last-child { border-bottom: none; padding-bottom: 0; }
+.hf-file-name {
+  flex: 1; min-width: 0; font-size: 10.5px; color: var(--fg-dim);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.hf-file-size { flex: 0 0 auto; font-size: 10.5px; min-width: 62px; text-align: right; }
+.hf-more { display: flex; justify-content: center; padding-top: 2px; }
+.dl-job { margin-bottom: 12px; }
+.dl-job-box {
+  padding: 10px 12px; border-radius: 8px;
+  background: var(--sunken); border: 1px solid var(--line-soft);
+}
+.dl-job-box.run { border-color: rgba(41, 211, 232, .35); }
+.dl-job-box.ok { border-color: rgba(53, 211, 154, .35); }
+.dl-job-box.warn { border-color: rgba(242, 178, 62, .35); }
+.dl-job-box.bad { border-color: rgba(251, 113, 133, .38); }
+.dl-job-head {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin-bottom: 7px; font-size: 12px;
+}
+.dl-job-head b { color: var(--fg); font-weight: 650; }
+.dl-job-box.ok .dl-job-head b { color: var(--ok); }
+.dl-job-box.warn .dl-job-head b { color: var(--warn); }
+.dl-job-box.bad .dl-job-head b { color: var(--bad); }
+.dl-job-head .jc-grow { flex: 1; }
+.dl-job-msg {
+  margin-top: 7px; font-size: 11px; line-height: 1.55;
+  color: var(--fg-dim); word-break: break-all;
+}
+.dl-job-res {
+  margin-top: 5px; font-size: 11px; line-height: 1.55; color: var(--fg-mute);
+  word-break: break-all;
+}
+.dl-job-res code { color: var(--cyan); }
+.dl-job-box.bad .dl-job-res { color: var(--bad); }
+
+/* ---------- 验收 / 告警表单 ---------- */
+.form-grid {
+  display: grid; grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px 14px;
+}
+@media (max-width: 1100px) { .form-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+.fld {
+  display: flex; flex-direction: column; gap: 4px;
+  font-size: 11px; color: var(--fg-mute); min-width: 0;
+}
+.fld .inp {
+  width: 100%; box-sizing: border-box; font-size: 11.5px; padding: 5px 8px;
+}
+select.inp { font-family: var(--sans); }
+.chk {
+  display: flex; align-items: center; gap: 6px;
+  font-size: 11.5px; color: var(--fg-dim); padding-top: 14px; cursor: pointer;
+}

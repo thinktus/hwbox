@@ -4,36 +4,47 @@
 （collect / disk / bench / health），所以终端版和图形版看到的数值必然一致，
 不存在两套逻辑各自漂移的问题。
 
-默认不设口令：端口固定在 27182（e 的前几位，好记且几乎没人用），
-在本机上打开 http://127.0.0.1:27182/，局域网里用 http://本机IP:27182/。
-要防同事顺手点进来，加 --token 你的口令 即可回到凭口令访问。
+端口固定在 27182（e 的前几位，好记且几乎没人用）。只监听本机
+（默认 --gui）时直接打开即可；监听局域网（--serve / --host 0.0.0.0）时
+httpbox 会自动生成一次性访问口令并要求带口令访问，避免同一网段的人
+随手打开就能点压测、装包或关掉服务。想固定口令可加 --token 你的口令。
 """
 
+import ipaddress
 import json
 import mimetypes
 import os
+import re
+import secrets
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
 import time
 import traceback
-import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
+from . import VERSION
+from . import accept as ACCEPT
+from . import alerts as AL
 from . import bench as B
 from . import collect as COL
+from . import dcgm as DCGM
 from . import disk as DK
+from . import gpustress as GP
 from . import health as HEALTH
 from . import modelbench as MB
+from . import netbench as NB
+from . import pcie as PCIE
 from . import priv as PRIV
 from . import report as R
 from . import report_html as RH
+from . import state as ST
 from . import tools as TL
 from . import util as U
 
-VERSION = "0.1.4"
 WEB_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "web")
 
 # 固定端口：27182 = e 的前几位（2.718281828…），好记，且不在任何常见
@@ -116,14 +127,32 @@ class Job(object):
 
 
 class JobPool(object):
+    DONE_TTL = 3600.0          # 已完成任务保留 1 小时，供页面轮询收尾
+    MAX_JOBS = 200             # 再多就淘汰最老的已完成任务，防止内存只涨不降
+
     def __init__(self):
         self._jobs = {}
         self._lock = threading.Lock()
         self._current = {}
 
+    def _prune_locked(self, now=None):
+        now = time.time() if now is None else now
+        dead = [jid for jid, j in self._jobs.items()
+                if j.state != "running" and j.finished
+                and now - j.finished > self.DONE_TTL]
+        for jid in dead:
+            self._jobs.pop(jid, None)
+        if len(self._jobs) > self.MAX_JOBS:
+            done = sorted((j.finished or j.started, jid)
+                          for jid, j in self._jobs.items()
+                          if j.state != "running")
+            for _ts, jid in done[:len(self._jobs) - self.MAX_JOBS]:
+                self._jobs.pop(jid, None)
+
     def start(self, kind, title, fn):
         """同一类任务同时只允许跑一个，避免两个测速互相拖累。"""
         with self._lock:
+            self._prune_locked()
             cur = self._current.get(kind)
             if cur and cur.state == "running":
                 return cur
@@ -139,6 +168,11 @@ class JobPool(object):
                 else:
                     job.state = "done"
                     job.result = out
+                    if out is not None and kind in ST.RESULT_KINDS:
+                        try:
+                            ST.record_result(kind, title, out)
+                        except Exception:
+                            traceback.print_exc()
             except Exception as e:
                 if job.cancelled():
                     job.state = "cancelled"
@@ -148,7 +182,7 @@ class JobPool(object):
                     msg = str(e) or e.__class__.__name__
                     job.error = msg if isinstance(e, RuntimeError) \
                         else "%s: %s" % (type(e).__name__, msg)
-                    job.result = {"traceback": traceback.format_exc()[-1200:]}
+                    traceback.print_exc()
             finally:
                 job.finished = time.time()
                 if job.state == "running":
@@ -189,23 +223,25 @@ def _smart(node, fresh=False):
         hit = _smart_cache.get(node)
         if hit and not fresh and now - hit[0] < SMART_TTL:
             return hit[1]
-    data = DK.smart(node)
+    # fresh 必须继续往下传：否则只绕过了服务端这层 60 秒缓存，
+    # DK.smart 自己的 20 秒缓存照样命中，页面点「重新扫描」还是读旧值
+    data = DK.smart(node, force_scan=bool(fresh))
     with _smart_lock:
         _smart_cache[node] = (now, data)
     return data
 
 
-def _disk_item(d):
+def _disk_item(d, smart=None):
     """把一块盘整理成前端直接可用的一条。"""
     node = d["node"]
     mount = DK.primary_mount(node)
     mu = DK.usage(mount)
-    # 盘温走 SMART 短缓存（smart/磁盘页都是一秒一刷，不能每次都调 smartctl）
-    temp = None
-    try:
-        temp = DK.smart(node).get("temp")
-    except Exception:
-        pass
+    if smart is None:
+        try:
+            smart = _smart(node)
+        except Exception:
+            smart = {}
+    temp = smart.get("temp")
     return {
         "node": node,
         "path": d.get("path") or "/dev/" + node,
@@ -254,24 +290,31 @@ def api_meta():
         "serve": {
             "host": _host,
             "port": (_httpd.server_address[1] if _httpd else 0),
-            "remote": _host not in ("127.0.0.1", "localhost", ""),
+            "remote": _host not in ("127.0.0.1", "localhost", "::1", ""),
+            "remote_readonly": _remote_readonly_enabled(),
         },
     }
 
 
 def api_overview():
-    disks = [_disk_item(d) for d in DK.list_disks()]
-    # 顺手补上每块盘的健康结论，健康评估那一栏已经读过 SMART，这里不会额外多一次调用
-    for d in disks:
+    disks = []
+    for d in DK.list_disks():
         try:
-            lvl, msg = DK.smart_verdict(DK.smart(d["node"]))
+            s = _smart(d["node"])
+        except Exception:
+            s = {}
+        item = _disk_item(d, s)
+        try:
+            lvl, msg = DK.smart_verdict(s)
         except Exception:
             lvl, msg = "unknown", "读取失败"
-        d["health"] = {"level": lvl, "text": msg}
+        item["health"] = {"level": lvl, "text": msg}
+        disks.append(item)
     mem = COL.mem_info()
     cpu = COL.cpu_info()
     items = HEALTH.evaluate(disks=disks, mem=mem, cpu_temp=COL.cpu_temp())
     lvl, text = HEALTH.summary(items)
+    addrs = COL.net_addrs()
     return {
         "system": {
             "hostname": COL.hostname(),
@@ -307,7 +350,7 @@ def api_overview():
         "disks": disks,
         "gpu": COL.gpu_list(),
         "gpu_nvidia": COL.gpu_nvidia(),
-        "net": [dict(n, ipv4=(COL.net_addrs().get(n["name"]) or {}).get("ipv4", []))
+        "net": [dict(n, ipv4=(addrs.get(n["name"]) or {}).get("ipv4", []))
                 for n in COL.net_ifaces()],
         "health": {"level": lvl, "text": text, "items": items},
     }
@@ -378,18 +421,20 @@ def _last_bench(kind):
     return j.result if j and j.state == "done" else None
 
 
-def api_disks():
-    ds = [_disk_item(d) for d in DK.list_disks()]
-    for d in ds:
-        s = _smart(d["node"])
+def api_disks(fresh=False):
+    ds = []
+    for d in DK.list_disks():
+        s = _smart(d["node"], fresh)
+        item = _disk_item(d, s)
         lvl, msg = DK.smart_verdict(s)
-        d["health"] = {"level": lvl, "text": msg}
-        d["health_raw"] = s.get("health")
-        d["temp"] = s.get("temp")
-        d["source"] = s.get("source") or ""
-        d["cache_ts"] = s.get("cache_ts") or 0
-        d["need_auth"] = bool(s.get("need_auth"))
-        d["smart_error"] = s.get("error") or ""
+        item["health"] = {"level": lvl, "text": msg}
+        item["health_raw"] = s.get("health")
+        item["temp"] = s.get("temp")
+        item["source"] = s.get("source") or ""
+        item["cache_ts"] = s.get("cache_ts") or 0
+        item["need_auth"] = bool(s.get("need_auth"))
+        item["smart_error"] = s.get("error") or ""
+        ds.append(item)
     need = any(d["need_auth"] for d in ds)
     return {"disks": ds, "smartctl": DK.smartctl_available(), "root": U.is_root(),
             "need_auth": need, "priv": dict(PRIV.status(),
@@ -397,13 +442,21 @@ def api_disks():
                                                         if d["smart_error"]), ""))}
 
 
+_DEV_NODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
 def api_smart(node, fresh=False):
     if not node:
         return {"error": "缺少设备名"}
+    node = str(node).strip()
+    if not _DEV_NODE_RE.match(node) or ".." in node:
+        return {"error": "设备名不合法"}
+    # 只允许查当前枚举到的物理磁盘，不把任意字符串拼成 /dev/<node> 交给 smartctl
+    if node not in {d["node"] for d in DK.list_disks()}:
+        return {"error": "未知磁盘设备：%s" % node}
     s = dict(_smart(node, fresh))
     s["verdict"] = dict(zip(("level", "text"), DK.smart_verdict(s)))
     s["partitions"] = DK.partitions(node)
-    s["bus"] = DK.bus_label(node) if hasattr(DK, "bus_label") else ""
     s["usage"] = DK.usage(DK.primary_mount(node))
     return s
 
@@ -411,7 +464,7 @@ def api_smart(node, fresh=False):
 # ============================================================
 #  实时指标：压测时页面上的「跑着的数字」
 # ============================================================
-_LIVE = {"ts": 0.0, "cpu": {}, "gpu": (0.0, [])}
+_LIVE = {"ts": 0.0, "cpu": {}, "gpu": (0.0, []), "resp": None, "resp_ts": 0.0}
 _live_lock = threading.Lock()
 
 
@@ -506,6 +559,11 @@ def _num(s):
 
 def api_live():
     """轻量实时快照，压测时 1 秒拉一次：CPU 总占用 / 每核 / 频率 / 温度 / 内存 / 显卡。"""
+    now = time.time()
+    with _live_lock:
+        cached = _LIVE.get("resp")
+        if cached is not None and now - _LIVE.get("resp_ts", 0.0) < 0.2:
+            return cached
     cur = _stat_sample()
     with _live_lock:
         prev = dict(_LIVE["cpu"])
@@ -533,7 +591,7 @@ def api_live():
     temps = [x for x in COL.hwmon_list() if x.get("kind") == "temp"]
     hottest = max(temps, key=lambda x: x["value"]) if temps else None
 
-    return {
+    res = {
         "ok": True,
         "ts": round(time.time(), 2),
         "cpu": round(cpu, 1) if cpu is not None else None,
@@ -546,6 +604,10 @@ def api_live():
         "mem": mem_pct,
         "gpu": _gpu_live(),
     }
+    with _live_lock:
+        _LIVE["resp"] = res
+        _LIVE["resp_ts"] = time.time()
+    return res
 
 
 def api_priv():
@@ -612,7 +674,7 @@ def _temp_page(chip):
         return "cpu"
     if any(k in c for k in ("nvme", "drivetemp")):
         return "storage"
-    if any(k in c for k in ("amdgpu", "nouveau", "radeon", "i915", " xe")):
+    if any(k in c for k in ("amdgpu", "nouveau", "radeon", "i915", "xe")):
         return "gpu"
     if any(k in c for k in ("spd", "jc42", "dimm", "memory")):
         return "memory"
@@ -666,6 +728,30 @@ def api_alarm():
 def api_gpu():
     cards = COL.gpu_list()
     nv = COL.gpu_nvidia()
+    try:
+        link_map = {d["bdf"]: d for d in PCIE.topology().get("gpus") or []}
+        links = []
+        for x in nv:
+            b = PCIE.normalize_bdf(x.get("pci"))
+            d = link_map.get(b)
+            links.append({
+                "index": x.get("index"), "pci": x.get("pci"), "bdf": b,
+                "link_speed": d.get("link_speed") if d else "",
+                "link_width": d.get("link_width") if d else None,
+                "max_speed": d.get("max_speed") if d else "",
+                "max_width": d.get("max_width") if d else None,
+                "degraded": bool(d and d.get("degraded")),
+                "degraded_reason": d.get("degraded_reason") if d else "",
+                "speed_reduced": bool(d and d.get("speed_reduced")),
+                "speed_note": d.get("speed_note") if d else "",
+                "replay_timeout": d.get("replay_timeout") if d else None,
+            })
+    except Exception:
+        links = []
+    try:
+        dc = DCGM.sample()
+    except Exception as e:
+        dc = {"installed": False, "ready": False, "error": str(e), "gpus": []}
     return {
         "cards": cards,
         "nvidia": nv,
@@ -674,19 +760,92 @@ def api_gpu():
         "count": len(cards) or len(nv),
         "temps": COL.gpu_temp_each(),
         "vram_temp": COL.gpu_vram_temp(),
+        "dcgm": dc,
+        "pcie_links": links,
     }
+
+
+def api_pcie():
+    topo = PCIE.topology()
+    return {
+        "devices": topo.get("devices") or [],
+        "summary": topo.get("summary") or {},
+        "ifaces": PCIE.iface_pci_map(),
+    }
+
+
+def api_dcgm():
+    return DCGM.sample()
+
+
+def api_alerts(can_edit=False, light=False):
+    cfg = AL.load_config()
+    # 远程只读用户不需要看到完整 webhook 地址（可能带签名 token），只给主机部分
+    if not can_edit and cfg.get("webhook"):
+        try:
+            u = urlparse(cfg["webhook"])
+            cfg["webhook"] = ("%s://%s/…" % (u.scheme, u.netloc)) \
+                if u.scheme and u.netloc else ""
+        except Exception:
+            cfg["webhook"] = ""
+    out = {
+        "config": cfg,
+        "active": AL.cached_current(cfg),
+        "can_edit": bool(can_edit),
+        "background": AL.running(),
+    }
+    if not light:
+        out["history"] = AL.history(100)
+        out["audit"] = ST.read_audit(120)
+    return out
+
+
+def api_acceptance():
+    return {
+        "latest": ST.latest_acceptance(),
+        "results": ST.latest_results(),
+        "report": {
+            "html": "/api/report/html",
+            "pdf": "/api/report/pdf",
+            "txt": "/api/report",
+        },
+    }
+
+
+def api_gpustress():
+    """内嵌 Linux 版 gpustress 的状态：二进制 / 驱动探活 / 可选模式与负载 / 显卡列表。"""
+    return GP.info()
 
 
 def api_net():
     addrs = COL.net_addrs()
+    try:
+        topo = PCIE.topology()
+        pmap = PCIE.iface_pci_map()
+        by_bdf = {x["bdf"]: x for x in topo.get("devices") or []}
+    except Exception:
+        by_bdf, pmap = {}, {}
     out = []
     for n in COL.net_ifaces():
         a = addrs.get(n["name"]) or {}
         d = dict(n)
         d["ipv4"] = a.get("ipv4", [])
         d["ipv6"] = a.get("ipv6", [])
+        bdf = pmap.get(n["name"], "")
+        d["pci"] = bdf
+        pdev = by_bdf.get(bdf) if bdf else None
+        if pdev:
+            d["pcie"] = {
+                "link_speed": pdev.get("link_speed") or "",
+                "link_width": pdev.get("link_width"),
+                "max_speed": pdev.get("max_speed") or "",
+                "max_width": pdev.get("max_width"),
+                "degraded": bool(pdev.get("degraded")),
+                "degraded_reason": pdev.get("degraded_reason") or "",
+            }
         out.append(d)
-    return {"ifaces": out, "users": COL.logged_users()}
+    return {"ifaces": out, "users": COL.logged_users(),
+            "bw_port": NB.DEFAULT_PORT}
 
 
 def api_report():
@@ -749,6 +908,7 @@ def api_modelbench():
         "downloads": MB.downloads(),
         "hf_cli": MB.HF_CLI,
         "hf_mirror": MB.HF_MIRROR,
+        "model_dir": MB.MODEL_DIR,
         "stress": {"workers": min(32, os.cpu_count() or 1),
                    "max_seconds": 600},
     }
@@ -871,19 +1031,6 @@ def _run_stream(argv, job, cwd=None, limit=0, auth_timeout=0, password=None,
         job._proc = None
 
 
-# 装包用原生 argv，不走 shell —— 包名再怪也不会被拼成别的命令
-# apt 那两个 -o 是防 dpkg 在配置文件冲突时停在那儿等输入（stdin 是 DEVNULL，等不到就死住）
-_INSTALL_ARGV = {
-    "apt": ["apt-get", "install", "-y",
-            "-o", "Dpkg::Options::=--force-confdef",
-            "-o", "Dpkg::Options::=--force-confold"],
-    "dnf": ["dnf", "install", "-y"],
-    "yum": ["yum", "install", "-y"],
-    "pacman": ["pacman", "-S", "--needed", "--noconfirm"],
-    "zypper": ["zypper", "--non-interactive", "install"],
-    "apk": ["apk", "add"],
-}
-
 # 提权失败时子进程只吐一行 pkexec/sudo 自己的话，退出码是 127/1/126 看不出原因：
 # 界面会显示成「编译失败」或者「包管理器退出码」，「需要 CUDA」之类的话全是误导。
 _AUTH_FAIL_PAT = (
@@ -913,7 +1060,7 @@ def job_tool_install(names=None, password=None):
     def fn(job):
         pm = TL.pkg_manager()
         lst, summary = TL.detect()
-        base = _INSTALL_ARGV.get("dnf" if pm == "yum" else pm)
+        base = TL.INSTALL_ARGV.get("dnf" if pm == "yum" else pm)
         if not base:
             raise RuntimeError("认不出包管理器，不知道该用哪条命令装")
         if names:
@@ -973,7 +1120,7 @@ def job_tool_install(names=None, password=None):
 
 
 def job_tool_install_recipe(name, password=None):
-    """没有 apt 包的工具：拉取源码 → 编译 → 装到 /usr/local/bin。
+    """走安装配方：源码类拉取→编译→装到 /usr/local/bin；DCGM / 驱动 / CUDA 走 apt 配官方源。
     命令全来自 tools.RECIPES 的静态白名单，不拼用户输入。
     """
     def fn(job):
@@ -987,8 +1134,8 @@ def job_tool_install_recipe(name, password=None):
                                   ("（" + r["note"] + "）") if r.get("note") else ""))
         pre, how = _elevate(password)
         if pre is None:
-            raise RuntimeError("编译安装要 root：%s。%s"
-                               % (PRIV.why_no_elevation(), PRIV.elevate_hint()))
+            raise RuntimeError("安装 %s 需要 root：%s。%s"
+                               % (name, PRIV.why_no_elevation(), PRIV.elevate_hint()))
         if how == "sudo-pw":
             job.out("[授权] 用页面里输入的密码提权")
         elif how == "pkexec":
@@ -996,7 +1143,7 @@ def job_tool_install_recipe(name, password=None):
             job.out("[等待授权] 屏幕中央会弹出系统授权框，请输入登录密码。")
 
         work = tempfile.mkdtemp(prefix="hwbox-src-")
-        job.out("[源码] 工作目录 %s" % work)
+        job.out("[安装] 工作目录 %s" % work)
         # 没进白名单的额外静态命令都不加；step 里 cd 都是相对这个目录
         step_lines = ["set -e", "cd " + work] + list(r["steps"])
         script = "\n".join(step_lines) + "\n"
@@ -1019,8 +1166,8 @@ def job_tool_install_recipe(name, password=None):
                 if why:
                     raise RuntimeError("%s。改用 sudo hwbox 启动，"
                                        "或在页面里输一次 sudo 密码再试" % why)
-                raise RuntimeError("编译/安装失败，退出码 %d。%s"
-                                   % (code, r.get("note") or "看上面的编译输出找原因"))
+                raise RuntimeError("安装失败，退出码 %d。%s"
+                                   % (code, r.get("note") or "看上面的输出找原因"))
             # 校验产物确实装上了
             missing_bin = [b for b in r["bins"] if not shutil.which(b)
                            and not os.path.exists("/usr/local/bin/" + b)]
@@ -1246,6 +1393,54 @@ def job_llm_speed(runtime, model=None):
     return JOBS.start("llm-speed", "大模型测速 · %s" % runtime, fn)
 
 
+def job_hf_download(body):
+    """一键下载模型：从 hf-mirror 流式下到 ~/models/<owner>__<仓库名>/，带进度与速度。"""
+    repo = MB.check_repo(body.get("repo") or "")
+    files = body.get("files")
+    if files is not None:
+        if not isinstance(files, list) or not all(
+                isinstance(x, str) and x.strip() for x in files):
+            raise ValueError("files 必须是非空文件名列表")
+        if not files:
+            raise ValueError("files 不能为空列表；要下整个仓库请不传 files")
+    title = "模型下载 · %s" % repo.split("/", 1)[-1]
+
+    def _mb(n):
+        n = float(n or 0)
+        if n >= 1073741824:
+            return "%.2f GB" % (n / 1073741824.0)
+        if n >= 1048576:
+            return "%.1f MB" % (n / 1048576.0)
+        return "%.1f KB" % (n / 1024.0)
+
+    def fn(job):
+        job.set(0.0, "连接 hf-mirror 读取文件列表…")
+
+        def on_prog(p):
+            total = p.get("total") or 0
+            done = p.get("done") or 0
+            spd = p.get("speed") or 0
+            pct = (float(done) / total) if total else 0.0
+            job.set(min(0.999, pct),
+                    "下载 %s（%d/%d）· %s / %s · %s" % (
+                        p.get("file") or "", p.get("index") or 0,
+                        p.get("count") or 0, _mb(done), _mb(total),
+                        ("%s/s" % _mb(spd)) if spd else "—"))
+
+        res = MB.download(repo, files=files, cancel=job.cancelled,
+                          on_progress=on_prog)
+        if job.cancelled() or (isinstance(res, dict) and res.get("cancelled")):
+            job.set(job.progress, "已停止（已下部分保留 .part，下次点下载可续传）")
+            return res
+        avg = res.get("avg_mb_s") or 0
+        job.set(1.0, "完成：%s · %d 个文件 · %s · 平均 %s MB/s" % (
+            res.get("path") or "", res.get("count") or 0,
+            _mb(res.get("bytes")), ("%.2f" % avg) if avg else "—"))
+        return res
+
+    return JOBS.start("download", title, fn)
+
+
 def job_stress(seconds=30):
     def fn(job):
         import multiprocessing as mp
@@ -1290,6 +1485,112 @@ def job_stress(seconds=30):
             if samples else None,
         }
     return JOBS.start("stress", "压力测试", fn)
+
+
+def job_gpustress(body):
+    """用内嵌 Linux 版 gpustress 跑一次 GPU 烤机，日志走 job.out，结果从 --json 读回。"""
+    opts = GP.parse_opts(body)          # 非法参数在这里就抛 ValueError，由路由返回 400
+    title = "gpustress · %s · %d 秒" % (GP.mode_name(opts["mode"]), opts["seconds"])
+
+    def fn(job):
+        binp = GP.bin_path()
+        if not binp:
+            raise RuntimeError("缺少内置 gpustress 二进制；请重新打包或执行 "
+                               "gpustress-linux/build.sh")
+        ready, why = GP.driver_ready()
+        if not ready:
+            raise RuntimeError(why)
+        work = tempfile.mkdtemp(prefix="hwbox-gpustress-")
+        jpath = os.path.join(work, "result.json")
+        argv = GP.build_argv(opts, jpath)
+        job.set(0.02, "启动 gpustress：%s，%d 秒" % (GP.mode_name(opts["mode"]), opts["seconds"]))
+        try:
+            # 多给 180 秒余量：显存分配 / 初始化 / 收尾写 JSON 都要时间
+            code = _run_stream(argv, job, limit=opts["seconds"] + 180)
+            if job.cancelled():
+                return {"cancelled": True, "mode": opts["mode"],
+                        "seconds": opts["seconds"]}
+            res = GP.read_result(jpath)
+            if not res:
+                reason = GP.fail_reason("\n".join(job.log[-40:]))
+                if code != 0:
+                    raise RuntimeError(reason or (
+                        "gpustress 退出码 %d（%s）" % (code, GP.mode_name(opts["mode"]))))
+                raise RuntimeError("gpustress 结束但没有产出结果 JSON（退出码 0）")
+            gpus = res.get("gpus") or []
+            failed = [g for g in gpus if str(g.get("verdict") or "").upper() != "PASS"]
+            job.set(1.0, "完成：%s" % ("全部 PASS" if code == 0 and not failed
+                                       else "有 FAIL / 异常（退出码 %d）" % code))
+            return {
+                "code": code,
+                "mode": opts["mode"],
+                "mode_name": GP.mode_name(opts["mode"]),
+                "seconds": opts["seconds"],
+                "options": dict({k: v for k, v in opts.items() if k != "loads"},
+                                loads=opts["loads"]),
+                "elapsed": round(time.time() - job.started, 1),
+                "gpus": gpus,
+                "ok": code == 0 and not failed,
+            }
+        finally:
+            try:
+                shutil.rmtree(work, ignore_errors=True)
+            except Exception:
+                pass
+
+    return JOBS.start("gpustress", title, fn)
+
+
+def job_nic(body):
+    """内置网卡吞吐客户端：向对端 hwbox --bw-server 持续发送数据。"""
+    body = body if isinstance(body, dict) else {}
+    host = str(body.get("host") or "").strip()
+    if not host:
+        raise ValueError("缺少对端地址（填运行 hwbox --bw-server 的机器 IP 或主机名）")
+    if ":" in host or not re.match(r"^[A-Za-z0-9._-]{1,253}$", host):
+        raise ValueError("对端地址不合法（只填 IPv4 / 主机名，端口单独填）")
+    try:
+        port = int(body.get("port") or NB.DEFAULT_PORT)
+    except (TypeError, ValueError):
+        raise ValueError("端口必须是整数")
+    if not (1 <= port <= 65535):
+        raise ValueError("端口必须在 1~65535")
+    try:
+        seconds = float(body.get("seconds") or 5)
+    except (TypeError, ValueError):
+        raise ValueError("时长必须是数字")
+    if seconds < 1 or seconds > 120:
+        raise ValueError("时长需在 1~120 秒之间")
+    iface = str(body.get("iface") or "").strip()
+    if iface and not re.match(r"^[A-Za-z0-9_.:@-]{1,32}$", iface):
+        raise ValueError("网卡名不合法")
+
+    def fn(job):
+        res = NB.run_client(host, port=port, seconds=seconds, iface=iface,
+                            on_progress=lambda m: job.set(job.progress, m),
+                            cancel=job.cancelled)
+        if res.get("cancelled"):
+            return {"cancelled": True}
+        if res.get("error"):
+            msg = res["error"]
+            if res.get("partial") and res.get("bytes"):
+                msg += "（中断前已发送 %.1f MB / %.2f Gbps）" % (
+                    res["bytes"] / 1048576.0, res.get("gbps") or 0)
+            raise RuntimeError(msg)
+        job.set(1.0, "完成：%.2f Gbps（%.0f MB/s）" % (res["gbps"], res["mb_s"]))
+        return res
+
+    return JOBS.start("nic", "网卡测速 → %s:%d" % (host, port), fn)
+
+
+def job_acceptance(body):
+    """一键验收：CPU / 内存 / 硬盘 / GPU / PCIe / DCGM / 网卡，并生成验收报告。"""
+    opts = ACCEPT.normalize_opts(body)
+
+    def fn(job):
+        return ACCEPT.run_acceptance(job, opts)
+
+    return JOBS.start("acceptance", "一键验收", fn)
 
 
 def _burn(seconds):
@@ -1340,7 +1641,8 @@ class Handler(BaseHTTPRequestHandler):
         rel = path.lstrip("/")
         # 只允许读 web 目录内的文件
         full = os.path.normpath(os.path.join(WEB_DIR, rel))
-        if not full.startswith(WEB_DIR) or not os.path.isfile(full):
+        if not (full == WEB_DIR or full.startswith(WEB_DIR + os.sep)) \
+                or not os.path.isfile(full):
             self._send(404, "404 %s" % rel, "text/plain; charset=utf-8")
             return
         ctype = mimetypes.guess_type(full)[0] or "application/octet-stream"
@@ -1351,7 +1653,7 @@ class Handler(BaseHTTPRequestHandler):
             body = f.read()
         self._send(200, body, ctype)
 
-    # ---------- 访问口令（只有在显式给了 --token 时才生效） ----------
+    # ---------- 访问口令（只有在显式给了 --token / 远程监听自动生成时才生效） ----------
     def _need_token(self):
         return bool(_token)
 
@@ -1360,13 +1662,90 @@ class Handler(BaseHTTPRequestHandler):
         if not self._need_token():
             return "ok"
         got = q.get("t") or ""
-        if got and got == _token:
+        if got and secrets.compare_digest(got, _token):
             return "set"
         for part in (self.headers.get("Cookie") or "").split(";"):
             k, _, v = part.strip().partition("=")
-            if k == "hwbox_token" and v == _token:
+            if k == "hwbox_token" and secrets.compare_digest(v, _token):
                 return "ok"
         return "deny"
+
+    # ---------- 跨站 / DNS 重绑定防护 ----------
+    @staticmethod
+    def _host_only(hostport):
+        hp = (hostport or "").strip().lower()
+        if not hp:
+            return ""
+        if hp.startswith("["):
+            end = hp.find("]")
+            return hp[:end + 1] if end >= 0 else hp
+        if hp.count(":") == 1:
+            return hp.rsplit(":", 1)[0]
+        return hp
+
+    @staticmethod
+    def _is_ip_literal(host):
+        try:
+            ipaddress.ip_address(host.strip("[]"))
+            return True
+        except ValueError:
+            return False
+
+    def _client_local(self):
+        addr = (self.client_address or ("",))[0]
+        try:
+            return ipaddress.ip_address(addr.split("%", 1)[0]).is_loopback
+        except ValueError:
+            return addr in ("localhost", "")
+
+    def _client(self):
+        return (self.client_address or ("",))[0]
+
+    def _audit(self, action, detail="", ok=True):
+        try:
+            ST.audit(action, detail, self._client(), ok)
+        except Exception:
+            pass
+
+    def _host_ok(self):
+        host = self._host_only(self.headers.get("Host"))
+        if not host:
+            return True
+        if self._is_ip_literal(host):
+            return True
+        local = {"localhost", "127.0.0.1", "::1", "[::1]"}
+        h = socket.gethostname().lower()
+        if h:
+            local.add(h)
+            local.add(h.split(".", 1)[0])
+        if host in local or host.endswith(".local"):
+            return True
+        cfg = (_host or "").lower()
+        return bool(cfg and cfg not in ("0.0.0.0", "::", "") and host == cfg)
+
+    def _same_origin(self, origin):
+        try:
+            p = urlparse(origin)
+        except Exception:
+            return False
+        if p.scheme not in ("http", "https"):
+            return False
+        return p.netloc.lower() == (self.headers.get("Host") or "").strip().lower()
+
+    def _cross_site(self):
+        sec = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sec in ("cross-site", "same-site"):
+            return True
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin and origin != "null" and not self._same_origin(origin):
+            return True
+        ref = (self.headers.get("Referer") or "").strip()
+        if ref and not self._same_origin(ref):
+            return True
+        return False
+
+    def _reject_cross(self):
+        return self._json({"error": "拒绝跨站请求：请直接在本机页面内操作"}, 403)
 
     def _deny(self):
         page = ("<!DOCTYPE html><meta charset=\"utf-8\">"
@@ -1391,6 +1770,11 @@ class Handler(BaseHTTPRequestHandler):
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
         path = unquote(u.path)
         _touch()
+        if path.startswith("/api/"):
+            if not self._host_ok():
+                return self._json({"error": "拒绝访问：Host 不合法"}, 403)
+            if self._cross_site():
+                return self._reject_cross()
         st = self._auth(q)
         if st == "set":
             self.send_response(302)
@@ -1420,7 +1804,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/memory":
                 return self._json(api_memory())
             if path == "/api/disks":
-                return self._json(api_disks())
+                return self._json(api_disks(q.get("fresh") == "1"))
             if path == "/api/disk/smart":
                 return self._json(api_smart(q.get("node", ""),
                                             fresh=q.get("fresh") == "1"))
@@ -1430,12 +1814,42 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(api_alarm())
             if path == "/api/gpu":
                 return self._json(api_gpu())
+            if path == "/api/gpustress":
+                return self._json(api_gpustress())
             if path == "/api/net":
                 return self._json(api_net())
+            if path == "/api/pcie":
+                return self._json(api_pcie())
+            if path == "/api/dcgm":
+                return self._json(api_dcgm())
+            if path == "/api/alerts":
+                return self._json(api_alerts(
+                    self._client_local(), light=q.get("light") in ("1", "yes")))
+            if path == "/api/acceptance":
+                return self._json(api_acceptance())
             if path == "/api/tools":
                 return self._json(api_tools())
             if path == "/api/modelbench":
                 return self._json(api_modelbench())
+            if path == "/api/hf/search":
+                try:
+                    try:
+                        lim = int(q.get("limit") or 24)
+                    except (TypeError, ValueError):
+                        raise ValueError("limit 必须是整数")
+                    return self._json(MB.hf_search(
+                        q.get("q", ""), lim, cursor=q.get("cursor", "")))
+                except ValueError as e:
+                    return self._err(str(e), 400)
+                except RuntimeError as e:
+                    return self._err(str(e), 502)
+            if path == "/api/hf/files":
+                try:
+                    return self._json(MB.hf_files(q.get("repo", "")))
+                except ValueError as e:
+                    return self._err(str(e), 400)
+                except RuntimeError as e:
+                    return self._err(str(e), 502)
             if path == "/api/live":
                 return self._json(api_live())
             if path == "/api/priv":
@@ -1467,68 +1881,129 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(job.snapshot())
             if path == "/api/jobs":
                 return self._json({"jobs": [j.snapshot() for j in JOBS.active()]})
-            if path == "/api/shutdown":
-                self._json({"ok": True})
-                threading.Thread(target=_shutdown, daemon=True).start()
-                return
             return self._err("未知接口 %s" % path, 404)
         except Exception as e:
-            tb = traceback.format_exc()[-800:]
-            return self._json({"error": "%s: %s" % (type(e).__name__, e),
-                               "traceback": tb}, 500)
+            traceback.print_exc()
+            return self._json({"error": "%s: %s" % (type(e).__name__, e)}, 500)
 
     def do_POST(self):
         u = urlparse(self.path)
-        n = int(self.headers.get("Content-Length") or 0)
+        _touch()
+        if not self._host_ok():
+            return self._json({"error": "拒绝访问：Host 不合法"}, 403)
+        if self._cross_site():
+            return self._reject_cross()
+        ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+        if ctype != "application/json":
+            return self._err("Content-Type 必须是 application/json", 415)
+        try:
+            n = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return self._err("Content-Length 不合法", 400)
+        if n < 0 or n > 1024 * 1024:
+            return self._err("请求体过大或长度不合法", 413)
         raw = self.rfile.read(n) if n else b"{}"
         try:
             body = json.loads(raw.decode("utf-8") or "{}")
         except ValueError:
             body = {}
-        _touch()
+        if not isinstance(body, dict):
+            return self._err("请求体必须是 JSON 对象", 400)
 
         qa = {k: v[0] for k, v in parse_qs(u.query).items()}
         if self._auth(qa) not in ("ok", "set"):
             return self._err("需要访问口令", 401)
+        if body.get("password") and not self._client_local():
+            return self._err("局域网远程访问禁用密码授权：请在主机终端运行 "
+                             "hwbox --authorize，或以 root 启动 hwbox", 403)
 
         try:
+            local = self._client_local()
+            # 可选「远程只读」模式：默认关闭（持口令者按可信任管理员对待）；
+            # 开启后局域网客户端只能看，不能启动/取消任务、装/跑工具、授权或改配置。
+            if not local and _remote_readonly_enabled() and (
+                    u.path.startswith(("/api/job/", "/api/tools/", "/api/alerts/",
+                                       "/api/priv/"))
+                    or u.path == "/api/shutdown"):
+                self._audit("remote.readonly", u.path, ok=False)
+                return self._err("已开启远程只读模式：局域网客户端不能启动/取消任务、"
+                                 "确认告警或修改配置", 403)
             if u.path == "/api/job/speed":
                 node = body.get("node") or ""
                 if not node:
                     return self._err("缺少设备名")
                 size = int(body.get("size_mb") or 200)
                 job = job_speed(node, size)
+                self._audit("job.speed", "%s %dMB" % (node, size))
                 return self._json({"job": job.snapshot()})
             if u.path == "/api/job/bench":
                 job = job_bench(float(body.get("seconds") or 1.0))
+                self._audit("job.bench", "%.1fs" % float(body.get("seconds") or 1.0))
                 return self._json({"job": job.snapshot()})
             if u.path == "/api/job/mem":
                 job = job_mem(float(body.get("seconds") or 1.0))
+                self._audit("job.mem", "%.1fs" % float(body.get("seconds") or 1.0))
                 return self._json({"job": job.snapshot()})
             if u.path == "/api/job/modelbench":
                 job = job_modelbench(float(body.get("seconds") or 1.0))
+                self._audit("job.modelbench", "%.1fs" % float(body.get("seconds") or 1.0))
                 return self._json({"job": job.snapshot()})
             if u.path == "/api/job/modelstress":
                 job = job_modelstress(int(body.get("seconds") or 30))
+                self._audit("job.modelstress", "%ss" % int(body.get("seconds") or 30))
                 return self._json({"job": job.snapshot()})
             if u.path == "/api/job/llm":
                 rt = (body.get("runtime") or "").strip()
                 if not rt:
                     return self._err("缺少运行时名")
                 job = job_llm_speed(rt, model=(body.get("model") or None))
+                self._audit("job.llm", rt)
+                return self._json({"job": job.snapshot()})
+            if u.path == "/api/job/download":
+                try:
+                    job = job_hf_download(body)
+                except ValueError as e:
+                    return self._err(str(e), 400)
+                self._audit("job.download", str(body.get("repo") or ""))
                 return self._json({"job": job.snapshot()})
             if u.path == "/api/job/stress":
                 job = job_stress(int(body.get("seconds") or 30))
+                self._audit("job.stress", "%ss" % int(body.get("seconds") or 30))
+                return self._json({"job": job.snapshot()})
+            if u.path == "/api/job/gpustress":
+                try:
+                    job = job_gpustress(body)
+                except ValueError as e:
+                    return self._err(str(e), 400)
+                self._audit("job.gpustress", "mode=%s %ss" % (
+                    body.get("mode") or "bench", body.get("seconds") or ""))
+                return self._json({"job": job.snapshot()})
+            if u.path == "/api/job/nic":
+                try:
+                    job = job_nic(body)
+                except ValueError as e:
+                    self._audit("job.nic", str(e), ok=False)
+                    return self._err(str(e), 400)
+                self._audit("job.nic", "→ %s:%s" % (
+                    body.get("host") or "", body.get("port") or NB.DEFAULT_PORT))
+                return self._json({"job": job.snapshot()})
+            if u.path == "/api/job/acceptance":
+                try:
+                    job = job_acceptance(body)
+                except ValueError as e:
+                    self._audit("job.acceptance", str(e), ok=False)
+                    return self._err(str(e), 400)
+                self._audit("job.acceptance", "一键验收")
                 return self._json({"job": job.snapshot()})
             if u.path == "/api/tools/install":
                 pw, guard = self._want_password(body)
                 if guard:
                     return self._json(guard)
                 names = body.get("names") or None
-                # 单个工具：看它是不是源码配方（apt 源里没有，但能拉源码编译装）
-                if names and len(names) == 1 and TL.recipe_for(names[0]) \
-                        and not next((x for x in TL.detect()[0]
-                                      if x["name"] == names[0] and x["pkg_here"]), None):
+                self._audit("tools.install", ",".join(names) if names else "auto")
+                # 单个工具且带安装配方（含 DCGM：需要先配 NVIDIA 官方源）：
+                # 一律走配方，不能按默认源里的同名包去 apt install
+                if names and len(names) == 1 and TL.recipe_for(names[0]):
                     job = job_tool_install_recipe(names[0], pw)
                 else:
                     job = job_tool_install(names, pw)
@@ -1541,24 +2016,76 @@ class Handler(BaseHTTPRequestHandler):
                 if guard:
                     return self._json(guard)
                 job = job_tool_run(name, pw)
+                self._audit("tools.run", name)
                 return self._json({"job": job.snapshot()})
             if u.path == "/api/job/cancel":
-                ok = JOBS.cancel(body.get("id") or "")
+                jid = body.get("id") or ""
+                ok = JOBS.cancel(jid)
+                if ok:
+                    self._audit("job.cancel", jid)
                 return self._json({"ok": ok})
+            if u.path == "/api/alerts/config":
+                if not local:
+                    self._audit("alerts.config", "远程修改被拒绝", ok=False)
+                    return self._err("局域网远程访问禁止修改告警配置：请在主机本机页面操作", 403)
+                try:
+                    cfg = AL.save_config(body)
+                except ValueError as e:
+                    self._audit("alerts.config", str(e), ok=False)
+                    return self._err(str(e), 400)
+                self._audit("alerts.config", "enabled=%s webhook=%s" % (
+                    cfg.get("enabled"), "on" if cfg.get("webhook") else "off"))
+                try:
+                    # 改完阈值立刻同步一次状态；新触发的告警要照常发 webhook，
+                    # 否则这次状态变化被提前消化掉，后台轮询再也不会通知。
+                    AL.poll(notify=True)
+                except Exception:
+                    traceback.print_exc()
+                return self._json({"ok": True, "config": cfg,
+                                   "active": AL.cached_current(cfg)})
+            if u.path == "/api/alerts/test-webhook":
+                if not local:
+                    return self._err("局域网远程访问禁止测试 webhook：请在主机本机页面操作", 403)
+                try:
+                    r = AL.test_webhook(body.get("webhook"))
+                except ValueError as e:
+                    return self._err(str(e), 400)
+                self._audit("alerts.test_webhook", r.get("message") or "",
+                            ok=bool(r.get("ok")))
+                return self._json(r)
+            if u.path == "/api/alerts/ack":
+                if not local:
+                    self._audit("alerts.ack", "远程确认被拒绝", ok=False)
+                    return self._err("局域网远程访问禁止确认告警：请在主机本机页面操作", 403)
+                try:
+                    AL.acknowledge(body.get("id"), bool(body.get("acked", True)))
+                except ValueError as e:
+                    return self._err(str(e), 400)
+                self._audit("alerts.ack", str(body.get("id") or ""))
+                return self._json({"ok": True, "active": AL.cached_current()})
             if u.path == "/api/priv/auth":
                 r = api_priv_auth(body)
+                ok = not r.get("error")
+                self._audit("priv.auth", "成功" if ok else str(r.get("error"))[:120], ok=ok)
                 return self._json(r, 400 if r.get("error") else 200)
+            if u.path == "/api/shutdown":
+                if not local:
+                    self._audit("server.shutdown", "远程关闭被拒绝", ok=False)
+                    return self._err("局域网远程访问禁止关闭服务：请在主机终端停止 hwbox", 403)
+                self._audit("server.shutdown", "")
+                self._json({"ok": True})
+                threading.Thread(target=_shutdown, daemon=True).start()
+                return
             return self._err("未知接口 %s" % u.path, 404)
         except Exception as e:
-            tb = traceback.format_exc()[-800:]
-            return self._json({"error": "%s: %s" % (type(e).__name__, e),
-                               "traceback": tb}, 500)
+            traceback.print_exc()
+            return self._json({"error": "%s: %s" % (type(e).__name__, e)}, 500)
 
-    @staticmethod
-    def _want_password(body, need_root=True):
+    def _want_password(self, body, need_root=True):
         """普通用户 + 没配 NOPASSWD：返回 (密码, None) 或 (None, 提示前端弹输入框)。
 
         need_root=False（普通工具）直接放行，别为了跑个只读命令也弹密码框。
+        局域网远程访问一律不接收 sudo 密码（HTTP 明文），只能走 pkexec / root / 本机授权。
         """
         if not need_root:
             return None, None
@@ -1567,8 +2094,14 @@ class Handler(BaseHTTPRequestHandler):
             return None, {"error": "password 必须是字符串"}
         pw = (pw or "").rstrip("\n")
         if pw:
+            if not self._client_local():
+                return None, {"error": "局域网远程访问禁用密码授权：请在主机终端运行 "
+                                       "hwbox --authorize，或以 root 启动 hwbox"}
             return pw, None
         if PRIV.password_needed(force=True):
+            if not self._client_local():
+                return None, {"error": "局域网远程访问不支持输入 sudo 密码；请在主机终"
+                                       "端运行 hwbox --authorize，或以 root 启动 hwbox"}
             # 只有 sudo、没有免密：让页面弹一次密码框，比 pkexec 在 SSH / 无 polkit 时可靠
             return None, {"need_password": True,
                           "why": "装包和部分工具需要 root：输入一次 sudo 密码，"
@@ -1589,10 +2122,22 @@ _last_seen = 0.0
 _httpd = None
 _host = "0.0.0.0"       # 监听地址
 _token = ""             # 空 = 不设口令；给了才校验
+_remote_readonly = False
+
+
+def _remote_readonly_enabled():
+    if _remote_readonly:
+        return True
+    return os.environ.get("HWBOX_REMOTE_READONLY", "").strip().lower() in (
+        "1", "true", "yes", "on")
 
 
 def _shutdown():
     time.sleep(0.2)
+    try:
+        AL.stop_background()
+    except Exception:
+        pass
     if _httpd:
         _httpd.shutdown()
 
@@ -1630,18 +2175,21 @@ def find_port(port=0, host="127.0.0.1"):
     return 0
 
 
-def serve(port=0, open_ui=True, host="0.0.0.0", token="", watchdog=None):
+def serve(port=0, open_ui=True, host="0.0.0.0", token="", watchdog=None,
+          remote_readonly=False):
     """启动服务。返回 (httpd, url)。
 
-    默认走 27182、不设口令：本机 http://127.0.0.1:27182/，局域网
-    http://本机IP:27182/。给了 token 才会要求口令（适合开在不可信网络上）。
-
-    watchdog 为 None 时跟随 open_ui：窗口模式（页面每 15 秒 ping 一次）关掉窗口
-    两分钟就自行退出，好把端口让出来；--serve 常驻模式不该这样，传 False。
+    只监听回环地址时不强制口令；监听 0.0.0.0 / 局域网地址而没给 token 时
+    自动生成一次性口令。watchdog 为 None 时跟随 open_ui：窗口模式（页面每
+    15 秒 ping 一次）关掉窗口两分钟就自行退出，好把端口让出来；--serve 常驻
+    模式不该这样，传 False。remote_readonly=True 时局域网客户端只读。
     """
-    global _httpd, _host, _token
+    global _httpd, _host, _token, _remote_readonly
+    _remote_readonly = bool(remote_readonly)
     p = find_port(port, host)
     _host = host
+    if host not in ("127.0.0.1", "localhost", "::1", "") and not token:
+        token = secrets.token_urlsafe(9)
     _token = token
     httpd = ThreadingHTTPServer((host, p), Handler)
     httpd.daemon_threads = True
@@ -1655,44 +2203,12 @@ def serve(port=0, open_ui=True, host="0.0.0.0", token="", watchdog=None):
     if (open_ui if watchdog is None else watchdog) and not token:
         threading.Thread(target=_watchdog, daemon=True).start()
     _touch()
+    try:
+        AL.start_background()
+    except Exception:
+        traceback.print_exc()
 
     if open_ui:
-        threading.Thread(target=open_window, args=(url,), daemon=True).start()
+        from . import desktop
+        threading.Thread(target=desktop.open_window, args=(url,), daemon=True).start()
     return httpd, url
-
-
-def open_window(url):
-    """优先用 Chromium 内核的 --app 模式开一个无地址栏的窗口，
-    退化成默认浏览器，再退化成 xdg-open。"""
-    if os.name == "nt":
-        for exe in (r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-                    r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"):
-            if os.path.exists(exe):
-                subprocess.Popen([exe, "--app=" + url, "--window-size=1320,880",
-                                  "--disable-extensions"],
-                                 stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL)
-                return "app"
-        webbrowser.open(url)
-        return "browser"
-
-    for exe in ("google-chrome", "chromium", "chromium-browser",
-                "microsoft-edge", "brave-browser", "vivaldi"):
-        path = shutil.which(exe)
-        if not path:
-            continue
-        try:
-            subprocess.Popen([path, "--app=" + url, "--window-size=1320,880"],
-                             stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL,
-                             start_new_session=True)
-            return "app"
-        except OSError:
-            continue
-
-    if shutil.which("xdg-open"):
-        subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, start_new_session=True)
-        return "xdg-open"
-    webbrowser.open(url)
-    return "browser"

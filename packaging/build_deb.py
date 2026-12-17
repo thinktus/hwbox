@@ -14,6 +14,7 @@ import hashlib
 import io
 import lzma
 import os
+import re
 import sys
 import tarfile
 import time
@@ -21,9 +22,20 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 
+
+def _read_version():
+    """版本号只维护在 hwbox/__init__.py 一处，打包脚本也从那里读。"""
+    path = os.path.join(ROOT, "hwbox", "__init__.py")
+    with open(path, encoding="utf-8") as f:
+        m = re.search(r'^VERSION\s*=\s*["\']([^"\']+)', f.read(), re.M)
+    if not m:
+        raise SystemExit("读不到 hwbox/__init__.py 里的 VERSION")
+    return m.group(1)
+
+
 PKG = "hwbox"
-VERSION = "0.1.4"
-# 随包内置 cpuburn / gpu_burn 二进制（x86-64 ELF），不能再标 all：
+VERSION = _read_version()
+# 随包内置 cpuburn / gpustress 二进制（x86-64 ELF），不能再标 all：
 # 否则 ARM 机器也会收到跑不起来的 x86 二进制。
 ARCH = "amd64"
 MAINTAINER = "hwbox <hwbox@localhost>"
@@ -48,27 +60,34 @@ RUNTIME_DST = "usr/lib/hwbox/runtime"
 LAYOUT = {
     "hwbox.py": "usr/lib/hwbox/hwbox.py",
     "hwbox/__init__.py": "usr/lib/hwbox/hwbox/__init__.py",
+    "hwbox/accept.py": "usr/lib/hwbox/hwbox/accept.py",
+    "hwbox/alerts.py": "usr/lib/hwbox/hwbox/alerts.py",
     "hwbox/app.py": "usr/lib/hwbox/hwbox/app.py",
     "hwbox/bench.py": "usr/lib/hwbox/hwbox/bench.py",
     "hwbox/collect.py": "usr/lib/hwbox/hwbox/collect.py",
+    "hwbox/dcgm.py": "usr/lib/hwbox/hwbox/dcgm.py",
+    "hwbox/nvml.py": "usr/lib/hwbox/hwbox/nvml.py",
     "hwbox/demo.py": "usr/lib/hwbox/hwbox/demo.py",
+    "hwbox/gpustress.py": "usr/lib/hwbox/hwbox/gpustress.py",
     "hwbox/disk.py": "usr/lib/hwbox/hwbox/disk.py",
     "hwbox/health.py": "usr/lib/hwbox/hwbox/health.py",
     "hwbox/modelbench.py": "usr/lib/hwbox/hwbox/modelbench.py",
+    "hwbox/netbench.py": "usr/lib/hwbox/hwbox/netbench.py",
     "hwbox/pages.py": "usr/lib/hwbox/hwbox/pages.py",
+    "hwbox/pcie.py": "usr/lib/hwbox/hwbox/pcie.py",
     "hwbox/priv.py": "usr/lib/hwbox/hwbox/priv.py",
     "hwbox/report.py": "usr/lib/hwbox/hwbox/report.py",
     "hwbox/report_html.py": "usr/lib/hwbox/hwbox/report_html.py",
     "hwbox/desktop.py": "usr/lib/hwbox/hwbox/desktop.py",
     "hwbox/server.py": "usr/lib/hwbox/hwbox/server.py",
+    "hwbox/state.py": "usr/lib/hwbox/hwbox/state.py",
     "hwbox/tools.py": "usr/lib/hwbox/hwbox/tools.py",
     "hwbox/toolsmap.py": "usr/lib/hwbox/hwbox/toolsmap.py",
     "hwbox/ui.py": "usr/lib/hwbox/hwbox/ui.py",
     "hwbox/util.py": "usr/lib/hwbox/hwbox/util.py",
-    # 随包内置的两烤机二进制 + CUDA 对比内核：离线也能烤，不再联网编译
+    # 随包内置的烤机二进制 + 内嵌 Linux 版 gpustress：离线也能烤，不再联网编译
     "hwbox/bin/cpuburn": "usr/lib/hwbox/hwbox/bin/cpuburn",
-    "hwbox/bin/gpu_burn": "usr/lib/hwbox/hwbox/bin/gpu_burn",
-    "hwbox/bin/compare.fatbin": "usr/lib/hwbox/hwbox/bin/compare.fatbin",
+    "hwbox/bin/gpustress": "usr/lib/hwbox/hwbox/bin/gpustress",
     "hwbox/web/index.html": "usr/lib/hwbox/hwbox/web/index.html",
     "hwbox/web/style.css": "usr/lib/hwbox/hwbox/web/style.css",
     "hwbox/web/app.js": "usr/lib/hwbox/hwbox/web/app.js",
@@ -165,7 +184,7 @@ Installed-Size: {size}
 Section: {section}
 Priority: optional
 Depends: {depends}
-Recommends: smartmontools, pciutils, usbutils, dmidecode
+Recommends: smartmontools, pciutils, dmidecode, iproute2, procps, util-linux
 Suggests: lm-sensors, x11-xserver-utils, python3-gi, gir1.2-webkit2-4.1
 Homepage: https://example.invalid/hwbox
 Description: {desc}
@@ -338,8 +357,8 @@ def collect_entries():
             continue
         with open(full, "rb") as f:
             data = f.read()
-        # 可执行文件保留 +x；compare.fatbin 只是数据文件
-        mode = 0o755 if src in ("hwbox/bin/cpuburn", "hwbox/bin/gpu_burn") else 0o644
+        # 可执行文件保留 +x
+        mode = 0o755 if src in ("hwbox/bin/cpuburn", "hwbox/bin/gpustress") else 0o644
         entries.append((dst, data, mode))
     if missing:
         raise SystemExit("缺少文件：\n  " + "\n  ".join(missing))
@@ -421,6 +440,17 @@ def build():
                 continue
             full = os.path.join(ROOT, src)
             tf.add(full, arcname="hwbox-%s/%s" % (VERSION, src))
+        # 图标与桌面项也带进 tar.gz，install.sh 才能给免安装版创建应用菜单入口
+        for src in ("packaging/hwbox.svg", "packaging/hwbox.png"):
+            full = os.path.join(ROOT, src)
+            if os.path.isfile(full):
+                tf.add(full, arcname="hwbox-%s/%s" % (VERSION, src))
+        for name, content in (("hwbox.desktop", DESKTOP_TUI),
+                              ("hwbox-gui.desktop", DESKTOP_GUI)):
+            raw = content.encode("utf-8")
+            ti = tarfile.TarInfo("hwbox-%s/packaging/%s" % (VERSION, name))
+            ti.size, ti.mode, ti.mtime = len(raw), 0o644, int(time.time())
+            tf.addfile(ti, io.BytesIO(raw))
         if has_rt:
             # runtime 整棵树递归加入（符号链接原样保留）
             tf.add(RUNTIME_SRC, arcname="hwbox-%s/runtime" % VERSION)
@@ -441,23 +471,35 @@ INSTALL_SH = r"""#!/bin/sh
 set -e
 HERE=$(cd "$(dirname "$0")" && pwd)
 PREFIX=${PREFIX:-/usr/local}
+LIBDIR="$PREFIX/lib/hwbox"
+BINDIR="$PREFIX/bin"
+APPDIR="$PREFIX/share/applications"
+ICONDIR="$PREFIX/share/icons/hicolor/scalable/apps"
+PIXDIR="$PREFIX/share/pixmaps"
 
 echo "安装到 $PREFIX ..."
 sudo=""
-if ! ( mkdir -p "$PREFIX/lib/hwbox" "$PREFIX/bin" \
-        && [ -w "$PREFIX/lib/hwbox" ] && [ -w "$PREFIX/bin" ] ) 2>/dev/null; then
+if ! ( mkdir -p "$LIBDIR" "$BINDIR" "$APPDIR" "$ICONDIR" "$PIXDIR" \
+        && [ -w "$LIBDIR" ] && [ -w "$BINDIR" ] && [ -w "$APPDIR" ] \
+        && [ -w "$ICONDIR" ] && [ -w "$PIXDIR" ] ) 2>/dev/null; then
     sudo="sudo"
-    $sudo mkdir -p "$PREFIX/lib/hwbox" "$PREFIX/bin"
-fi
-$sudo cp -r "$HERE/hwbox" "$HERE/hwbox.py" "$PREFIX/lib/hwbox/"
-if [ -d "$HERE/runtime" ]; then
-    echo "复制内置 Python 解释器（约 70MB，稍等）..."
-    $sudo cp -a "$HERE/runtime" "$PREFIX/lib/hwbox/runtime"
+    $sudo mkdir -p "$LIBDIR" "$BINDIR" "$APPDIR" "$ICONDIR" "$PIXDIR"
 fi
 
-$sudo tee "$PREFIX/bin/hwbox" >/dev/null <<EOF
+# 重复安装先清掉旧的代码与解释器目录：否则 cp 会合并出 runtime/runtime 嵌套，
+# 旧版本删掉的文件也会一直留着
+$sudo rm -rf "$LIBDIR/hwbox" "$LIBDIR/runtime"
+$sudo cp -r "$HERE/hwbox" "$LIBDIR/"
+$sudo cp "$HERE/hwbox.py" "$LIBDIR/hwbox.py"
+if [ -d "$HERE/runtime" ]; then
+    echo "复制内置 Python 解释器（约 70MB，稍等）..."
+    # -RP：保留符号链接与权限位；不用 -a 保留时间戳（受限文件系统上会 EPERM 中断安装）
+    $sudo cp -RP "$HERE/runtime" "$LIBDIR/runtime"
+fi
+
+$sudo tee "$BINDIR/hwbox" >/dev/null <<EOF
 #!/bin/sh
-LIB=$PREFIX/lib/hwbox
+LIB=$LIBDIR
 RT="\$LIB/runtime/bin/python3"
 # 图形窗口要 GTK/WebKit（python3-gi），自带解释器里没有；有系统 python3+gi 就用它
 if [ "\$1" = "--gui" ]; then
@@ -471,12 +513,51 @@ fi
 if [ -x "\$RT" ]; then exec "\$RT" -E "\$LIB/hwbox.py" "\$@"; fi
 exec python3 "\$LIB/hwbox.py" "\$@"
 EOF
-$sudo ln -sf hwbox "$PREFIX/bin/hwbox-gui"
-$sudo chmod +x "$PREFIX/bin/hwbox"
 
-echo "完成。运行 hwbox 打开终端界面，hwbox --gui 打开图形界面。"
+# hwbox-gui 必须是「带 --gui 参数的包装脚本」，软链到 hwbox 只会跑出终端界面
+$sudo tee "$BINDIR/hwbox-gui" >/dev/null <<EOF
+#!/bin/sh
+exec "$BINDIR/hwbox" --gui "\$@"
+EOF
+$sudo chmod 755 "$BINDIR/hwbox" "$BINDIR/hwbox-gui"
+
+# 桌面入口与图标（有素材才装；tar.gz 里已带上 packaging/ 下的文件）
+if [ -f "$HERE/packaging/hwbox.svg" ] && [ -f "$HERE/packaging/hwbox.png" ]; then
+    $sudo cp "$HERE/packaging/hwbox.svg" "$ICONDIR/hwbox.svg"
+    $sudo cp "$HERE/packaging/hwbox.png" "$PIXDIR/hwbox.png"
+    for d in hwbox hwbox-gui; do
+        if [ -f "$HERE/packaging/$d.desktop" ]; then
+            sed "s|^Exec=hwbox|Exec=$BINDIR/hwbox|" "$HERE/packaging/$d.desktop" \
+                | $sudo tee "$APPDIR/$d.desktop" >/dev/null
+        fi
+    done
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database "$APPDIR" >/dev/null 2>&1 || true
+    fi
+    if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+        gtk-update-icon-cache -q -t -f "$PREFIX/share/icons/hicolor" >/dev/null 2>&1 || true
+    fi
+fi
+
+# 卸载脚本：记下本次安装的前缀，之后不需要再留解压目录
+$sudo tee "$LIBDIR/uninstall.sh" >/dev/null <<EOF
+#!/bin/sh
+set -e
+LIBDIR="$LIBDIR"
+BINDIR="$BINDIR"
+APPDIR="$APPDIR"
+if [ -w "\$(dirname "\$LIBDIR")" ] && [ -w "\$BINDIR" ]; then S=""; else S="sudo"; fi
+\$S rm -rf "\$LIBDIR"
+\$S rm -f "\$BINDIR/hwbox" "\$BINDIR/hwbox-gui"
+\$S rm -f "\$APPDIR/hwbox.desktop" "\$APPDIR/hwbox-gui.desktop"
+\$S rm -f "$ICONDIR/hwbox.svg" "$PIXDIR/hwbox.png"
+echo "已卸载 hwbox（$PREFIX）。"
+EOF
+$sudo chmod 755 "$LIBDIR/uninstall.sh"
+
+echo "完成。运行 hwbox 打开终端界面，hwbox-gui 打开图形界面。"
+echo "卸载运行：$LIBDIR/uninstall.sh"
 """
-
 
 def verify(deb_path):
     print("\n结构校验")

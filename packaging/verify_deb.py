@@ -107,11 +107,27 @@ def main():
             "usr/lib/hwbox/hwbox/tools.py",
             "usr/lib/hwbox/hwbox/report_html.py",
             "usr/lib/hwbox/hwbox/desktop.py",
+            "usr/lib/hwbox/hwbox/state.py",
+            "usr/lib/hwbox/hwbox/pcie.py",
+            "usr/lib/hwbox/hwbox/dcgm.py",
+            "usr/lib/hwbox/hwbox/nvml.py",
+            "usr/lib/hwbox/hwbox/netbench.py",
+            "usr/lib/hwbox/hwbox/alerts.py",
+            "usr/lib/hwbox/hwbox/accept.py",
             "usr/lib/hwbox/hwbox/web/index.html",
             "usr/lib/hwbox/hwbox/web/app.js",
-            "usr/lib/hwbox/hwbox/web/style.css"]
+            "usr/lib/hwbox/hwbox/web/style.css",
+            "usr/lib/hwbox/hwbox/gpustress.py",
+            "usr/lib/hwbox/hwbox/bin/gpustress"]
     miss = [p for p in need if not os.path.exists(os.path.join(tmp, p))]
     check("安装布局完整", not miss, "缺 " + ", ".join(miss) if miss else "")
+    gps = os.path.join(tmp, "usr/lib/hwbox/hwbox/bin/gpustress")
+    check("内置 gpustress 可执行", os.access(gps, os.X_OK))
+    leftovers = [p for p in ("usr/lib/hwbox/hwbox/bin/gpu_burn",
+                             "usr/lib/hwbox/hwbox/bin/compare.fatbin")
+                 if os.path.exists(os.path.join(tmp, p))]
+    check("安装包不含 gpu-burn", not leftovers,
+          "残留 " + ", ".join(leftovers) if leftovers else "")
 
     env = dict(os.environ, HWBOX_DEMO="1", PYTHONIOENCODING="utf-8")
     r = subprocess.run([PY, app, "--version"], capture_output=True, text=True, env=env)

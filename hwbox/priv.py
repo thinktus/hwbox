@@ -33,10 +33,18 @@ _SUDO_N_TTL = 20.0
 # ============================================================
 #  缓存目录
 # ============================================================
-def cache_dir():
+def cache_path():
+    """缓存目录的预期路径（只算路径，不创建目录）。"""
     base = os.environ.get("XDG_CACHE_HOME") or os.path.join(
         os.path.expanduser("~"), ".cache")
-    path = os.path.join(base, "hwbox")
+    return os.path.join(base, "hwbox")
+
+
+def cache_dir(create=True):
+    """缓存目录。create=False 时只检查现有目录，不产生 mkdir 副作用（GET 接口用）。"""
+    path = cache_path()
+    if not create:
+        return path if os.path.isdir(path) else ""
     try:
         os.makedirs(path, mode=0o700, exist_ok=True)
     except Exception:
@@ -53,16 +61,16 @@ def cache_dir():
 _CACHE_NAME_OK = re.compile(r"[^A-Za-z0-9._-]+")
 
 
-def _cache_path(name):
-    d = cache_dir()
+def _cache_path(name, create=True):
+    d = cache_dir(create=create)
     if not d or not name:
         return ""
     return os.path.join(d, _CACHE_NAME_OK.sub("_", os.path.basename(name)))
 
 
 def read_cache(name):
-    """返回 (文本, 时间戳)；没有缓存返回 ("", 0)。"""
-    p = _cache_path(name)
+    """返回 (文本, 时间戳)；没有缓存返回 ("", 0)。只读，不创建缓存目录。"""
+    p = _cache_path(name, create=False)
     if not p:
         return "", 0.0
     try:
@@ -75,7 +83,7 @@ def read_cache(name):
 
 def write_cache(name, text):
     """写缓存（原子替换 + 0600）。失败就算了，不能因为缓存影响主流程。"""
-    p = _cache_path(name)
+    p = _cache_path(name, create=True)
     if not p or not text:
         return False
     tmp = p + ".tmp"
@@ -94,8 +102,8 @@ def write_cache(name, text):
 
 
 def has_smart_cache():
-    """缓存里有没有任何一块盘的 SMART 快照。"""
-    d = cache_dir()
+    """缓存里有没有任何一块盘的 SMART 快照（只读，不创建缓存目录）。"""
+    d = cache_dir(create=False)
     if not d:
         return False
     try:
@@ -105,10 +113,14 @@ def has_smart_cache():
 
 
 def clear_cache():
-    d = cache_dir()
+    d = cache_dir(create=False)
     if not d:
         return
-    for n in os.listdir(d):
+    try:
+        names = os.listdir(d)
+    except Exception:
+        return
+    for n in names:
         if n.startswith(("dmi-", "smart-")):
             try:
                 os.unlink(os.path.join(d, n))
@@ -275,7 +287,7 @@ def status():
         "no_new_privs": _no_new_privs(),
         "can_authorize": can_authorize(),
         "why_not": "" if can_authorize() else why_no_elevation(),
-        "cache_dir": cache_dir(),
+        "cache_dir": cache_dir(create=False) or cache_path(),
     }
 
 
@@ -395,7 +407,9 @@ def _authorize(argv, password=None, use_pkexec=False, timeout=15, accept=None):
             raise RuntimeError(_err_hint(err))
     elif rc != 0:
         raise RuntimeError(_err_hint(err))
-    _SUDO_N.update(ts=time.time(), ok=True)
+    if how != "pkexec":
+        # sudo 认证成功后续 sudo -n 在时间戳有效期内也能用；pkexec 不能当成 sudo 免密
+        _SUDO_N.update(ts=time.time(), ok=True)
     return out, how
 
 

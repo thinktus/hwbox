@@ -2,7 +2,7 @@
 
 > 由 `python3 -m hwbox.toolsmap --write docs/tools-map.md` 从 `hwbox/tools.py` 生成，**别手改**；改工具清单请改 `tools.py`，表会跟着变。
 >
-> 版本 0.1.4 · 生成于 2026-12-14 · 95 个外部工具 / 12 个分类
+> 版本 0.1.4 · 95 个外部工具 / 12 个分类
 
 怎么读：
 
@@ -218,19 +218,19 @@ hwbox 自带：
 - 逐卡：插槽、驱动与版本、显存、显存温度、核心温度、利用率（NVIDIA 走 nvidia-smi 对齐 PCI 地址，显存温度取 temperature.memory；AMD / Intel 取 hwmon 的 mem 标签）
 - CUDA 版本、nvidia-smi 可见的多卡列表
 
-自带的缺口：没有实时曲线（nvtop / amd-smi / intel_gpu_top）、没有数据中心级诊断（dcgmi / RVS）、没有图形基准（glmark2 / vkmark）、没有烤机（gpu-burn / FurMark）
+自带的缺口：没有实时曲线（nvtop / amd-smi / intel_gpu_top）、没有数据中心级诊断（dcgmi / RVS）、没有图形基准（glmark2 / vkmark）、没有图形烤机（FurMark）；算力烤机用内嵌 gpustress
 
 **显卡 · 驱动与计算平台**
 
 | 工具 | 干什么 | 风险 | 安装 | 一键 | 运行 |
 |---|---|---|---|---|---|
 | NVIDIA 驱动 | 显卡驱动；nvidia-smi 看型号、驱动版本、温度、显存占用与运算进程 | 只读 | 官网 / 随驱动装 | 可 | `nvidia-smi` |
-| CUDA Toolkit | CUDA 编译器与工具链；编译 gpu-burn 等 CUDA 程序的前置条件 | 只读 | 官网 / 随驱动装 | 可 | `nvcc --version` |
-| gpu-burn | CUDA 满载烤机，看是否会掉卡降频 | 加压 | 官网 / 随驱动装 | 可 | `gpu_burn 30` |
+| CUDA Toolkit | CUDA 编译器与工具链；编译 CUDA 程序的前置条件 | 只读 | 官网 / 随驱动装 | 可 | `nvcc --version` |
+| gpustress | CUDA 算力烤机（内嵌 Linux 版）：FP32/INT64/低精度全负载 + CPU 逐位校验，另有显存坏块、带宽填充、性能跑分模式 | 加压 | 官网 / 随驱动装 | 可 | `gpustress --mode stress -t 60` |
 
 - `NVIDIA 驱动`：装驱动用「软件和更新→附加驱动」或官网 runfile；装完需重启
 - `CUDA Toolkit`：发行版源里的版本较旧，建议按官网选版本；装后把 /usr/local/cuda/bin 加进 PATH
-- `gpu-burn`：已随 hwbox 内置，开箱即用（含 CUDA 内核对比模块）；需 NVIDIA 驱动正常
+- `gpustress`：已随 hwbox 内置，无需另装 CUDA Toolkit，驱动就绪即可跑；完整模式/参数在「压力测试」页的 gpustress 面板
 
 **显卡 · NVIDIA**
 
@@ -240,7 +240,7 @@ hwbox 自带：
 | nvtop | 多卡实时监控，TUI 里最顺手的那个 | 只读 | `nvtop` | — | `nvtop` |
 | DCGM (dcgmi) | 数据中心 GPU 管理与诊断；dcgmi diag 做整卡硬件体检 | 加压 · root | `datacenter-gpu-manager` | 可 | `dcgmi diag -r 2` |
 | dcgmproftester | 按指定利用率造负载，配合 dcgmi 做功耗与压力打点 | 加压 · root | `datacenter-gpu-manager` | — | `dcgmproftester12 --no-dcgm-validation -t 1001 -d 60` |
-| cuda_memtest | 专门查显存软错 / 坏块：跑一遍比 gpu-burn 更能说明显存本身有没有问题 | 加压 · root | 官网 / 随驱动装 | 可 | `cuda_memtest --disable_test 0 --num_passes 1 --num_iterations 100` |
+| cuda_memtest | 专门查显存软错 / 坏块：跑一遍比只看带宽更能说明显存本身有没有问题 | 加压 · root | 官网 / 随驱动装 | 可 | `cuda_memtest --disable_test 0 --num_passes 1 --num_iterations 100` |
 | NCCL Tests | 多卡 / 多机通信带宽与正确性，AI 集群跑分必备 | 加压 | 官网 / 随驱动装 | — | `./all_reduce_perf -b 8 -e 8G -f 2 -g 8` |
 | nvbandwidth | 显存、PCIe、NVLink P2P 带宽的官方测量工具 | 加压 | 官网 / 随驱动装 | 可 | `./nvbandwidth` |
 | Nsight Compute (ncu) | 内核级性能剖析，逐 kernel 看瓶颈在算力还是访存 | 加压 | 官网 / 随驱动装 | — | `ncu --set full ./app` |
@@ -250,8 +250,8 @@ hwbox 自带：
 | NVIDIA HPC Benchmarks | HPL / HPL-MxP / STREAM 的容器化套件，Top500 口径 | 加压 | 官网 / 随驱动装 | — | `./hpl.sh --dat ./hpl-linux-x86_64/sample-dat/HPL-1GPU.dat` |
 | FurMark | 极限拷机，专治散热与供电 | 加压 | 官网 / 随驱动装 | — | `furmark` |
 
-- `DCGM (dcgmi)`：需先配 NVIDIA 官方源，Ubuntu 默认源里没有
-- `cuda_memtest`：要自己 make；多卡用 --device 指定。算力机验收建议 gpu-burn 之后再单独跑一遍
+- `DCGM (dcgmi)`：支持一键安装（自动配 NVIDIA CUDA 官方源并装 datacenter-gpu-manager-4-core）；默认源里没有；不装也能用内置 NVML 直采看温度/功耗/Replay
+- `cuda_memtest`：要自己 make；多卡用 --device 指定。算力机验收建议 gpustress 之后再单独跑一遍
 - `NCCL Tests`：源码编译
 - `nvbandwidth`：源码编译，需 CMake
 - `Nsight Compute (ncu)`：旧名 nv-nsight-cu-cli 已弃用
@@ -307,7 +307,7 @@ hwbox 自带：
 
 hwbox 自带：
 
-- 接口状态、协商速率与双工、IPv4 / IPv6、MAC、收发字节与错误包计数
+- 接口状态、协商速率、IPv4 / IPv6、MAC、收发字节
 
 自带的缺口：不测实际吞吐（iperf3 / netperf），不做驱动级错误计数下钻（ethtool -S）
 
@@ -326,7 +326,7 @@ hwbox 自带：
 | 部件 | hwbox 现状 | 现在该用什么 |
 |---|---|---|
 | 显示器 / 屏幕 | Web 版自带屏幕测试页 | 纯色找坏点、坏点网格、漏光、11 级灰阶、RGB 色带、文本清晰度，六种模式，不用外部工具 |
-| AI 推理 / 大模型 | Web 版自带模型测试页（内置算力基准、模型压力测试 + vLLM / llama.cpp 探测与 token/s 实测） | 内置基准与压测跑的是 CPU 上的前向吞吐，不代表 GPU 算力或某个框架的真实性能；真实推理速度用 vLLM / llama-bench 实测 token/s，模型按 hf-mirror.com 清单自己下，hwbox 不代下载模型 |
+| AI 推理 / 大模型 | Web 版自带模型测试页（内置算力基准、模型压力测试 + vLLM / llama.cpp 探测与 token/s 实测） | 内置基准与压测跑的是 CPU 上的前向吞吐，不代表 GPU 算力或某个框架的真实性能；真实推理速度用 vLLM / llama-bench 实测 token/s；模型可用内置 hf-mirror 搜索与一键下载到 ~/models（断点续传） |
 | 主板 / BIOS 固件 | 只读型号、版本、日期 | 刷写走厂商工具（fwupd / afuflash / 各家的 .bin），hwbox 不做写固件这类不可逆操作 |
 | USB / 外设 | 未覆盖 | lsusb、usb-devices；需要抓包用 usbmon + Wireshark |
 | 风扇 / 电源 / 电池 | 传感器页读 hwmon 的转速、电压、功耗 | 电池看 upower -i；服务器整机电源/风扇走 BMC（ipmitool，需 root） |
